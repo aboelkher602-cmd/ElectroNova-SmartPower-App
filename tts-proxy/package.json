@@ -1,0 +1,25 @@
+{
+  "name": "electronova-tts-proxy",
+  "version": "1.0.0",
+  "description": "Zero-cost, lightweight Edge Neural TTS Proxy for Vercel and Node.js with Egyptian Arabic (ar-EG-SalmaNeural) support",
+  "main": "api/tts.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "dependencies": {
+    "msedge-tts": "^2.1.1"
+  },
+  "keywords": [
+    "tts",
+    "edge-tts",
+    "vercel",
+    "serverless",
+    "arabic",
+    "egyptian-arabic",
+    "salma"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -20,10 +20,12 @@ import {
 } from '../services/voiceFeedbackService';
 import {
   TTS_FETCH_TIMEOUT_MS,
+  getTtsProxyUrl,
   resolveSpeechRecognitionModule,
   sanitizeSpeechText,
   setNeuralTtsFetchOverride,
   setNeuralTtsPlaybackOverride,
+  setTtsProxyUrlOverride,
   speakReply,
   stopSpeaking,
   type NeuralTtsAudioPayload,
@@ -583,15 +585,25 @@ async function runTests(): Promise<void> {
       'sanitizeSpeechText strips Arabic tashkeel diacritics, markdown, emojis, and slashes'
     );
 
-    // Primary Direct Egyptian Neural TTS (Edge Neural / StreamElements / Google Neural Arabic TTS)
-    let playedPrimaryPayload: NeuralTtsAudioPayload | null = null;
-    let primaryDoneCount = 0;
-    setNeuralTtsFetchOverride(async (url) => {
-      if (
-        url.includes('translate_tts') ||
-        url.includes('streamelements') ||
-        url.includes('SalmaNeural')
-      ) {
+    // Primary #1: Vercel Edge Neural TTS Proxy (EXPO_PUBLIC_TTS_PROXY_URL)
+    setTtsProxyUrlOverride('https://electronova-tts.vercel.app');
+    let capturedProxyUrl = '';
+    let capturedProxyMethod = '';
+    interface CapturedProxyBody {
+      text?: string;
+      voice?: string;
+    }
+    let capturedProxyBody: CapturedProxyBody | null = null;
+    let playedProxyPayload: NeuralTtsAudioPayload | null = null;
+    let proxyDoneCount = 0;
+
+    setNeuralTtsFetchOverride(async (url, init) => {
+      capturedProxyUrl = url;
+      capturedProxyMethod = init?.method ?? 'GET';
+      capturedProxyBody = init?.body
+        ? (JSON.parse(init.body) as CapturedProxyBody)
+        : null;
+      if (url.includes('electronova-tts.vercel.app/api/tts')) {
         return {
           ok: true,
           status: 200,
@@ -603,33 +615,47 @@ async function runTests(): Promise<void> {
       return { ok: false, status: 404, json: async () => ({}) };
     });
     setNeuralTtsPlaybackOverride(async (payload, onStart, onDone) => {
-      playedPrimaryPayload = payload;
+      playedProxyPayload = payload;
       onStart?.();
       onDone?.();
       return true;
     });
 
     await speakReply('منوّر يا فندم! أؤمرني', 'ar', () => {
-      primaryDoneCount += 1;
+      proxyDoneCount += 1;
     });
 
-    const primaryAudio = playedPrimaryPayload as NeuralTtsAudioPayload | null;
+    const proxyAudio = playedProxyPayload as NeuralTtsAudioPayload | null;
+    const bodyAr = capturedProxyBody as CapturedProxyBody | null;
     assert(
-      primaryAudio !== null &&
-        primaryAudio.provider === 'edge-neural' &&
-        primaryAudio.extension === 'mp3' &&
-        primaryAudio.mimeType === 'audio/mpeg' &&
-        primaryDoneCount === 1,
-      'speakReply prioritizes direct zero-key Egyptian neural voice (MP3) as primary online TTS'
+      getTtsProxyUrl() === 'https://electronova-tts.vercel.app' &&
+        capturedProxyUrl === 'https://electronova-tts.vercel.app/api/tts' &&
+        capturedProxyMethod === 'POST' &&
+        bodyAr?.voice === 'ar-EG-SalmaNeural' &&
+        proxyAudio !== null &&
+        proxyAudio.provider === 'edge-neural' &&
+        proxyAudio.extension === 'mp3' &&
+        proxyAudio.mimeType === 'audio/mpeg' &&
+        proxyDoneCount === 1,
+      'speakReply sends single clean POST to EXPO_PUBLIC_TTS_PROXY_URL with ar-EG-SalmaNeural and plays MP3'
     );
 
-    // Secondary Cloud Fallback: Gemini Neural TTS returning audio/wav base64
+    // English proxy routing
+    await speakReply('Hello! Welcome to ElectroNova.', 'en', () => {});
+    const bodyEn = capturedProxyBody as CapturedProxyBody | null;
+    assert(
+      bodyEn?.voice === 'en-US-JennyNeural',
+      'speakReply routes English requests to en-US-JennyNeural on the TTS proxy'
+    );
+
+    // Secondary Cloud Fallback: When proxy is unset or fails, falls back to Gemini Neural TTS
+    setTtsProxyUrlOverride('');
     let playedGeminiPayload: NeuralTtsAudioPayload | null = null;
     let geminiDoneCount = 0;
     process.env.EXPO_PUBLIC_GEMINI_API_KEY =
       process.env.EXPO_PUBLIC_GEMINI_API_KEY || 'test-tts-key';
     setNeuralTtsFetchOverride(async (url) => {
-      // Simulate primary edge/google endpoint down, only gemini tts responding
+      // Simulate proxy down, only gemini tts responding
       if (url.includes('generativelanguage.googleapis.com') && url.includes('tts')) {
         return {
           ok: true,
@@ -671,7 +697,7 @@ async function runTests(): Promise<void> {
         geminiAudio.provider === 'gemini-neural' &&
         geminiAudio.mimeType === 'audio/wav' &&
         geminiDoneCount === 1,
-      'speakReply falls back smoothly to Gemini Neural TTS (WAV) if primary neural endpoint is down'
+      'speakReply falls back smoothly to Gemini Neural TTS (WAV) if TTS proxy is unconfigured or down'
     );
 
     // Offline fallback path
@@ -814,6 +840,7 @@ async function runTests(): Promise<void> {
   setLlmTimeoutOverride(null);
   setNeuralTtsFetchOverride(null);
   setNeuralTtsPlaybackOverride(null);
+  setTtsProxyUrlOverride(null);
   resetResolvedGeminiModel();
 
   console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);

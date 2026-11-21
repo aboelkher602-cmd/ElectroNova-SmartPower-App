@@ -161,16 +161,38 @@ function getAzureSpeechConfig(): {
   };
 }
 
+let ttsProxyUrlOverride: string | null = null;
+
+/**
+ * Test hook: override or mock the Vercel TTS proxy URL in tests.
+ */
+export function setTtsProxyUrlOverride(url: string | null): void {
+  ttsProxyUrlOverride = url;
+}
+
+/**
+ * Retrieves the configured Vercel Edge Neural TTS Proxy URL (`EXPO_PUBLIC_TTS_PROXY_URL`).
+ */
+export function getTtsProxyUrl(): string {
+  if (ttsProxyUrlOverride !== null) return ttsProxyUrlOverride;
+  if (typeof process === 'undefined') return '';
+  return (
+    (process.env.EXPO_PUBLIC_TTS_PROXY_URL ?? '').trim() ||
+    (process.env.EXPO_PUBLIC_EDGE_TTS_URL ?? '').trim()
+  );
+}
+
 export function getEdgeSpeechConfig(): {
   arVoice: string;
   enVoice: string;
   customUrl: string;
 } {
+  const customUrl = getTtsProxyUrl();
   if (typeof process === 'undefined') {
     return {
       arVoice: 'ar-EG-SalmaNeural',
       enVoice: 'en-US-JennyNeural',
-      customUrl: '',
+      customUrl,
     };
   }
   return {
@@ -182,7 +204,7 @@ export function getEdgeSpeechConfig(): {
       (process.env.EXPO_PUBLIC_EN_VOICE ?? '').trim() ||
       (process.env.EXPO_PUBLIC_AZURE_EN_VOICE ?? '').trim() ||
       'en-US-JennyNeural',
-    customUrl: (process.env.EXPO_PUBLIC_EDGE_TTS_URL ?? '').trim(),
+    customUrl,
   };
 }
 
@@ -456,124 +478,63 @@ async function synthesizeAzureNeuralSpeech(
 }
 
 /**
- * Synthesizes speech using a direct, zero-key, high-speed Egyptian Arabic Neural voice
- * (Edge Neural `ar-EG-SalmaNeural` / `ar-EG-ShakirNeural` / StreamElements / Google Neural Arabic TTS)
- * returning MP3 audio bytes with zero quota or API keys required.
+ * Synthesizes speech using the Vercel-deployed Edge Neural TTS Proxy (`EXPO_PUBLIC_TTS_PROXY_URL`).
+ * Sends a single clean POST request to `${proxyUrl}/api/tts` with `{ text, voice }`,
+ * returning pure MP3 bytes (`ar-EG-SalmaNeural` / `en-US-JennyNeural`) in <400ms.
  */
-export async function synthesizeEdgeNeuralSpeech(
+export async function synthesizeProxyNeuralSpeech(
   cleanText: string,
   language: AppLanguage,
   fetchImpl: TtsFetchLike,
   signal?: AbortSignal
 ): Promise<NeuralTtsAudioPayload | null> {
+  const proxyBase = getTtsProxyUrl();
+  if (!proxyBase) return null;
+
   const edgeCfg = getEdgeSpeechConfig();
-  const voice = language === 'ar' ? edgeCfg.arVoice : edgeCfg.enVoice;
+  const isArabic = language === 'ar' || /[\u0600-\u06FF]/.test(cleanText);
+  const voice = isArabic ? edgeCfg.arVoice : edgeCfg.enVoice;
 
-  // 1. Try custom Edge TTS URL or StreamElements zero-key endpoint
-  const candidateUrls: string[] = [];
-  if (edgeCfg.customUrl) {
-    candidateUrls.push(
-      `${edgeCfg.customUrl}?voice=${encodeURIComponent(voice)}&text=${encodeURIComponent(cleanText)}`
-    );
-  }
-  candidateUrls.push(
-    `https://api.streamelements.com/kappa/v2/speech?voice=${encodeURIComponent(voice)}&text=${encodeURIComponent(cleanText)}`
-  );
+  const normalizedBase = proxyBase.replace(/\/+$/, '');
+  const targetUrl = normalizedBase.endsWith('/api/tts')
+    ? normalizedBase
+    : `${normalizedBase}/api/tts`;
 
-  for (const url of candidateUrls) {
-    if (signal?.aborted) return null;
-    try {
-      const res = await fetchImpl(url, {
-        method: 'GET',
-        headers: {
-          Accept: 'audio/mpeg, audio/mp3, audio/wav, */*',
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0',
-        },
-        signal,
-      });
-
-      if (res.ok && typeof res.arrayBuffer === 'function') {
-        const buf = await res.arrayBuffer();
-        const bytes = new Uint8Array(buf);
-        if (bytes.length > 0) {
-          return {
-            bytes,
-            base64: uint8ArrayToBase64(bytes),
-            mimeType: 'audio/mpeg',
-            extension: 'mp3',
-            provider: 'edge-neural',
-          };
-        }
-      }
-    } catch {
-      // Continue to next candidate
-    }
-  }
-
-  // 2. Direct high-speed zero-key Google Neural Arabic TTS HTTP stream
   try {
-    if (signal?.aborted) return null;
-    const targetLang = language === 'ar' ? 'ar' : 'en';
-    const chunks = splitTextForTts(cleanText, 180);
-    const audioBuffers: Uint8Array[] = [];
+    const res = await fetchImpl(targetUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'audio/mpeg, audio/mp3, */*',
+      },
+      body: JSON.stringify({
+        text: cleanText,
+        voice,
+      }),
+      signal,
+    });
 
-    for (const chunk of chunks) {
-      if (signal?.aborted) return null;
-      const ttsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&tl=${encodeURIComponent(targetLang)}&client=tw-ob&q=${encodeURIComponent(chunk)}`;
-      const res = await fetchImpl(ttsUrl, {
-        method: 'GET',
-        headers: {
-          Accept: 'audio/mpeg, audio/mp3, */*',
-          'User-Agent':
-            'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Mobile Safari/537.36',
-        },
-        signal,
-      });
-
-      if (!res.ok || typeof res.arrayBuffer !== 'function') {
-        return null;
-      }
-
-      const buf = await res.arrayBuffer();
-      const chunkBytes = new Uint8Array(buf);
-      if (chunkBytes.length === 0) return null;
-      audioBuffers.push(chunkBytes);
+    if (!res.ok || typeof res.arrayBuffer !== 'function') {
+      return null;
     }
 
-    if (audioBuffers.length === 1) {
-      const bytes = audioBuffers[0];
-      return {
-        bytes,
-        base64: uint8ArrayToBase64(bytes),
-        mimeType: 'audio/mpeg',
-        extension: 'mp3',
-        provider: 'edge-neural',
-      };
-    }
+    const buf = await res.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    if (bytes.length === 0) return null;
 
-    if (audioBuffers.length > 1) {
-      const totalLen = audioBuffers.reduce((sum, b) => sum + b.length, 0);
-      const combined = new Uint8Array(totalLen);
-      let offset = 0;
-      for (const b of audioBuffers) {
-        combined.set(b, offset);
-        offset += b.length;
-      }
-      return {
-        bytes: combined,
-        base64: uint8ArrayToBase64(combined),
-        mimeType: 'audio/mpeg',
-        extension: 'mp3',
-        provider: 'edge-neural',
-      };
-    }
+    return {
+      bytes,
+      base64: uint8ArrayToBase64(bytes),
+      mimeType: 'audio/mpeg',
+      extension: 'mp3',
+      provider: 'edge-neural',
+    };
   } catch {
-    // Continue to next candidate
+    return null;
   }
-
-  return null;
 }
+
+export const synthesizeEdgeNeuralSpeech = synthesizeProxyNeuralSpeech;
 
 async function synthesizeGeminiNeuralSpeech(
   cleanText: string,
@@ -906,13 +867,13 @@ export async function speakReply(
 
     try {
       const payload =
-        (await synthesizeAzureNeuralSpeech(
+        (await synthesizeProxyNeuralSpeech(
           cleanText,
           language,
           fetchImpl,
           controller?.signal
         )) ??
-        (await synthesizeEdgeNeuralSpeech(
+        (await synthesizeAzureNeuralSpeech(
           cleanText,
           language,
           fetchImpl,
