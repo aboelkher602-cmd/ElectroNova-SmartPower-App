@@ -5,33 +5,52 @@ node_modules/
 
 # Expo
 .expo/
+.expo-shared/
 dist/
 web-build/
 expo-env.d.ts
 
-# Native
+# Native & Android / iOS build artifacts
 .kotlin/
 *.orig.*
 *.jks
+*.apk
+*.aab
 *.p8
 *.p12
 *.key
 *.mobileprovision
+android/app/build/
+android/build/
+android/.gradle/
+android/app/.cxx/
+ios/build/
+ios/Pods/
 
 # Metro
 .metro-health-check*
 
-# debug
+# debug & logs
+*.log
 npm-debug.*
 yarn-debug.*
 yarn-error.*
 
-# macOS
+# OS
 .DS_Store
+Thumbs.db
 *.pem
 
 # local env files
-.env*.local
+.env
+.env.local
+.env.*
+.env.*.local
+!.env.example
+data/
+*.db
+*.db-shm
+*.db-wal
 
 # typescript
 *.tsbuildinfo

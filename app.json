@@ -1,17 +1,40 @@
 {
   "expo": {
-    "name": "SmartPowerStripMobile",
-    "slug": "SmartPowerStripMobile",
-    "version": "1.0.0",
+    "name": "ElectroNova",
+    "slug": "electronova",
+    "version": "2.0.0",
+    "scheme": "com.smartpower.stripmobile",
+    "description": "Electronova SmartPower S4 — Engineering The Next Generation of 4-channel smart power control.",
     "orientation": "portrait",
-    "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "icon": "./assets/electronova-logo.jpg",
+    "userInterfaceStyle": "automatic",
+    "backgroundColor": "#06070A",
+    "splash": {
+      "image": "./assets/electronova-logo.jpg",
+      "resizeMode": "contain",
+      "backgroundColor": "#06070A"
+    },
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.smartpower.stripmobile",
+      "userInterfaceStyle": "automatic",
+      "splash": {
+        "image": "./assets/electronova-logo.jpg",
+        "resizeMode": "contain",
+        "backgroundColor": "#06070A"
+      }
     },
     "android": {
+      "package": "com.smartpower.stripmobile",
+      "versionCode": 1,
+      "userInterfaceStyle": "automatic",
+      "splash": {
+        "image": "./assets/electronova-logo.jpg",
+        "resizeMode": "contain",
+        "backgroundColor": "#06070A"
+      },
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#06070A",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
@@ -19,7 +42,23 @@
       "predictiveBackGestureEnabled": false
     },
     "web": {
+      "bundler": "metro",
       "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Allow Electronova SmartPower to use the microphone for Arabic & English voice control. (السماح بالوصول للميكروفون للتحكم الصوتي)",
+          "speechRecognitionPermission": "Allow Electronova SmartPower to recognize spoken commands to control your outlets. (السماح بالتعرف على الصوت للتحكم بالمقابس)"
+        }
+      ],
+      "expo-web-browser",
+      "expo-secure-store"
+    ],
+    "extra": {
+      "productModel": "SmartPower S4 Matte",
+      "hardwareChannels": 4
     }
   }
 }
