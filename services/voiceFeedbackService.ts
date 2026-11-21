@@ -140,25 +140,25 @@ const TIME_GREETINGS: Record<
 > = {
   ar: {
     morning: [
-      'أَهلاً، صَباحُ الخَير! كَيفَ يُمكِنُني مُساعَدَتُك اليَوم؟',
-      'صَباحُ النّور! تُحِبُّ تَشغيلَ أَو إيقافَ أَيِّ جِهاز؟',
-      'صَباحُ الفُلّ! جاهِزٌ لِأَوامِرَك، نَبدأُ بِأَيِّ مَقبِس؟',
-      'أَهلاً بِكَ في يَومٍ جَديد! تَحتَ أَمرَك، أَتَحَكَّمُ في إيه؟',
+      'أهلا، صباح الخير! أقدر أساعدك إزاي النهاردة؟',
+      'صباح النور! تحب أشغل أو أطفي أي جهاز؟',
+      'صباح الفل! جاهز لأوامرك، نبدأ بأي مقبس؟',
+      'أهلا بيك في يوم جديد! تحت أمرك، أتحكم في إيه؟',
     ],
     afternoon: [
-      'أَهلاً بِكَ، طابَ يَومُك! تُحِبُّ أَتَحَكَّمَ في إيه؟',
-      'أَهلاً وَسَهلاً! تَحتَ أَمرَك، تُحِبُّ تَشغيلَ أَيِّ مَقبِس الآن؟',
-      'مَنَوَّر! قُل لي، ما الجِهازُ الَّذي تُريدُ التَّحَكُّمَ بِه؟',
+      'أهلا بيك، يومك جميل! تحب أتحكم في إيه؟',
+      'أهلا وسهلا! تحت أمرك، تحب تشغل أي مقبس دلوقتي؟',
+      'منور! قولي، إيه الجهاز اللي عايز تتحكم فيه؟',
     ],
     evening: [
-      'أَهلاً، مَساءُ الخَير! ما الجِهازُ الَّذي تُريدُ التَّحَكُّمَ بِه؟',
-      'مَساءُ النّور! تَحتَ أَمرَك، تُحِبُّ تَشغيلَ أَو إيقافَ إيه؟',
-      'مَساءُ الفُلّ! أنا أَسمَعُك، تُحِبُّ أَتَحَكَّمَ في أَيِّ مَقبِس؟',
+      'أهلا، مساء الخير! إيه الجهاز اللي عايز تتحكم فيه؟',
+      'مساء النور! تحت أمرك، تحب تشغل أو تطفي إيه؟',
+      'مساء الفل! أنا سامعك، تحب أتحكم في أي مقبس؟',
     ],
     night: [
-      'أَهلاً بِكَ، مَساءُ الخَير! تُحِبُّ إيقافَ الأَجهِزَة أَم تَحتاجُ شَيئاً؟',
-      'أَهلاً بِكَ في السَّهرَة! كَيفَ يُمكِنُني مُساعَدَتُك الآن؟',
-      'تُصبِحُ عَلى خَيرٍ مُقَدَّماً! هَل نُغلِقُ المُشتَرَك أَم نُشَغِّلُ جِهازاً؟',
+      'أهلا بيك، مساء الخير! تحب نطفي الأجهزة ولا محتاج حاجة؟',
+      'أهلا بيك في السهرة! أساعدك في إيه دلوقتي؟',
+      'تصبح على خير مقدما! نقفل المشترك ولا نشغل جهاز؟',
     ],
   },
   en: {
@@ -187,11 +187,11 @@ const TIME_GREETINGS: Record<
 
 const MIC_TAP_PROMPTS: Record<AppLanguage, readonly string[]> = {
   ar: [
-    'تَحتَ أَمرَك، أنا أَسمَعُك الآن',
-    'جاهِز، قُل اسمَ المَقبِس الَّذي تُريدُه',
-    'أَيوَه مَعاك، تُحِبُّ تَشغيلَ أَو إيقافَ إيه؟',
-    'سامِعَك كُوَيِّس، اتفَضَّل قُل أَمرَك',
-    'بِكُلِّ سُرور، ما الَّذي أَفعَلُهُ الآن؟',
+    'تحت أمرك، أنا سامعك دلوقتي',
+    'جاهز، قول اسم المقبس اللي عايزه',
+    'أيوة معاك، تحب تشغل أو تطفي إيه؟',
+    'سامعك كويس، اتفضل قول أمرك',
+    'بكل سرور، تحب أعملك إيه دلوقتي؟',
   ],
   en: [
     "I'm listening! Which outlet should I control?",
@@ -201,6 +201,76 @@ const MIC_TAP_PROMPTS: Record<AppLanguage, readonly string[]> = {
     'All ears! Which socket do you want on or off?',
   ],
 };
+
+const WARM_OPENING_GREETINGS: Record<AppLanguage, readonly string[]> = {
+  ar: [
+    'أهلاً بيك يا هندسة، إلكترونوفا معاك! تحب أشغّل أو أفصل إيه النهاردة؟',
+    'منوّر يا فندم! جاهز أتحكم في كل أجهزة المشترك، أؤمرني.',
+    'يا هلا! قولّي محتاج إيه في الكهرباء أو الأجهزة وأنا تحت أمرك.',
+    'أهلاً وسهلاً يا هندسة، كل مقابس إلكترونوفا جاهزة! نبدأ بإيه؟',
+  ],
+  en: [
+    'Welcome back! ElectroNova is right here—what should I switch on or off today?',
+    'Great to hear you! Ready to control all your outlets—just say the word.',
+    'Hey there! Tell me what you need with your power strip and I am on it.',
+    'Hello! ElectroNova is listening—which device can I take care of for you?',
+  ],
+};
+
+const WARM_CLOSING_FAREWELLS: Record<
+  AppLanguage,
+  { general: readonly string[]; goodnight: readonly string[] }
+> = {
+  ar: {
+    general: [
+      'العفو يا هندسة، تحت أمرك في أي وقت! يومك سعيد.',
+      'تم يا فندم، لو احتجت أي حاجة أنا موجود دايماً. في أمان الله!',
+      'على راسي يا فندم، تقدر تناديني في أي وقت. مع السلامة!',
+    ],
+    goodnight: [
+      'تصبح على ألف خير يا هندسة، نورتني!',
+      'وانت من أهله يا فندم، تصبح على خير وأحلام سعيدة!',
+    ],
+  },
+  en: {
+    general: [
+      'Anytime! Happy to help whenever you need me. Have a wonderful day!',
+      'All set! I am always here if you need anything else. Take care!',
+      'My pleasure! Just call anytime you need a hand with your devices.',
+    ],
+    goodnight: [
+      'Good night and rest well! Glad I could help.',
+      'Sleep well! Everything is safe for the night.',
+    ],
+  },
+};
+
+export const LOCAL_AR_SPEECH_RATE = 0.98;
+export const LOCAL_AR_SPEECH_PITCH = 1.02;
+
+/**
+ * Generates a warm, non-repeating Egyptian Arabic (or English) opening greeting
+ * when the Voice Assistant modal opens.
+ */
+export function buildWarmOpeningGreeting(language: AppLanguage): string {
+  const candidates =
+    WARM_OPENING_GREETINGS[language] ?? WARM_OPENING_GREETINGS.en;
+  return pickFreshPrompt(`opening:${language}`, candidates);
+}
+
+/**
+ * Generates a warm, non-repeating Egyptian Arabic (or English) closing farewell
+ * when the user ends or dismisses the voice session.
+ */
+export function buildWarmClosingFarewell(
+  language: AppLanguage,
+  variant: 'general' | 'goodnight' = 'general'
+): string {
+  const pool =
+    WARM_CLOSING_FAREWELLS[language]?.[variant] ??
+    WARM_CLOSING_FAREWELLS.en[variant];
+  return pickFreshPrompt(`closing:${language}:${variant}`, pool);
+}
 
 /**
  * Generates a fresh, non-repeating time-of-day greeting for Voice Control modal open.
@@ -248,12 +318,11 @@ function scoreVoiceCandidate(voice: Voice, lang: AppLanguage): number {
   if (lang === 'ar') {
     if (normalizedLang === 'ar-eg') {
       localeScore = 300;
-    } else if (
-      normalizedLang === 'ar-sa' ||
-      normalizedLang === 'ar-ae' ||
-      normalizedLang === 'ar-jo' ||
-      normalizedLang === 'ar-xa'
-    ) {
+    } else if (normalizedLang === 'ar-xa') {
+      localeScore = 240;
+    } else if (normalizedLang === 'ar-sa') {
+      localeScore = 220;
+    } else if (normalizedLang === 'ar-ae' || normalizedLang === 'ar-jo') {
       localeScore = 200;
     } else if (normalizedLang.startsWith('ar')) {
       localeScore = 100;
@@ -273,13 +342,17 @@ function scoreVoiceCandidate(voice: Voice, lang: AppLanguage): number {
   }
 
   let qualityBonus = 0;
-  if (qualityStr === 'enhanced') qualityBonus += 40;
+  if (qualityStr === 'enhanced') qualityBonus += 50;
   if (
     idLower.includes('network') ||
     nameLower.includes('network') ||
-    idLower.includes('ar-eg-x-')
+    idLower.includes('neural') ||
+    nameLower.includes('neural') ||
+    idLower.includes('wavenet') ||
+    idLower.includes('ar-eg-x-') ||
+    idLower.includes('ar-xa-x-')
   ) {
-    qualityBonus += 30;
+    qualityBonus += 35;
   }
   if (idLower.includes('compact') || nameLower.includes('compact')) {
     qualityBonus -= 10;
@@ -360,6 +433,20 @@ export async function stopVoiceFeedback(): Promise<void> {
 }
 
 /**
+ * Strips Arabic diacritics/tashkeel (`\u064B-\u065F`, `\u0670`, tatweel `\u0640`),
+ * emojis, markdown symbols, and slashes so TTS engines pronounce sentences fluidly without
+ * stuttering or reading broken syllables or literal code punctuation.
+ */
+export function sanitizeSpeechText(text: string): string {
+  return text
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0E}\u{FE0F}]/gu, ' ')
+    .replace(/[\\/*_`#~>|[\]{}()]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
  * Speaks a phrase via `expo-speech`, interrupting any prior utterance first
  * so responses never talk over each other, using natural Arabic/English prosody.
  */
@@ -369,7 +456,8 @@ export async function speakVoiceFeedback(
   callbacks?: SpeakCallbacks
 ): Promise<void> {
   const speech = getSpeechModule();
-  if (!speech || !text.trim()) {
+  const cleanText = sanitizeSpeechText(text);
+  if (!speech || !cleanText) {
     callbacks?.onDone?.();
     return;
   }
@@ -378,11 +466,11 @@ export async function speakVoiceFeedback(
   const preferred = await resolveBestVoice(lang);
 
   try {
-    speech.speak(text, {
+    speech.speak(cleanText, {
       language: preferred.language,
       voice: preferred.voiceIdentifier,
-      rate: lang === 'ar' ? 1.0 : 0.98,
-      pitch: lang === 'ar' ? 1.02 : 1.0,
+      rate: lang === 'ar' ? LOCAL_AR_SPEECH_RATE : 0.98,
+      pitch: lang === 'ar' ? LOCAL_AR_SPEECH_PITCH : 1.0,
       onStart: callbacks?.onStart,
       onDone: callbacks?.onDone,
       onStopped: callbacks?.onStopped,

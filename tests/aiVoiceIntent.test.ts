@@ -1,13 +1,33 @@
 import {
+  CLOUD_LLM_TIMEOUT_MS,
   MAX_AI_HISTORY_TURNS,
+  isValidGroqApiKey,
+  resetResolvedGeminiModel,
   resolveAiVoiceIntent,
   setAiFetchOverride,
   setGeminiApiKeyOverride,
+  setGroqApiKeyOverride,
+  setLlmTimeoutOverride,
   trimConversationHistory,
   type AiConversationTurn,
   type AiVoiceOutletInput,
 } from '../services/aiVoiceIntentService';
-import { speakReply, stopSpeaking } from '../services/voiceSpeechService';
+import {
+  LOCAL_AR_SPEECH_PITCH,
+  LOCAL_AR_SPEECH_RATE,
+  buildWarmClosingFarewell,
+  buildWarmOpeningGreeting,
+} from '../services/voiceFeedbackService';
+import {
+  TTS_FETCH_TIMEOUT_MS,
+  resolveSpeechRecognitionModule,
+  sanitizeSpeechText,
+  setNeuralTtsFetchOverride,
+  setNeuralTtsPlaybackOverride,
+  speakReply,
+  stopSpeaking,
+  type NeuralTtsAudioPayload,
+} from '../services/voiceSpeechService';
 
 let passed = 0;
 let failed = 0;
@@ -30,8 +50,9 @@ const SAMPLE_OUTLETS: AiVoiceOutletInput[] = [
 ];
 
 async function runTests(): Promise<void> {
-  console.log('\n[Suite 1] Colloquial Egyptian Arabic via Gemini 2.5 Flash');
+  console.log('\n[Suite 1] Gemini-First Routing & Instant 503/429 Model Failover');
   {
+    resetResolvedGeminiModel();
     let capturedUrl = '';
     interface CapturedGeminiBody {
       generationConfig?: {
@@ -71,7 +92,7 @@ async function runTests(): Promise<void> {
     });
 
     const result = await resolveAiVoiceIntent({
-      transcript: 'الجو ضلمة أوي هنا',
+      transcript: 'شغل المصابيح كلها',
       outlets: SAMPLE_OUTLETS,
       language: 'ar',
     });
@@ -79,9 +100,9 @@ async function runTests(): Promise<void> {
     const parsedBody = capturedBody as CapturedGeminiBody | null;
     assert(
       capturedUrl.includes(
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent'
       ),
-      'Calls Gemini 2.5 Flash generateContent endpoint'
+      'Routes natural Arabic command directly to fastest gemini-3.5-flash-lite first'
     );
     assert(
       parsedBody?.generationConfig?.responseMimeType === 'application/json' &&
@@ -98,24 +119,103 @@ async function runTests(): Promise<void> {
         result.source === 'gemini',
       'Parses colloquial Egyptian lighting request into channel 3 ON with followUpExpected=true'
     );
+
+    // Verify 503 / 429 instantly fails over through gemini-3.5-flash-lite -> gemini-flash-latest -> gemini-3.8-flash and caches the winner
+    resetResolvedGeminiModel();
+    const calledUrls: string[] = [];
+    setAiFetchOverride(async (url) => {
+      calledUrls.push(url);
+      if (url.includes('gemini-3.5-flash-lite')) {
+        return {
+          ok: false,
+          status: 503,
+          json: async () => ({ error: { message: 'High demand' } }),
+          text: async () => 'Service temporarily unavailable',
+        };
+      }
+      if (url.includes('gemini-flash-latest')) {
+        return {
+          ok: false,
+          status: 429,
+          json: async () => ({ error: { message: 'Rate limit exceeded' } }),
+          text: async () => 'Too Many Requests',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      understood: true,
+                      actions: [],
+                      reply: 'وانت من أهله! تحب أفصل الأجهزة غير الأساسية قبل ما تنام؟',
+                      followUpExpected: true,
+                      requiresCriticalConfirm: false,
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    });
+
+    const goodNight = await resolveAiVoiceIntent({
+      transcript: 'تصبح على خير',
+      outlets: SAMPLE_OUTLETS,
+      language: 'ar',
+    });
+    assert(
+      calledUrls.length === 3 &&
+        calledUrls[0].includes('gemini-3.5-flash-lite') &&
+        calledUrls[1].includes('gemini-flash-latest') &&
+        calledUrls[2].includes('gemini-3.8-flash') &&
+        goodNight.source === 'gemini' &&
+        goodNight.modelUsed === 'gemini-3.8-flash' &&
+        goodNight.followUpExpected === true,
+      'Fails over instantly on 503/429 (gemini-3.5-flash-lite -> gemini-flash-latest -> gemini-3.8-flash)'
+    );
+
+    // Next turn reuses the cached working model first
+    const cachedFollowUp = await resolveAiVoiceIntent({
+      transcript: 'أيوة',
+      outlets: SAMPLE_OUTLETS,
+      language: 'ar',
+    });
+    assert(
+      calledUrls.length === 4 &&
+        calledUrls[3].includes('gemini-3.8-flash') &&
+        cachedFollowUp.modelUsed === 'gemini-3.8-flash',
+      'Caches the succeeding model for subsequent turns with zero failover overhead'
+    );
   }
 
-  console.log('\n[Suite 2] Multi-Turn Context & 4-Turn History Trimming');
+  console.log('\n[Suite 2] 6-Turn Rolling Memory & Continuous Turn-Taking');
   {
+    resetResolvedGeminiModel();
     const longHistory: AiConversationTurn[] = [
       { role: 'user', text: 'turn 1' },
       { role: 'assistant', text: 'reply 1' },
       { role: 'user', text: 'turn 2' },
       { role: 'assistant', text: 'reply 2' },
+      { role: 'user', text: 'turn 3' },
+      { role: 'assistant', text: 'reply 3' },
       { role: 'user', text: 'الجو ضلمة' },
       { role: 'assistant', text: 'تحب أشغل لمبة المكتب؟' },
     ];
     const trimmed = trimConversationHistory(longHistory);
     assert(
-      trimmed.length === MAX_AI_HISTORY_TURNS &&
+      MAX_AI_HISTORY_TURNS === 6 &&
+        trimmed.length === MAX_AI_HISTORY_TURNS &&
         trimmed[0].text === 'turn 2' &&
-        trimmed[3].text === 'تحب أشغل لمبة المكتب؟',
-      'trimConversationHistory caps history to the latest 4 turns'
+        trimmed[5].text === 'تحب أشغل لمبة المكتب؟',
+      'trimConversationHistory caps rolling memory to the latest 6 turns'
     );
 
     let capturedContentsLength = 0;
@@ -134,7 +234,7 @@ async function runTests(): Promise<void> {
               content: {
                 parts: [
                   {
-                    text: '```json\n{"understood":true,"actions":[{"channel":3,"state":"ON"}],"reply":"تم تشغيل لمبة المكتب.","followUpExpected":false,"requiresCriticalConfirm":false}\n```',
+                    text: '```json\n{"understood":true,"actions":[],"reply":"تحت أمرك، يومك سعيد!","followUpExpected":false,"requiresCriticalConfirm":false,"dismiss":true}\n```',
                   },
                 ],
               },
@@ -144,8 +244,8 @@ async function runTests(): Promise<void> {
       };
     });
 
-    const followUp = await resolveAiVoiceIntent({
-      transcript: 'أيوه شغّلها',
+    const closingTurn = await resolveAiVoiceIntent({
+      transcript: 'شكراً تمام كده',
       outlets: SAMPLE_OUTLETS,
       language: 'ar',
       history: longHistory,
@@ -153,20 +253,21 @@ async function runTests(): Promise<void> {
 
     assert(
       capturedContentsLength === MAX_AI_HISTORY_TURNS + 1,
-      'Sends last 4 history turns plus current user prompt to Gemini'
+      'Sends last 6 history turns plus current user prompt to Gemini'
     );
     assert(
-      followUp.understood &&
-        followUp.actions.length === 1 &&
-        followUp.actions[0].channel === 3 &&
-        followUp.followUpExpected === false,
-      'Executes multi-turn follow-up confirmation even with markdown code fences'
+      closingTurn.understood &&
+        closingTurn.followUpExpected === false &&
+        closingTurn.dismiss === true,
+      'Closes continuous conversation cleanly (followUpExpected=false) on farewell'
     );
   }
 
   console.log('\n[Suite 3] Critical Outlet Safety Protection');
   {
+    resetResolvedGeminiModel();
     setGeminiApiKeyOverride('');
+    setGroqApiKeyOverride('');
     setAiFetchOverride(null);
 
     const masterOffFallback = await resolveAiVoiceIntent({
@@ -179,8 +280,9 @@ async function runTests(): Promise<void> {
       masterOffFallback.understood &&
         !targetsCritical &&
         masterOffFallback.actions.length === 3 &&
-        masterOffFallback.requiresCriticalConfirm === false,
-      'Turn-off-all automatically protects critical channel 2 (الراوتر)'
+        masterOffFallback.requiresCriticalConfirm === false &&
+        Boolean(masterOffFallback.diagnostic),
+      'Turn-off-all protects critical channel 2 (الراوتر) and exposes dev diagnostic when API key is empty'
     );
 
     const explicitCriticalOff = await resolveAiVoiceIntent({
@@ -199,10 +301,12 @@ async function runTests(): Promise<void> {
     );
   }
 
-  console.log('\n[Suite 4] Offline & Missing Key / Network Failure Fallbacks');
+  console.log('\n[Suite 4] Offline & HTTP Failure Fallbacks + Groq Failover + Egyptian Local NLU');
   {
+    resetResolvedGeminiModel();
     let fetchCalled = false;
     setGeminiApiKeyOverride('unit-test-gemini-key');
+    setGroqApiKeyOverride('');
     setAiFetchOverride(async () => {
       fetchCalled = true;
       return { ok: false, status: 503, json: async () => ({}) };
@@ -236,40 +340,350 @@ async function runTests(): Promise<void> {
         httpErrorFallback.source === 'local' &&
         httpErrorFallback.actions.length === 1 &&
         httpErrorFallback.actions[0].channel === 4 &&
-        httpErrorFallback.actions[0].state === 'ON',
-      'Gemini HTTP 503 smoothly falls back to local English parser'
+        httpErrorFallback.actions[0].state === 'ON' &&
+        Boolean(httpErrorFallback.diagnostic?.includes('503')),
+      'Gemini HTTP 503 falls back cleanly with clear HTTP 503 diagnostic'
     );
 
-    setGeminiApiKeyOverride('');
-    const dismissRes = await resolveAiVoiceIntent({
-      transcript: 'خلاص شكرا',
+    // Instant 0ms Groq failover on Gemini 503 when key starts with `gsk_`
+    resetResolvedGeminiModel();
+    setGeminiApiKeyOverride('unit-test-gemini-key');
+    setGroqApiKeyOverride('gsk_unit_test_groq_key');
+    const failoverUrls: string[] = [];
+    let groqAuthHeader = '';
+    let groqModelSent = '';
+    let groqResponseFormatType = '';
+    setAiFetchOverride(async (url, init) => {
+      failoverUrls.push(url);
+      if (url.includes('generativelanguage.googleapis.com')) {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      groqAuthHeader = init?.headers?.Authorization ?? '';
+      const parsed = JSON.parse(init?.body ?? '{}') as {
+        model?: string;
+        response_format?: { type?: string };
+      };
+      groqModelSent = parsed.model ?? '';
+      groqResponseFormatType = parsed.response_format?.type ?? '';
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  understood: true,
+                  actions: [{ channel: 3, state: 'ON' }],
+                  reply: 'نورتلك لمبة المكتب يا باشا، تحب أعمل حاجة تانية؟',
+                  followUpExpected: true,
+                  requiresCriticalConfirm: false,
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    });
+
+    const groqResult = await resolveAiVoiceIntent({
+      transcript: 'الجو ضلمة أوي',
+      outlets: SAMPLE_OUTLETS,
+      language: 'ar',
+      history: [{ role: 'user', text: 'مساء الخير' }],
+    });
+
+    assert(
+      CLOUD_LLM_TIMEOUT_MS === 4500 &&
+        TTS_FETCH_TIMEOUT_MS === 5000 &&
+        isValidGroqApiKey('gsk_unit_test_groq_key') &&
+        !isValidGroqApiKey('not_a_groq_key'),
+      'Enforces 4500ms LLM / 5000ms TTS strict timeouts and validates gsk_ Groq key prefix'
+    );
+    assert(
+      failoverUrls.length === 2 &&
+        failoverUrls[0].includes('gemini-3.5-flash-lite') &&
+        failoverUrls[1] === 'https://api.groq.com/openai/v1/chat/completions' &&
+        groqAuthHeader === 'Bearer gsk_unit_test_groq_key' &&
+        groqModelSent === 'llama-3.3-70b-versatile' &&
+        groqResponseFormatType === 'json_object' &&
+        groqResult.source === 'groq' &&
+        groqResult.modelUsed === 'llama-3.3-70b-versatile' &&
+        groqResult.actions.length === 1 &&
+        groqResult.actions[0].channel === 3,
+      'Fails over immediately (0ms, no retry loop) on Gemini 503 to Groq llama-3.3-70b-versatile when key starts with gsk_'
+    );
+
+    // Invalid Groq key (not starting with gsk_) is skipped cleanly with clear diagnostic hint
+    resetResolvedGeminiModel();
+    setGeminiApiKeyOverride('unit-test-gemini-key');
+    setGroqApiKeyOverride('invalid-groq-key-without-prefix');
+    let groqCalledWithBadKey = false;
+    setAiFetchOverride(async (url) => {
+      if (url.includes('api.groq.com')) {
+        groqCalledWithBadKey = true;
+      }
+      return { ok: false, status: 503, json: async () => ({}) };
+    });
+
+    const skippedGroq = await resolveAiVoiceIntent({
+      transcript: 'شغل شاشة الاستوديو',
       outlets: SAMPLE_OUTLETS,
       language: 'ar',
     });
     assert(
-      dismissRes.understood && dismissRes.dismiss === true && dismissRes.followUpExpected === false,
-      'Local fallback preserves voice dismiss command handling'
+      !groqCalledWithBadKey &&
+        skippedGroq.source === 'local' &&
+        Boolean(skippedGroq.diagnostic?.includes('gsk_')),
+      'Skips Groq when EXPO_PUBLIC_GROQ_API_KEY lacks gsk_ prefix and logs clear gsk_ hint'
+    );
+
+    // Fast timeout on hanging Gemini request fails over immediately to Groq
+    resetResolvedGeminiModel();
+    setLlmTimeoutOverride(60);
+    setGeminiApiKeyOverride('unit-test-gemini-key');
+    setGroqApiKeyOverride('gsk_fast_timeout_key');
+    setAiFetchOverride(async (url, init) => {
+      if (url.includes('generativelanguage.googleapis.com')) {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new Error('Aborted due to timeout')),
+            { once: true }
+          );
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  understood: true,
+                  actions: [{ channel: 1, state: 'ON' }],
+                  reply: 'شغلتلك شاشة الاستوديو فورا.',
+                  followUpExpected: false,
+                  requiresCriticalConfirm: false,
+                }),
+              },
+            },
+          ],
+        }),
+      };
+    });
+
+    const tStart = Date.now();
+    const timeoutFailover = await resolveAiVoiceIntent({
+      transcript: 'شغل الشاشة',
+      outlets: SAMPLE_OUTLETS,
+      language: 'ar',
+    });
+    const elapsedMs = Date.now() - tStart;
+    setLlmTimeoutOverride(null);
+    assert(
+      timeoutFailover.source === 'groq' &&
+        timeoutFailover.actions.length === 1 &&
+        timeoutFailover.actions[0].channel === 1 &&
+        elapsedMs < 1000,
+      'AbortController timeout cancels hung Gemini request and fails over immediately to Groq'
+    );
+
+    // External caller AbortController cancels in-flight request cleanly when newer speech arrives
+    const callerAbort = new AbortController();
+    callerAbort.abort();
+    const abortedResult = await resolveAiVoiceIntent({
+      transcript: 'شغل المصابيح',
+      outlets: SAMPLE_OUTLETS,
+      language: 'ar',
+      signal: callerAbort.signal,
+    });
+    assert(
+      abortedResult.aborted === true && abortedResult.actions.length === 0,
+      'External AbortSignal cancels stale AI request cleanly without executing actions'
+    );
+
+    // Upgraded Smart Egyptian Local NLU when offline / no cloud keys
+    setGeminiApiKeyOverride('');
+    setGroqApiKeyOverride('');
+    setAiFetchOverride(null);
+
+    const lightsLocal = await resolveAiVoiceIntent({
+      transcript: 'شغل المصابيح كلها',
+      outlets: SAMPLE_OUTLETS,
+      language: 'ar',
+    });
+    assert(
+      lightsLocal.understood &&
+        lightsLocal.actions.length === 1 &&
+        lightsLocal.actions[0].channel === 3 &&
+        lightsLocal.actions[0].state === 'ON',
+      'Smart Egyptian local NLU maps "شغل المصابيح كلها" to lamp outlet ON'
+    );
+
+    const exceptLocal = await resolveAiVoiceIntent({
+      transcript: 'اقفل كله ما عدا النت',
+      outlets: [
+        { id: 1, name: 'شاشة الاستوديو', isOn: true, isCritical: false },
+        { id: 2, name: 'الراوتر', isOn: true, isCritical: true },
+        { id: 3, name: 'لمبة المكتب', isOn: true, isCritical: false },
+        { id: 4, name: 'ماكينة القهوة', isOn: true, isCritical: false },
+      ],
+      language: 'ar',
+    });
+    assert(
+      exceptLocal.understood &&
+        !exceptLocal.actions.some((a) => a.channel === 2) &&
+        exceptLocal.actions.length === 3 &&
+        exceptLocal.actions.every((a) => a.state === 'OFF'),
+      'Smart Egyptian local NLU handles "اقفل كله ما عدا النت" keeping Router on'
+    );
+
+    const goodnightLocal = await resolveAiVoiceIntent({
+      transcript: 'تصبح على خير',
+      outlets: [
+        { id: 1, name: 'شاشة الاستوديو', isOn: true, isCritical: false },
+        { id: 2, name: 'الراوتر', isOn: true, isCritical: true },
+      ],
+      language: 'ar',
+    });
+    assert(
+      goodnightLocal.understood &&
+        goodnightLocal.actions.length === 0 &&
+        goodnightLocal.followUpExpected === true &&
+        goodnightLocal.reply.includes('وانت من أهله'),
+      'Smart Egyptian local NLU responds warmly to "تصبح على خير" and offers sleep shutoff'
+    );
+
+    const greetingLocal = await resolveAiVoiceIntent({
+      transcript: 'إزيك',
+      outlets: SAMPLE_OUTLETS,
+      language: 'ar',
+    });
+    const statusLocal = await resolveAiVoiceIntent({
+      transcript: 'إيه اللي شغال',
+      outlets: SAMPLE_OUTLETS,
+      language: 'ar',
+    });
+    assert(
+      greetingLocal.understood &&
+        greetingLocal.followUpExpected &&
+        statusLocal.understood &&
+        statusLocal.reply.includes('الراوتر'),
+      'Smart Egyptian local NLU handles warm greetings and live status questions'
     );
   }
 
-  console.log('\n[Suite 5] voiceSpeechService (TTS Wrapper Safety)');
+  console.log('\n[Suite 5] Neural TTS Sanitizer, Playback & Safe Fallback');
   {
-    let doneCount = 0;
-    await speakReply('أهلاً بك في إلكترونوفا', 'ar', () => {
-      doneCount += 1;
-    });
+    const sanitized = sanitizeSpeechText('تَمَّ تَشغيل **لَمبَة المَكتَب** 💡✨ / (1) \\ 2');
     assert(
-      doneCount === 1,
-      'speakReply invokes onDone exactly once in headless/unavailable TTS environments'
+      sanitized === 'تم تشغيل لمبة المكتب 1 2',
+      'sanitizeSpeechText strips Arabic tashkeel diacritics, markdown, emojis, and slashes'
     );
 
-    let emptyDoneCount = 0;
-    await speakReply('   ', 'en', () => {
-      emptyDoneCount += 1;
+    // Primary Direct Egyptian Neural TTS (Edge Neural / StreamElements / Google Neural Arabic TTS)
+    let playedPrimaryPayload: NeuralTtsAudioPayload | null = null;
+    let primaryDoneCount = 0;
+    setNeuralTtsFetchOverride(async (url) => {
+      if (
+        url.includes('translate_tts') ||
+        url.includes('streamelements') ||
+        url.includes('SalmaNeural')
+      ) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({}),
+          arrayBuffer: async () =>
+            new Uint8Array([255, 251, 144, 100, 0, 0, 0, 0]).buffer,
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
     });
+    setNeuralTtsPlaybackOverride(async (payload, onStart, onDone) => {
+      playedPrimaryPayload = payload;
+      onStart?.();
+      onDone?.();
+      return true;
+    });
+
+    await speakReply('منوّر يا فندم! أؤمرني', 'ar', () => {
+      primaryDoneCount += 1;
+    });
+
+    const primaryAudio = playedPrimaryPayload as NeuralTtsAudioPayload | null;
     assert(
-      emptyDoneCount === 1,
-      'speakReply with blank text invokes onDone immediately without throwing'
+      primaryAudio !== null &&
+        primaryAudio.provider === 'edge-neural' &&
+        primaryAudio.extension === 'mp3' &&
+        primaryAudio.mimeType === 'audio/mpeg' &&
+        primaryDoneCount === 1,
+      'speakReply prioritizes direct zero-key Egyptian neural voice (MP3) as primary online TTS'
+    );
+
+    // Secondary Cloud Fallback: Gemini Neural TTS returning audio/wav base64
+    let playedGeminiPayload: NeuralTtsAudioPayload | null = null;
+    let geminiDoneCount = 0;
+    process.env.EXPO_PUBLIC_GEMINI_API_KEY =
+      process.env.EXPO_PUBLIC_GEMINI_API_KEY || 'test-tts-key';
+    setNeuralTtsFetchOverride(async (url) => {
+      // Simulate primary edge/google endpoint down, only gemini tts responding
+      if (url.includes('generativelanguage.googleapis.com') && url.includes('tts')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: 'audio/wav',
+                        data: 'UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=',
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    setNeuralTtsPlaybackOverride(async (payload, onStart, onDone) => {
+      playedGeminiPayload = payload;
+      onStart?.();
+      onDone?.();
+      return true;
+    });
+
+    await speakReply('أَهلاً بِكَ في إلكترونوفا ✨', 'ar', () => {
+      geminiDoneCount += 1;
+    });
+
+    const geminiAudio = playedGeminiPayload as NeuralTtsAudioPayload | null;
+    assert(
+      geminiAudio !== null &&
+        geminiAudio.provider === 'gemini-neural' &&
+        geminiAudio.mimeType === 'audio/wav' &&
+        geminiDoneCount === 1,
+      'speakReply falls back smoothly to Gemini Neural TTS (WAV) if primary neural endpoint is down'
+    );
+
+    // Offline fallback path
+    setNeuralTtsPlaybackOverride(null);
+    setNeuralTtsFetchOverride(null);
+    let fallbackDoneCount = 0;
+    await speakReply('أهلا بك في إلكترونوفا', 'ar', () => {
+      fallbackDoneCount += 1;
+    }, { preferOffline: true });
+    assert(
+      fallbackDoneCount === 1,
+      'speakReply falls back safely to local expo-speech when offline/preferOffline and invokes onDone once'
     );
 
     let stopThrew = false;
@@ -278,12 +692,129 @@ async function runTests(): Promise<void> {
     } catch {
       stopThrew = true;
     }
-    assert(!stopThrew, 'stopSpeaking resolves cleanly when TTS module is unavailable');
+    assert(!stopThrew, 'stopSpeaking interrupts cleanly without throwing');
+  }
+
+  console.log('\n[Suite 6] Warm Egyptian Greetings/Closings, Prosody & Expo Go Native-Module Safety');
+  {
+    const openAr1 = buildWarmOpeningGreeting('ar');
+    const openAr2 = buildWarmOpeningGreeting('ar');
+    const openEn1 = buildWarmOpeningGreeting('en');
+    const openEn2 = buildWarmOpeningGreeting('en');
+    assert(
+      openAr1.length > 0 &&
+        openAr2.length > 0 &&
+        openAr1 !== openAr2 &&
+        openEn1.length > 0 &&
+        openEn1 !== openEn2,
+      'buildWarmOpeningGreeting cycles non-repeating warm Egyptian & English opening phrases'
+    );
+
+    const closeAr1 = buildWarmClosingFarewell('ar', 'general');
+    const closeAr2 = buildWarmClosingFarewell('ar', 'general');
+    const goodnightAr = buildWarmClosingFarewell('ar', 'goodnight');
+    assert(
+      closeAr1.length > 0 &&
+        closeAr1 !== closeAr2 &&
+        goodnightAr.includes('خير'),
+      'buildWarmClosingFarewell returns varied warm Egyptian closings and goodnight farewells'
+    );
+
+    setGeminiApiKeyOverride('');
+    setGroqApiKeyOverride('');
+    setAiFetchOverride(null);
+    for (const phrase of ['شكراً', 'تمام كده', 'سلام', 'اقفل']) {
+      const farewellRes = await resolveAiVoiceIntent({
+        transcript: phrase,
+        outlets: SAMPLE_OUTLETS,
+        language: 'ar',
+      });
+      assert(
+        farewellRes.understood &&
+          farewellRes.dismiss === true &&
+          farewellRes.followUpExpected === false &&
+          farewellRes.reply.length > 0,
+        `Closing phrase "${phrase}" triggers warm farewell with dismiss=true`
+      );
+    }
+
+    const goodnightQuiet = await resolveAiVoiceIntent({
+      transcript: 'تصبح على خير',
+      outlets: [
+        { id: 1, name: 'شاشة الاستوديو', isOn: false, isCritical: false },
+        { id: 2, name: 'الراوتر', isOn: true, isCritical: true },
+      ],
+      language: 'ar',
+    });
+    assert(
+      goodnightQuiet.understood &&
+        goodnightQuiet.dismiss === true &&
+        goodnightQuiet.followUpExpected === false &&
+        goodnightQuiet.reply.includes('خير'),
+      '"تصبح على خير" when non-critical outlets are off responds with warm goodnight closing'
+    );
+
+    assert(
+      LOCAL_AR_SPEECH_RATE === 0.98 && LOCAL_AR_SPEECH_PITCH === 1.02,
+      'Local Arabic expo-speech fallback uses smooth 0.98 rate and 1.02 pitch'
+    );
+
+    // Expo Go missing-native-module guard: checks requireOptionalNativeModule FIRST and never calls require('expo-speech-recognition')
+    let packageRequireInvokedWhenMissing = false;
+    const absentNativeResult = resolveSpeechRecognitionModule({
+      platformOS: 'android',
+      probeNativeModule: () => null,
+      loadPackage: () => {
+        packageRequireInvokedWhenMissing = true;
+        throw new Error("Cannot find native module 'ExpoSpeechRecognition'");
+      },
+    });
+    assert(
+      absentNativeResult === null && !packageRequireInvokedWhenMissing,
+      'Returns null cleanly without calling require("expo-speech-recognition") when requireOptionalNativeModule returns null'
+    );
+
+    const crashedLoaderResult = resolveSpeechRecognitionModule({
+      platformOS: 'android',
+      probeNativeModule: () => ({}),
+      loadPackage: () => {
+        throw new Error("Cannot find native module 'ExpoSpeechRecognition'");
+      },
+    });
+    const invalidModuleResult = resolveSpeechRecognitionModule({
+      platformOS: 'android',
+      probeNativeModule: () => ({}),
+      loadPackage: () => ({
+        ExpoSpeechRecognitionModule: {},
+      }),
+    });
+    const validModuleResult = resolveSpeechRecognitionModule({
+      platformOS: 'android',
+      probeNativeModule: () => ({}),
+      loadPackage: () => ({
+        ExpoSpeechRecognitionModule: {
+          start: () => {},
+          stop: () => {},
+          requestPermissionsAsync: async () => ({ granted: true }),
+        },
+      }),
+    });
+    assert(
+      crashedLoaderResult === null &&
+        invalidModuleResult === null &&
+        validModuleResult !== null,
+      'resolveSpeechRecognitionModule handles thrown loaders, invalid objects, and valid native modules safely'
+    );
   }
 
   // Restore hooks
   setAiFetchOverride(null);
   setGeminiApiKeyOverride(undefined);
+  setGroqApiKeyOverride(undefined);
+  setLlmTimeoutOverride(null);
+  setNeuralTtsFetchOverride(null);
+  setNeuralTtsPlaybackOverride(null);
+  resetResolvedGeminiModel();
 
   console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
   if (failed > 0) {
