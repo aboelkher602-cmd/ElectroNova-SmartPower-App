@@ -3,9 +3,10 @@ import {
   ArrowLeft,
   ArrowRight,
   Cpu,
-  Globe,
   Palette,
   ShieldCheck,
+  Sparkles,
+  Wifi,
   Zap,
 } from 'lucide-react-native';
 import React from 'react';
@@ -39,19 +40,24 @@ export default function ReleaseNotesScreen() {
       desc: t('settings:releaseNotes.item2Desc'),
     },
     {
-      icon: <Palette size={20} color={theme.colors.energyGold} />,
+      icon: <Wifi size={20} color={theme.colors.statusOnline} />,
       title: t('settings:releaseNotes.item3Title'),
       desc: t('settings:releaseNotes.item3Desc'),
     },
     {
-      icon: <Globe size={20} color={theme.colors.electricBlue} />,
+      icon: <ShieldCheck size={20} color={theme.colors.energyGold} />,
       title: t('settings:releaseNotes.item4Title'),
       desc: t('settings:releaseNotes.item4Desc'),
     },
     {
-      icon: <ShieldCheck size={20} color={theme.colors.statusOnline} />,
+      icon: <Sparkles size={20} color={theme.colors.electricBlue} />,
       title: t('settings:releaseNotes.item5Title'),
       desc: t('settings:releaseNotes.item5Desc'),
+    },
+    {
+      icon: <Palette size={20} color={theme.colors.energyGold} />,
+      title: t('settings:releaseNotes.item6Title'),
+      desc: t('settings:releaseNotes.item6Desc'),
     },
   ];
 

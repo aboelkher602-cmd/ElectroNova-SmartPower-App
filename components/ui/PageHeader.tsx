@@ -6,7 +6,7 @@ import { BreathingDot } from './BreathingDot';
 import { Typography } from './Typography';
 
 export interface PageHeaderProps {
-  kicker: string;
+  kicker?: string;
   title: string;
   subtitle?: string;
   rightBadge?: React.ReactNode;
@@ -31,41 +31,45 @@ export function PageHeader({
 }: PageHeaderProps) {
   const theme = useTheme();
   const { isRTL, rowDirection, alignStart } = useTranslation();
-  const dotColor = accentDotColor ?? theme.colors.electricBlue;
+  const dotColor = accentDotColor ?? theme.colors.accent;
 
   return (
     <View style={[styles.container, { alignItems: alignStart }, style]}>
       {/* Row 1: Electronova Kicker & Optional Status Badge */}
-      <View
-        style={[
-          styles.kickerRow,
-          {
-            flexDirection: rowDirection,
-            justifyContent: rightBadge ? 'space-between' : 'flex-start',
-          },
-        ]}
-      >
+      {kicker || rightBadge ? (
         <View
           style={[
-            styles.kickerPill,
+            styles.kickerRow,
             {
               flexDirection: rowDirection,
-              backgroundColor: theme.colors.surfaceRecessed,
-              borderColor: theme.colors.borderDefault,
+              justifyContent: rightBadge ? 'space-between' : 'flex-start',
             },
           ]}
         >
-          <BreathingDot color={dotColor} active size={6} />
-          <Typography
-            variant="mono"
-            color={theme.colors.electricBlue}
-            style={styles.kickerText}
-          >
-            {kicker}
-          </Typography>
+          {kicker ? (
+            <View
+              style={[
+                styles.kickerPill,
+                {
+                  flexDirection: rowDirection,
+                  backgroundColor: theme.colors.surfaceRecessed,
+                  borderColor: theme.colors.borderDefault,
+                },
+              ]}
+            >
+              <BreathingDot color={dotColor} active size={6} />
+              <Typography
+                variant="mono"
+                color={dotColor}
+                style={styles.kickerText}
+              >
+                {kicker}
+              </Typography>
+            </View>
+          ) : null}
+          {rightBadge ? <View>{rightBadge}</View> : null}
         </View>
-        {rightBadge ? <View>{rightBadge}</View> : null}
-      </View>
+      ) : null}
 
       {/* Row 2: Full-Width Page Title (Wraps cleanly up to 2 lines, strictly right-aligned in RTL) */}
       <View style={[styles.titleBlock, { alignItems: alignStart }]}>

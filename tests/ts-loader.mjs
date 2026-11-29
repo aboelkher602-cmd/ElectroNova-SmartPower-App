@@ -8,7 +8,7 @@ registerHooks({
     if (specifier === 'react-native') {
       return {
         shortCircuit: true,
-        url: 'data:text/javascript,export const Platform = { OS: "web", select: (obj) => obj.web ?? obj.default ?? obj.ios }; export const StyleSheet = { create: (s) => s }; export const I18nManager = { isRTL: true, allowRTL: () => {}, forceRTL: (v) => { I18nManager.isRTL = Boolean(v); }, swapLeftAndRightInRTL: () => {} }; export const AccessibilityInfo = { isReduceMotionEnabled: async () => false, addEventListener: () => ({ remove: () => {} }) }; export const AppState = { currentState: "active", addEventListener: () => ({ remove: () => {} }) };',
+        url: 'data:text/javascript,export const Platform = { OS: "web", select: (obj) => obj.web ?? obj.default ?? obj.ios }; export const StyleSheet = { create: (s) => s }; export const I18nManager = { isRTL: true, allowRTL: () => {}, forceRTL: (v) => { I18nManager.isRTL = Boolean(v); }, swapLeftAndRightInRTL: () => {} }; export const AccessibilityInfo = { isReduceMotionEnabled: async () => false, addEventListener: () => ({ remove: () => {} }) }; export const AppState = { currentState: "active", addEventListener: () => ({ remove: () => {} }) }; export const NativeModules = {}; export const DeviceEventEmitter = { addListener: () => ({ remove: () => {} }) }; export const Linking = { openSettings: async () => {}, sendIntent: async () => {}, openURL: async () => {} };',
       };
     }
 

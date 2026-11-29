@@ -1,12 +1,17 @@
 import React from 'react';
 import {
+  Platform,
   RefreshControl,
   ScrollView,
+  StatusBar,
   StyleSheet,
   View,
   type ViewStyle,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import {
+  SafeAreaView,
+  useSafeAreaInsets,
+} from 'react-native-safe-area-context';
 import { useTheme } from '../../hooks/useTheme';
 
 export interface ScreenContainerProps {
@@ -26,14 +31,31 @@ export function ScreenContainer({
   refreshing = false,
   onRefresh,
   contentStyle,
-  paddingBottom = 40,
+  paddingBottom = 36,
 }: ScreenContainerProps) {
   const theme = useTheme();
+  const insets = useSafeAreaInsets();
+  const includesTopEdge = edges.includes('top');
+  const safeEdgesWithoutTop = edges.filter((e) => e !== 'top');
+
+  // Guarantee top clearance below the Android/iOS status bar so system clock & icons are never clipped
+  const topStatusBarInset = includesTopEdge
+    ? Math.max(
+        insets.top,
+        Platform.OS === 'android' ? Math.max(StatusBar.currentHeight ?? 24, 24) : 0
+      ) + 8
+    : 10;
 
   return (
     <SafeAreaView
-      edges={edges}
-      style={[styles.safe, { backgroundColor: theme.colors.canvas }]}
+      edges={safeEdgesWithoutTop}
+      style={[
+        styles.safe,
+        {
+          backgroundColor: theme.colors.canvas,
+          paddingTop: topStatusBarInset,
+        },
+      ]}
     >
       {scroll ? (
         <ScrollView
@@ -99,11 +121,11 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     flexGrow: 1,
-    paddingTop: 18,
+    paddingTop: 4,
   },
   staticBody: {
     flex: 1,
-    paddingTop: 18,
+    paddingTop: 4,
   },
   inner: {
     width: '100%',

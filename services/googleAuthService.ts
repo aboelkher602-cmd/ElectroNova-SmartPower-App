@@ -9,6 +9,7 @@ import type {
   GoogleUser,
 } from '../types';
 import { secureVault } from './secureVault';
+import { getSupabaseClient } from './supabaseClient';
 
 type AuthSessionModule = typeof AuthSessionTypes;
 type CryptoModule = typeof CryptoTypes;
@@ -575,6 +576,69 @@ export class GoogleAuthService {
     await secureVault.deleteItem(SESSION_VAULT_KEY);
   }
 
+  /**
+   * Bridges a Google OAuth `idToken` into Supabase Auth (`supabase.auth.signInWithIdToken`)
+   * whenever Supabase is configured so Row Level Security (`auth.uid()`) policies can
+   * authenticate queries against `public.user_profiles` and `public.devices`.
+   */
+  private async bridgeTokenToSupabaseAuth(
+    tokens: GoogleAuthTokens,
+    options?: { onlyIfMissing?: boolean }
+  ): Promise<void> {
+    const idToken = tokens.idToken?.trim();
+    if (!idToken) {
+      return;
+    }
+
+    const supabase = getSupabaseClient();
+    if (!supabase?.auth?.signInWithIdToken) {
+      return;
+    }
+
+    try {
+      if (options?.onlyIfMissing && supabase.auth.getSession) {
+        const currentSessionRes = await supabase.auth.getSession();
+        if (currentSessionRes?.data?.session?.user?.id) {
+          return;
+        }
+      }
+
+      const { error } = await supabase.auth.signInWithIdToken({
+        provider: 'google',
+        token: idToken,
+      });
+
+      if (error && typeof __DEV__ !== 'undefined' && __DEV__) {
+        console.info(
+          '[GoogleAuthService] Supabase signInWithIdToken error:',
+          error.message
+        );
+      }
+    } catch (err) {
+      if (typeof __DEV__ !== 'undefined' && __DEV__) {
+        console.info(
+          '[GoogleAuthService] Supabase signInWithIdToken failed:',
+          err
+        );
+      }
+    }
+  }
+
+  /**
+   * Best-effort Supabase Auth sign-out; never throws or blocks local sign-out.
+   */
+  private async signOutFromSupabaseAuth(): Promise<void> {
+    const supabase = getSupabaseClient();
+    if (!supabase?.auth?.signOut) {
+      return;
+    }
+    try {
+      await supabase.auth.signOut();
+    } catch {
+      // Best-effort; never block local sign-out
+    }
+  }
+
   private resolveUserFromTokensAndInfo(
     tokens: GoogleAuthTokens,
     infoUser: GoogleUser
@@ -654,6 +718,7 @@ export class GoogleAuthService {
 
       const session: GoogleAuthSession = { user, tokens };
       await this.persistSession(session);
+      await this.bridgeTokenToSupabaseAuth(tokens);
       return session;
     })();
 
@@ -667,6 +732,9 @@ export class GoogleAuthService {
   async restoreSession(): Promise<GoogleAuthSession | null> {
     if (this.cachedSession) {
       if (!isTokenExpired(this.cachedSession.tokens, TOKEN_REFRESH_LEEWAY_MS)) {
+        await this.bridgeTokenToSupabaseAuth(this.cachedSession.tokens, {
+          onlyIfMissing: true,
+        });
         return this.cachedSession;
       }
     }
@@ -715,6 +783,9 @@ export class GoogleAuthService {
       return null;
     }
 
+    await this.bridgeTokenToSupabaseAuth(parsed.tokens, {
+      onlyIfMissing: true,
+    });
     return parsed;
   }
 
@@ -745,6 +816,7 @@ export class GoogleAuthService {
       tokens: nextTokens,
     };
     await this.persistSession(nextSession);
+    await this.bridgeTokenToSupabaseAuth(nextTokens);
     return nextSession;
   }
 
@@ -775,6 +847,7 @@ export class GoogleAuthService {
   async signOut(): Promise<void> {
     const current = this.cachedSession ?? (await this.loadRawSession());
     await this.clearPersistedSession();
+    await this.signOutFromSupabaseAuth();
     if (current?.tokens.refreshToken) {
       await this.transport.revokeToken(current.tokens.refreshToken);
     } else if (current?.tokens.accessToken) {

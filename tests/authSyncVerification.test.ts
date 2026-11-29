@@ -14,6 +14,16 @@ import {
 } from '../services/googleAuthService';
 import { setSecureVaultTestAdapter } from '../services/secureVault';
 import { persistentStorage } from '../services/storage';
+import {
+  resolveCurrentAuthenticatedUserId,
+  setDeviceRegistryClientOverride,
+  type SupabaseDevicesClientLike,
+} from '../services/deviceRegistryService';
+import {
+  setSupabaseClientOverride,
+  type SupabaseLikeClient,
+  type SupabaseUserProfileRow,
+} from '../services/supabaseClient';
 import { useAuthStore } from '../store/authStore';
 import { useAutomationStore } from '../store/useAutomationStore';
 import { useDeviceStore } from '../store/useDeviceStore';
@@ -607,6 +617,195 @@ async function runSuite(): Promise<void> {
     assert.equal(isSecureCloudUrl('http://sync.electronova.app'), false);
     assert.equal(isSecureCloudUrl('http://10.0.2.2:8090'), true);
     console.log('  [PASS] 4. Security Verification (Cross-Account 403, Invalid Token 401, Secret Rejection, Vault & HTTPS)');
+
+    // -------------------------------------------------------------------------
+    // TEST 5: Theme (Light Mode) & Accent Color (Blue) Preservation Across Login, Logout & Restart
+    // -------------------------------------------------------------------------
+    await resetClientDeviceState();
+    assert.equal(usePreferencesStore.getState().themeMode, 'dark');
+    assert.equal(usePreferencesStore.getState().accentColor, 'amber');
+    assert.equal(usePreferencesStore.getState().hasLocalOverride, false);
+
+    // 5a. User selects Light mode + Blue ('cobalt') accent before logging into an existing account
+    //     whose cloud profile still has default dark/amber preferences.
+    usePreferencesStore.getState().setThemeMode('light');
+    usePreferencesStore.getState().setAccentColor('cobalt');
+    assert.equal(usePreferencesStore.getState().themeMode, 'light');
+    assert.equal(usePreferencesStore.getState().accentColor, 'cobalt');
+    assert.equal(usePreferencesStore.getState().hasLocalOverride, true);
+    assert.ok(usePreferencesStore.getState().updatedAt, 'updatedAt timestamp must be recorded on local preference change');
+
+    activeOAuthMockUser = USER_A;
+    assert.equal(await useAuthStore.getState().signInWithGoogle(), true);
+
+    assert.equal(
+      usePreferencesStore.getState().themeMode,
+      'light',
+      'Signing in must NEVER reset local Light mode to default dark mode'
+    );
+    assert.equal(
+      usePreferencesStore.getState().accentColor,
+      'cobalt',
+      'Signing in must NEVER reset local Blue (cobalt) accent to default amber'
+    );
+
+    // Verify the local Light mode + Blue accent were pushed up to the cloud profile
+    const verifyCloudRes = await fetch(`${serverUrl}/api/profile`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(verifyCloudRes.status, 200);
+    const verifyCloudBody = (await verifyCloudRes.json()) as {
+      profile: { appPreferences: { themeMode: string; accentColor: string; hasLocalOverride?: boolean } };
+    };
+    assert.equal(
+      verifyCloudBody.profile.appPreferences.themeMode,
+      'light',
+      'Local Light mode must be pushed to cloud when server had default preferences'
+    );
+    assert.equal(
+      verifyCloudBody.profile.appPreferences.accentColor,
+      'cobalt',
+      'Local Blue accent must be pushed to cloud when server had default preferences'
+    );
+
+    // 5b. Verify persistence across app restart (restoreSession) and sign-out
+    await useAuthStore.getState().restoreSession();
+    assert.equal(usePreferencesStore.getState().themeMode, 'light');
+    assert.equal(usePreferencesStore.getState().accentColor, 'cobalt');
+
+    await useAuthStore.getState().signOut();
+    assert.equal(
+      usePreferencesStore.getState().themeMode,
+      'light',
+      'Signing out must preserve Light mode preference'
+    );
+    assert.equal(
+      usePreferencesStore.getState().accentColor,
+      'cobalt',
+      'Signing out must preserve Blue accent preference'
+    );
+    console.log('  [PASS] 5. Theme (Light Mode) & Accent Color (Blue) Preserved Across Login, Cloud Sync, Logout & Restart');
+
+    // -------------------------------------------------------------------------
+    // TEST 6: Supabase Auth signInWithIdToken Bridge, signOut & auth.uid() RLS Ownership Alignment
+    // -------------------------------------------------------------------------
+    await resetClientDeviceState();
+    let capturedIdTokenProvider = '';
+    let capturedIdToken = '';
+    let supabaseSignOutCount = 0;
+    let activeSupabaseSessionUid: string | null = null;
+    const supabaseProfileMap = new Map<string, SupabaseUserProfileRow>();
+
+    const mockSupabaseWithAuth: SupabaseLikeClient = {
+      auth: {
+        async getSession() {
+          return {
+            data: {
+              session: activeSupabaseSessionUid
+                ? { user: { id: activeSupabaseSessionUid, email: USER_A.email } }
+                : null,
+            },
+            error: null,
+          };
+        },
+        async signInWithIdToken(creds) {
+          capturedIdTokenProvider = creds.provider;
+          capturedIdToken = creds.token;
+          activeSupabaseSessionUid = 'supabase-auth-uid-alice-001';
+          return {
+            data: {
+              session: {
+                access_token: 'sb_access_1',
+                refresh_token: 'sb_refresh_1',
+                user: { id: activeSupabaseSessionUid, email: USER_A.email },
+              },
+              user: { id: activeSupabaseSessionUid, email: USER_A.email },
+            },
+            error: null,
+          };
+        },
+        async signOut() {
+          supabaseSignOutCount += 1;
+          activeSupabaseSessionUid = null;
+          return { error: null };
+        },
+      },
+      from(table) {
+        assert.equal(table, 'user_profiles');
+        return {
+          select() {
+            return {
+              eq(col, val) {
+                assert.equal(col, 'google_user_id');
+                return {
+                  async maybeSingle() {
+                    return { data: supabaseProfileMap.get(val) ?? null, error: null };
+                  },
+                };
+              },
+            };
+          },
+          upsert(values) {
+            const exec = async () => {
+              supabaseProfileMap.set(values.google_user_id, values);
+              return { data: values, error: null };
+            };
+            const p = exec();
+            return {
+              then: p.then.bind(p),
+              select() {
+                return { single: () => exec() };
+              },
+            };
+          },
+        };
+      },
+    };
+
+    try {
+      setSupabaseClientOverride(mockSupabaseWithAuth);
+      setDeviceRegistryClientOverride(
+        mockSupabaseWithAuth as unknown as SupabaseDevicesClientLike
+      );
+
+      activeOAuthMockUser = USER_A;
+      const supaLoginOk = await useAuthStore.getState().signInWithGoogle();
+      assert.equal(supaLoginOk, true, 'Google sign-in with Supabase Auth bridge must succeed');
+      assert.equal(
+        capturedIdTokenProvider,
+        'google',
+        'supabase.auth.signInWithIdToken must be called with provider="google"'
+      );
+      assert.ok(
+        capturedIdToken.length > 10,
+        'supabase.auth.signInWithIdToken must receive Google idToken'
+      );
+      assert.ok(
+        supabaseProfileMap.has('supabase-auth-uid-alice-001'),
+        'user_profiles must key by authenticated Supabase session.user.id (auth.uid()) when active'
+      );
+
+      const resolvedOwnerId = await resolveCurrentAuthenticatedUserId(
+        mockSupabaseWithAuth as unknown as SupabaseDevicesClientLike
+      );
+      assert.equal(
+        resolvedOwnerId,
+        'supabase-auth-uid-alice-001',
+        'deviceRegistryService must prefer authenticated Supabase session.user.id (auth.uid())'
+      );
+
+      await useAuthStore.getState().signOut();
+      assert.equal(
+        supabaseSignOutCount,
+        1,
+        'signOut must invoke supabase.auth.signOut()'
+      );
+      assert.equal(activeSupabaseSessionUid, null);
+    } finally {
+      setSupabaseClientOverride(undefined);
+      setDeviceRegistryClientOverride(undefined);
+    }
+    console.log('  [PASS] 6. Supabase Auth signInWithIdToken Bridge, signOut & auth.uid() RLS Ownership Alignment');
 
     console.log('\nALL GOOGLE AUTH & CLOUD SYNC VERIFICATION SUITES PASSED.\n');
   } finally {

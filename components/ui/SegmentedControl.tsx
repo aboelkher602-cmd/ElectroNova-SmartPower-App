@@ -1,5 +1,5 @@
 import React from 'react';
-import { Pressable, StyleSheet, View, type ViewStyle } from 'react-native';
+import { Platform, Pressable, StyleSheet, View, type ViewStyle } from 'react-native';
 import { useHaptics } from '../../hooks/useHaptics';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
@@ -34,8 +34,10 @@ export function SegmentedControl<T extends string>({
         styles.track,
         {
           flexDirection: rowDirection,
-          backgroundColor: theme.colors.surfaceRecessed,
-          borderColor: theme.colors.borderSubtle,
+          backgroundColor: theme.isDark ? '#0E121B' : theme.colors.surfaceRecessed,
+          borderColor: theme.isDark
+            ? 'rgba(255, 255, 255, 0.08)'
+            : theme.colors.borderSubtle,
           borderRadius: theme.radii.md,
         },
         style,
@@ -60,23 +62,23 @@ export function SegmentedControl<T extends string>({
                 flexDirection: rowDirection,
                 borderRadius: theme.radii.sm,
                 backgroundColor: selected
-                  ? theme.colors.surfaceElevated
+                  ? theme.colors.accentMuted
                   : 'transparent',
                 borderColor: selected
-                  ? theme.colors.borderDefault
+                  ? theme.colors.accentBorder
                   : 'transparent',
               },
-              selected ? theme.shadows.subtle : undefined,
             ]}
           >
             <Typography
               variant="caption"
               color={
                 selected
-                  ? theme.colors.textPrimary
+                  ? theme.colors.accent
                   : theme.colors.textSecondary
               }
               align="center"
+              allowFontScaling={false}
               style={selected ? styles.activeText : undefined}
             >
               {opt.label}
@@ -87,7 +89,7 @@ export function SegmentedControl<T extends string>({
                   styles.badge,
                   {
                     backgroundColor: selected
-                      ? theme.colors.accentMuted
+                      ? theme.colors.accent
                       : theme.colors.surface,
                   },
                 ]}
@@ -96,10 +98,11 @@ export function SegmentedControl<T extends string>({
                   variant="mono"
                   color={
                     selected
-                      ? theme.colors.accent
+                      ? theme.colors.onAccent
                       : theme.colors.textTertiary
                   }
                   align="center"
+                  allowFontScaling={false}
                   style={styles.badgeText}
                 >
                   {opt.badge}
@@ -129,7 +132,9 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   activeText: {
-    fontWeight: '600',
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '600' as const }
+      : { fontFamily: 'IBMPlexSansArabic_600SemiBold' }),
   },
   badge: {
     paddingHorizontal: 6,

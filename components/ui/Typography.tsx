@@ -1,5 +1,11 @@
 import React from 'react';
-import { Text, type TextProps, type TextStyle } from 'react-native';
+import {
+  Platform,
+  StyleSheet,
+  Text,
+  type TextProps,
+  type TextStyle,
+} from 'react-native';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
 import type { TypographyVariant } from '../../theme/typography';
@@ -21,12 +27,29 @@ export interface TypographyProps extends TextProps {
   align?: TextStyle['textAlign'];
 }
 
+const ANDROID_WEIGHT_FONT_MAP: Record<string, string> = {
+  '400': 'IBMPlexSansArabic_400Regular',
+  normal: 'IBMPlexSansArabic_400Regular',
+  '500': 'IBMPlexSansArabic_500Medium',
+  '600': 'IBMPlexSansArabic_600SemiBold',
+  '700': 'IBMPlexSansArabic_700Bold',
+  '800': 'IBMPlexSansArabic_700Bold',
+  '900': 'IBMPlexSansArabic_700Bold',
+  bold: 'IBMPlexSansArabic_700Bold',
+};
+
 export function Typography({
   variant = 'body',
   tone = 'primary',
   color,
   align,
   style,
+  allowFontScaling,
+  textBreakStrategy,
+  android_hyphenationFrequency,
+  adjustsFontSizeToFit,
+  minimumFontScale,
+  numberOfLines,
   children,
   ...rest
 }: TypographyProps) {
@@ -50,11 +73,56 @@ export function Typography({
   const resolvedTextAlign: TextStyle['textAlign'] =
     align ?? (isRTL ? 'right' : textAlign);
 
+  const isAndroid = Platform.OS === 'android';
+  let androidFontOverride: TextStyle | null = null;
+
+  if (isAndroid) {
+    const flattened = style ? StyleSheet.flatten(style) : undefined;
+    const explicitWeight = flattened?.fontWeight
+      ? String(flattened.fontWeight)
+      : undefined;
+    const mappedFontFamily =
+      !flattened?.fontFamily && explicitWeight
+        ? ANDROID_WEIGHT_FONT_MAP[explicitWeight]
+        : undefined;
+
+    const preserveTabularNums =
+      variant === 'mono' ||
+      variant === 'monoLarge' ||
+      (Array.isArray(flattened?.fontVariant) &&
+        flattened.fontVariant.includes('tabular-nums'));
+
+    androidFontOverride = {
+      ...(mappedFontFamily ? { fontFamily: mappedFontFamily } : null),
+      fontWeight: undefined,
+      fontVariant: preserveTabularNums ? ['tabular-nums'] : undefined,
+      letterSpacing: 0,
+      includeFontPadding: false,
+    };
+  }
+
+  // On Android, when numberOfLines={1} is passed, enable adjustsFontSizeToFit so a 1-2px
+  // custom-font glyph overhang scales imperceptibly instead of truncating with "..."
+  const resolvedAdjustsFit =
+    adjustsFontSizeToFit ?? (isAndroid && numberOfLines === 1 ? true : undefined);
+  const resolvedMinScale =
+    minimumFontScale ?? (isAndroid && resolvedAdjustsFit ? 0.85 : undefined);
+
   return (
     <Text
+      allowFontScaling={allowFontScaling ?? (isAndroid ? false : undefined)}
+      textBreakStrategy={
+        textBreakStrategy ?? (isAndroid ? 'simple' : undefined)
+      }
+      android_hyphenationFrequency={
+        android_hyphenationFrequency ?? (isAndroid ? 'none' : undefined)
+      }
+      numberOfLines={numberOfLines}
+      adjustsFontSizeToFit={resolvedAdjustsFit}
+      minimumFontScale={resolvedMinScale}
       style={[
         baseVariantStyle,
-        // Prevent non-zero letterSpacing from breaking Arabic connected glyphs on Android
+        // Prevent non-zero letterSpacing from breaking Arabic connected glyphs
         isRTL ? { letterSpacing: 0 } : null,
         {
           color: resolvedColor,
@@ -62,6 +130,7 @@ export function Typography({
           writingDirection,
         },
         style,
+        androidFontOverride,
       ]}
       {...rest}
     >

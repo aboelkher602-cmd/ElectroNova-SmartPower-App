@@ -32,7 +32,7 @@ function formatSyncTimestamp(iso: string | null, language: string): string {
   }
 }
 
-export function GoogleAccountSyncCard() {
+function GoogleAccountSyncCardImpl() {
   const theme = useTheme();
   const haptics = useHaptics();
   const { t, language, rowDirection, alignStart } = useTranslation();
@@ -425,3 +425,5 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
   },
 });
+
+export const GoogleAccountSyncCard = React.memo(GoogleAccountSyncCardImpl);

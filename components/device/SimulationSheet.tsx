@@ -27,7 +27,7 @@ export function SimulationSheet({ visible, onClose }: SimulationSheetProps) {
   const resetDeviceDemoData = useDeviceStore((s) => s.resetDeviceDemoData);
 
   const latencyOptions = [
-    { value: '120', label: t('dashboard:simulationSheet.latencyFast') },
+    { value: '0', label: t('dashboard:simulationSheet.latencyFast') },
     { value: '360', label: t('dashboard:simulationSheet.latencyNormal') },
     { value: '1100', label: t('dashboard:simulationSheet.latencySlow') },
   ];

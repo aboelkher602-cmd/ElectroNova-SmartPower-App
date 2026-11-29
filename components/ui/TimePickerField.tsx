@@ -1,13 +1,17 @@
 import { Minus, Plus } from 'lucide-react-native';
-import React, { useEffect, useState } from 'react';
-import { Pressable, StyleSheet, TextInput, View } from 'react-native';
+import React, { useState } from 'react';
+import { Platform, Pressable, StyleSheet, TextInput, View } from 'react-native';
 import { useHaptics } from '../../hooks/useHaptics';
 import { useTheme } from '../../hooks/useTheme';
+import { useTranslation } from '../../i18n';
 import { getNativeDirectionStyle, getWebDirProp } from '../../utils/direction';
 import {
   addMinutesToTime,
   formatTimeHHMM,
+  from12HourParts,
   parseTimeHHMM,
+  to12HourParts,
+  type TimePeriod,
 } from '../../utils/format';
 import { Typography } from './Typography';
 
@@ -26,50 +30,78 @@ export function TimePickerField({
 }: TimePickerFieldProps) {
   const theme = useTheme();
   const haptics = useHaptics();
-  const parsed = parseTimeHHMM(value);
+  const { language, rowDirection } = useTranslation();
 
-  const [hourText, setHourText] = useState(
-    String(parsed.hour).padStart(2, '0')
-  );
-  const [minuteText, setMinuteText] = useState(
-    String(parsed.minute).padStart(2, '0')
-  );
+  const parsed24 = parseTimeHHMM(value);
+  const parts12 = to12HourParts(value);
 
-  useEffect(() => {
-    const next = parseTimeHHMM(value);
-    setHourText(String(next.hour).padStart(2, '0'));
-    setMinuteText(String(next.minute).padStart(2, '0'));
-  }, [value]);
+  const [hourDraft, setHourDraft] = useState<string | null>(null);
+  const [minuteDraft, setMinuteDraft] = useState<string | null>(null);
+
+  const hourText = hourDraft ?? String(parts12.hour12).padStart(2, '0');
+  const minuteText = minuteDraft ?? String(parts12.minute).padStart(2, '0');
 
   const stepHour = (delta: number) => {
     haptics.triggerSelection();
-    onChange(formatTimeHHMM(parsed.hour + delta, parsed.minute));
+    setHourDraft(null);
+    setMinuteDraft(null);
+    // Stepping in 24h rolls 12 <-> 1 and flips AM/PM naturally
+    onChange(formatTimeHHMM(parsed24.hour + delta, parsed24.minute));
   };
 
   const stepMinute = (delta: number) => {
     haptics.triggerSelection();
+    setHourDraft(null);
+    setMinuteDraft(null);
+    // Rolling minutes across hour/noon/midnight flips 12 <-> 1 and AM <-> PM naturally
     onChange(addMinutesToTime(value, delta));
   };
 
+  const selectPeriod = (nextPeriod: TimePeriod) => {
+    if (nextPeriod === parts12.period) return;
+    haptics.triggerSelection();
+    setHourDraft(null);
+    setMinuteDraft(null);
+    onChange(from12HourParts(parts12.hour12, parts12.minute, nextPeriod));
+  };
+
   const commitHourInput = (raw: string) => {
-    const num = Number(raw.replace(/\D/g, ''));
-    const clamped = Number.isNaN(num)
-      ? parsed.hour
-      : Math.max(0, Math.min(23, num));
-    const formatted = formatTimeHHMM(clamped, parsed.minute);
-    setHourText(formatted.slice(0, 2));
-    onChange(formatted);
+    const cleaned = raw.replace(/\D/g, '');
+    setHourDraft(null);
+    if (!cleaned) {
+      return;
+    }
+    const num = Number(cleaned);
+    const clamped12 = Number.isNaN(num)
+      ? parts12.hour12
+      : num === 0
+        ? 12
+        : Math.max(1, Math.min(12, num));
+    onChange(from12HourParts(clamped12, parts12.minute, parts12.period));
   };
 
   const commitMinuteInput = (raw: string) => {
-    const num = Number(raw.replace(/\D/g, ''));
+    const cleaned = raw.replace(/\D/g, '');
+    setMinuteDraft(null);
+    if (!cleaned) {
+      return;
+    }
+    const num = Number(cleaned);
     const clamped = Number.isNaN(num)
-      ? parsed.minute
+      ? parts12.minute
       : Math.max(0, Math.min(59, num));
-    const formatted = formatTimeHHMM(parsed.hour, clamped);
-    setMinuteText(formatted.slice(3, 5));
-    onChange(formatted);
+    onChange(formatTimeHHMM(parsed24.hour, clamped));
   };
+
+  const periodOptions: { value: TimePeriod; label: string }[] = [
+    { value: 'AM', label: language === 'ar' ? 'ص' : 'AM' },
+    { value: 'PM', label: language === 'ar' ? 'م' : 'PM' },
+  ];
+
+  const digitFontStyle =
+    Platform.OS === 'android'
+      ? { fontFamily: 'IBMPlexSansArabic_700Bold' }
+      : { fontWeight: '700' as const, fontVariant: ['tabular-nums' as const] };
 
   return (
     <View
@@ -82,17 +114,74 @@ export function TimePickerField({
         },
       ]}
     >
-      {label ? (
-        <Typography variant="overline" tone="secondary" style={styles.label}>
-          {label}
-        </Typography>
-      ) : null}
+      {/* Header Row: Label + Compact AM/PM (ص / م) Pill Toggle */}
+      <View
+        style={[
+          styles.headerRow,
+          { flexDirection: rowDirection },
+          !label ? styles.headerRowCentered : null,
+        ]}
+      >
+        {label ? (
+          <Typography
+            variant="overline"
+            tone="secondary"
+            style={styles.label}
+          >
+            {label}
+          </Typography>
+        ) : null}
 
+        <View
+          {...getWebDirProp('ltr')}
+          style={[
+            styles.periodToggle,
+            getNativeDirectionStyle('ltr'),
+            {
+              backgroundColor: theme.colors.surface,
+              borderColor: theme.colors.borderDefault,
+            },
+          ]}
+        >
+          {periodOptions.map((opt) => {
+            const active = parts12.period === opt.value;
+            return (
+              <Pressable
+                key={opt.value}
+                onPress={() => selectPeriod(opt.value)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                accessibilityLabel={opt.value}
+                style={[
+                  styles.periodPill,
+                  active
+                    ? { backgroundColor: theme.colors.accent }
+                    : null,
+                ]}
+              >
+                <Typography
+                  variant="small"
+                  color={
+                    active ? theme.colors.onAccent : theme.colors.textSecondary
+                  }
+                  align="center"
+                  allowFontScaling={false}
+                  style={styles.periodPillText}
+                >
+                  {opt.label}
+                </Typography>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+
+      {/* Forced LTR HH : MM Clock Row (Hours left, Minutes right) */}
       <View
         {...getWebDirProp('ltr')}
         style={[styles.clockRow, getNativeDirectionStyle('ltr')]}
       >
-        {/* Hour Stepper + Input */}
+        {/* Hour Stepper + Input (01–12) */}
         <View
           {...getWebDirProp('ltr')}
           style={[styles.unitGroup, getNativeDirectionStyle('ltr')]}
@@ -113,31 +202,42 @@ export function TimePickerField({
             <Minus size={14} color={theme.colors.textSecondary} />
           </Pressable>
 
-          <TextInput
-            value={hourText}
-            onChangeText={(txt) => {
-              const digits = txt.replace(/\D/g, '').slice(0, 2);
-              setHourText(digits);
-              if (digits.length === 2) {
-                const n = Number(digits);
-                if (n >= 0 && n <= 23) {
-                  onChange(formatTimeHHMM(n, parsed.minute));
-                }
-              }
-            }}
-            onBlur={() => commitHourInput(hourText)}
-            keyboardType="number-pad"
-            maxLength={2}
-            selectTextOnFocus
+          <View
             style={[
-              styles.digitInput,
+              styles.digitBox,
               {
-                color: theme.colors.textPrimary,
                 backgroundColor: theme.colors.surface,
                 borderColor: theme.colors.borderDefault,
               },
             ]}
-          />
+          >
+            <TextInput
+              value={hourText}
+              onChangeText={(txt) => {
+                const digits = txt.replace(/\D/g, '').slice(0, 2);
+                if (digits.length === 2) {
+                  const n = Number(digits);
+                  if (n >= 1 && n <= 12) {
+                    setHourDraft(null);
+                    onChange(from12HourParts(n, parts12.minute, parts12.period));
+                    return;
+                  }
+                }
+                setHourDraft(digits);
+              }}
+              onBlur={() => commitHourInput(hourText)}
+              keyboardType="number-pad"
+              maxLength={2}
+              allowFontScaling={false}
+              underlineColorAndroid="transparent"
+              selectionColor={theme.colors.accent}
+              style={[
+                styles.digitInput,
+                digitFontStyle,
+                { color: theme.colors.textPrimary },
+              ]}
+            />
+          </View>
 
           <Pressable
             onPress={() => stepHour(1)}
@@ -160,12 +260,13 @@ export function TimePickerField({
           variant="display"
           tone="secondary"
           align="center"
+          allowFontScaling={false}
           style={styles.colon}
         >
           :
         </Typography>
 
-        {/* Minute Stepper + Input */}
+        {/* Minute Stepper + Input (00–59) */}
         <View
           {...getWebDirProp('ltr')}
           style={[styles.unitGroup, getNativeDirectionStyle('ltr')]}
@@ -186,31 +287,42 @@ export function TimePickerField({
             <Minus size={14} color={theme.colors.textSecondary} />
           </Pressable>
 
-          <TextInput
-            value={minuteText}
-            onChangeText={(txt) => {
-              const digits = txt.replace(/\D/g, '').slice(0, 2);
-              setMinuteText(digits);
-              if (digits.length === 2) {
-                const n = Number(digits);
-                if (n >= 0 && n <= 59) {
-                  onChange(formatTimeHHMM(parsed.hour, n));
-                }
-              }
-            }}
-            onBlur={() => commitMinuteInput(minuteText)}
-            keyboardType="number-pad"
-            maxLength={2}
-            selectTextOnFocus
+          <View
             style={[
-              styles.digitInput,
+              styles.digitBox,
               {
-                color: theme.colors.textPrimary,
                 backgroundColor: theme.colors.surface,
                 borderColor: theme.colors.borderDefault,
               },
             ]}
-          />
+          >
+            <TextInput
+              value={minuteText}
+              onChangeText={(txt) => {
+                const digits = txt.replace(/\D/g, '').slice(0, 2);
+                if (digits.length === 2) {
+                  const n = Number(digits);
+                  if (n >= 0 && n <= 59) {
+                    setMinuteDraft(null);
+                    onChange(formatTimeHHMM(parsed24.hour, n));
+                    return;
+                  }
+                }
+                setMinuteDraft(digits);
+              }}
+              onBlur={() => commitMinuteInput(minuteText)}
+              keyboardType="number-pad"
+              maxLength={2}
+              allowFontScaling={false}
+              underlineColorAndroid="transparent"
+              selectionColor={theme.colors.accent}
+              style={[
+                styles.digitInput,
+                digitFontStyle,
+                { color: theme.colors.textPrimary },
+              ]}
+            />
+          </View>
 
           <Pressable
             onPress={() => stepMinute(1)}
@@ -268,10 +380,40 @@ const styles = StyleSheet.create({
   container: {
     padding: 12,
     borderWidth: 1,
-    gap: 10,
+    gap: 12,
+  },
+  headerRow: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  headerRowCentered: {
+    justifyContent: 'center',
   },
   label: {
-    width: '100%',
+    flex: 1,
+    minWidth: 0,
+  },
+  periodToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 10,
+    borderWidth: 1,
+    padding: 2,
+    gap: 2,
+  },
+  periodPill: {
+    minWidth: 42,
+    height: 30,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  periodPillText: {
+    fontSize: 13,
+    lineHeight: 18,
   },
   clockRow: {
     flexDirection: 'row',
@@ -285,26 +427,37 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   stepBtn: {
-    width: 34,
-    height: 38,
+    width: 36,
+    height: 44,
     borderRadius: 10,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  digitInput: {
-    width: 48,
-    height: 42,
+  digitBox: {
+    width: 54,
+    height: 48,
     borderRadius: 10,
     borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  digitInput: {
+    width: '100%',
+    height: '100%',
+    paddingVertical: 0,
+    paddingHorizontal: 0,
+    margin: 0,
     textAlign: 'center',
-    fontSize: 20,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
+    textAlignVertical: 'center',
+    includeFontPadding: false,
+    fontSize: 22,
+    lineHeight: 26,
   },
   colon: {
-    fontSize: 22,
-    lineHeight: 28,
+    fontSize: 24,
+    lineHeight: 30,
     paddingHorizontal: 2,
   },
   deltaRow: {
@@ -314,7 +467,7 @@ const styles = StyleSheet.create({
   },
   deltaChip: {
     flex: 1,
-    paddingVertical: 5,
+    paddingVertical: 6,
     borderRadius: 8,
     borderWidth: 1,
     alignItems: 'center',

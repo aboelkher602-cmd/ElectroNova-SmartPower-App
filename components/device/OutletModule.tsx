@@ -1,39 +1,55 @@
 import {
-  AlertCircle,
-  ChevronLeft,
-  ChevronRight,
+  LockOpen,
+  Plus,
   Power,
-  RotateCcw,
   Shield,
 } from 'lucide-react-native';
-import React, { memo } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import React, { memo, useRef } from 'react';
+import {
+  Platform,
+  Pressable,
+  StyleSheet,
+  View,
+} from 'react-native';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
-  withTiming,
+  withSpring,
 } from 'react-native-reanimated';
-import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
+import Svg, { Defs, RadialGradient, Rect, Stop } from 'react-native-svg';
+import { useHaptics } from '../../hooks/useHaptics';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
-import { resolveAccentColor } from '../../theme';
-import type { ConnectivityState, Outlet } from '../../types';
+import {
+  calculatePortPowerWatts,
+  resolvePortLoadBarStatus,
+} from '../../services/dailyEnergyService';
+import type { ConnectivityState, Outlet, PortTelemetry } from '../../types';
 import {
   formatChannelCode,
-  formatRelativeTime,
-  localizeDefaultLabel,
+  getOutletDisplayName,
+  getOutletShortName,
+  isOutletConfigured,
 } from '../../utils/format';
 import { Typography } from '../ui/Typography';
-import { DeviceIcon3D } from '../illustrations/DeviceIcon3D';
+import { ApplianceIcon } from './ApplianceIcon';
 
 export interface OutletModuleProps {
   outlet: Outlet;
   connectivity: ConnectivityState;
   locked?: boolean;
+  isSlotUnbound?: boolean;
+  portTelemetry?: PortTelemetry;
+  sensorsReady?: boolean;
+  sensorFault?: boolean;
+  voltage?: number;
   onToggle: (outlet: Outlet) => void;
   onOpenDetails: (outlet: Outlet) => void;
+  onConfigure?: (outlet: Outlet) => void;
+  onBindSlot?: (outlet: Outlet) => void;
   onDismissError: (outletId: string) => void;
+  onUnlockPort?: (portIndex: 0 | 1 | 2 | 3) => void;
 }
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
@@ -42,416 +58,720 @@ export const OutletModule = memo(function OutletModule({
   outlet,
   connectivity,
   locked = false,
+  isSlotUnbound = false,
+  portTelemetry,
+  sensorsReady = true,
+  sensorFault = false,
+  voltage = 220,
   onToggle,
   onOpenDetails,
-  onDismissError,
+  onBindSlot,
+  onDismissError: _onDismissError,
+  onUnlockPort,
 }: OutletModuleProps) {
   const theme = useTheme();
+  const haptics = useHaptics();
   const { t, isRTL, rowDirection, alignStart } = useTranslation();
   const reduceMotion = useReducedMotion();
-  const accent = resolveAccentColor(outlet.accentColor, theme.mode);
   const actuatorScale = useSharedValue(1);
+  const lastOpenTapAtRef = useRef(0);
 
-  const isError = outlet.commandStatus === 'error';
-  const isOffline = connectivity === 'offline';
-  const isEnergized = outlet.isOn && !isOffline;
-  const actuatorDisabled = locked;
+  const handleOpenTile = () => {
+    const now = Date.now();
+    if (now - lastOpenTapAtRef.current < 550) return;
+    lastOpenTapAtRef.current = now;
+    void haptics.triggerSelection();
+    onOpenDetails(outlet);
+  };
+
+  const isTripped = Boolean(portTelemetry?.tripped);
+  const isEnergized = outlet.isOn && !isTripped && !isSlotUnbound;
+  const actuatorDisabled = (locked || isTripped) && !isSlotUnbound;
+  const configured = isOutletConfigured(outlet);
 
   const actuatorAnimStyle = useAnimatedStyle(() => ({
     transform: [{ scale: actuatorScale.value }],
   }));
 
-  const filamentColor = isError
-    ? theme.colors.statusError
-    : isEnergized
-      ? accent.color
-      : theme.colors.ledOff;
+  const shortName = getOutletShortName(outlet);
+  const fullDisplayName = getOutletDisplayName(outlet);
+  const channelLabel = formatChannelCode(outlet.channelNumber);
 
-  const stateLabel = isError
-    ? t('common:status.failed')
-    : isOffline
-      ? t('common:status.disconnected')
-      : outlet.isOn
-        ? t('common:status.active')
-        : t('common:status.standby');
+  const hasPortSensorFault =
+    sensorFault || (portTelemetry ? !portTelemetry.sensorOk : false);
+  const canShowLivePortMetrics =
+    Boolean(portTelemetry) && sensorsReady && !hasPortSensorFault;
+  const isOffline = connectivity === 'offline' && !canShowLivePortMetrics;
+  const portAmps = portTelemetry?.a ?? 0;
+  const portMaxAmps = portTelemetry?.maxA ?? 10.0;
+  const portWatts = portTelemetry
+    ? calculatePortPowerWatts(portAmps, voltage, portTelemetry.w)
+    : 0;
+  const portKwh = portTelemetry?.kwh ?? 0;
+  const loadBar = resolvePortLoadBarStatus(portAmps, portMaxAmps);
 
-  const stateColor = isError
-    ? theme.colors.statusError
-    : isOffline
-      ? theme.colors.statusOffline
-      : outlet.isOn
-        ? accent.color
-        : theme.colors.textTertiary;
+  // Strictly 0% filled when sensorsReady === false or currentAmps <= 0
+  const barFillPct =
+    canShowLivePortMetrics && portAmps > 0 ? loadBar.percentage : 0;
 
-  const displayName = localizeDefaultLabel(outlet.name);
-  const categoryLabel = t(`common:categories.${outlet.category}`);
-  const DirectionalChevron = isRTL ? ChevronLeft : ChevronRight;
-  const gradId = `outletWash_${outlet.channelNumber}`;
+  // Independent semantic load colors (Emerald safe <70%, Amber warn 70-89%, Rose overload >=90%)
+  const loadBarColor =
+    loadBar.tone === 'red' || isTripped
+      ? '#EF4444'
+      : loadBar.tone === 'amber'
+        ? '#F59E0B'
+        : '#10B981';
 
-  return (
-    <View
-      style={[
-        styles.shell,
-        {
-          backgroundColor: theme.colors.surface,
-          borderColor: isError
-            ? theme.colors.statusError
-            : isEnergized
-              ? theme.colors.borderStrong
-              : theme.colors.borderDefault,
-          borderRadius: theme.radii.lg,
-        },
-        theme.shadows.subtle,
-      ]}
-    >
-      {/* Subtle Ambient Accent Gradient Wash on Active Socket Cards */}
-      {isEnergized ? (
-        <View style={styles.ambientCardGlow} pointerEvents="none">
-          <Svg
-            width="100%"
-            height="100%"
-            viewBox="0 0 360 90"
-            preserveAspectRatio="none"
-          >
-            <Defs>
-              <LinearGradient
-                id={gradId}
-                x1={isRTL ? '1' : '0'}
-                y1="0"
-                x2={isRTL ? '0' : '1'}
-                y2="1"
-              >
-                <Stop
-                  offset="0%"
-                  stopColor={accent.color}
-                  stopOpacity={theme.isDark ? '0.16' : '0.08'}
-                />
-                <Stop
-                  offset="55%"
-                  stopColor={accent.color}
-                  stopOpacity={theme.isDark ? '0.04' : '0.02'}
-                />
-                <Stop offset="100%" stopColor={accent.color} stopOpacity="0" />
-              </LinearGradient>
-            </Defs>
-            <Rect x="0" y="0" width="360" height="90" fill={`url(#${gradId})`} />
+  const limitDisplay = Number.isInteger(portMaxAmps)
+    ? `${portMaxAmps}A`
+    : `${portMaxAmps.toFixed(1)}A`;
+  const backlightGradId = `iconBacklight_${outlet.channelNumber}_${theme.accentId}`;
+
+  // Empty Socket Tile (Ports 02–04 when unassigned):
+  // Adapts cleanly across Dark (#11151E) and Light (#FFFFFF) presets with zero green/teal cast.
+  if (!configured && !outlet.isOn && !isTripped) {
+    return (
+      <Pressable
+        onPress={handleOpenTile}
+        unstable_pressDelay={0}
+        accessibilityRole="button"
+        accessibilityLabel={fullDisplayName}
+        style={({ pressed }) => [
+          styles.tileShell,
+          styles.emptyTileShell,
+          {
+            backgroundColor: theme.isDark ? '#11151E' : theme.colors.surface,
+            borderRadius: theme.radii.lg,
+            opacity: pressed ? 0.78 : 1,
+          },
+        ]}
+      >
+        <View style={StyleSheet.absoluteFill} pointerEvents="none">
+          <Svg width="100%" height="100%" pointerEvents="none">
+            <Rect
+              x="0.75"
+              y="0.75"
+              width="99%"
+              height="99%"
+              rx={theme.radii.lg}
+              ry={theme.radii.lg}
+              fill="none"
+              stroke={
+                theme.isDark
+                  ? 'rgba(255, 255, 255, 0.09)'
+                  : theme.colors.borderDefault
+              }
+              strokeWidth="1.2"
+              strokeDasharray="6 4"
+            />
           </Svg>
         </View>
-      ) : null}
 
-      <View style={[styles.mainRow, { flexDirection: rowDirection }]}>
-        {/* Illuminated vertical hardware LED filament */}
-        <View style={styles.filamentTrack}>
-          <View
-            style={[
-              styles.filamentBar,
-              {
-                backgroundColor: filamentColor,
-              },
-            ]}
-          />
-        </View>
-
-        {/* Tappable body -> Outlet Details */}
-        <Pressable
-          onPress={() => onOpenDetails(outlet)}
-          accessibilityRole="button"
-          accessibilityLabel={displayName}
-          style={({ pressed }) => [
-            styles.infoArea,
-            { flexDirection: rowDirection },
-            pressed ? { opacity: 0.78 } : undefined,
-          ]}
-        >
-          {/* Socket-well icon bezel */}
-          <View
-            style={[
-              styles.iconWell,
-              {
-                backgroundColor: isEnergized
-                  ? accent.muted
-                  : theme.colors.socketWell,
-                borderColor: isEnergized
-                  ? accent.color
-                  : theme.colors.borderSubtle,
-                borderRadius: theme.radii.md,
-              },
-            ]}
-          >
-            <DeviceIcon3D
-              name={outlet.icon}
-              size={30}
-              isOn={isEnergized}
-              accentColor={accent.color}
-              instanceId={`outlet_${outlet.channelNumber}`}
-            />
-          </View>
-
-          {/* Identity & State */}
-          <View style={[styles.metaCol, { alignItems: alignStart }]}>
-            <View style={[styles.channelRow, { flexDirection: rowDirection }]}>
-              <Typography variant="mono" tone="tertiary" style={styles.chCode}>
-                {formatChannelCode(outlet.channelNumber)}
-              </Typography>
-              <View
-                style={[
-                  styles.sepDot,
-                  { backgroundColor: theme.colors.borderStrong },
-                ]}
-              />
-              <Typography
-                variant="mono"
-                color={stateColor}
-                numberOfLines={1}
-                style={styles.stateText}
-              >
-                {stateLabel}
-              </Typography>
-              {outlet.settings.protectedFromMasterOff ? (
-                <Shield
-                  size={11}
-                  color={theme.colors.textTertiary}
-                  style={styles.shieldIcon}
-                />
-              ) : null}
-            </View>
-
-            <Typography
-              variant="headline"
-              numberOfLines={2}
-              align={isRTL ? 'right' : 'left'}
-              style={styles.outletName}
-            >
-              {displayName}
-            </Typography>
-
-            <View style={[styles.subRow, { flexDirection: rowDirection }]}>
-              <Typography
-                variant="small"
-                tone="secondary"
-                numberOfLines={2}
-                style={styles.subText}
-              >
-                {categoryLabel} · {formatRelativeTime(outlet.lastChangedAt)}
-              </Typography>
-              <DirectionalChevron
-                size={14}
-                color={theme.colors.textTertiary}
-                style={styles.chevron}
-              />
-            </View>
-          </View>
-        </Pressable>
-
-        {/* Tactile hardware power actuator (Instant Optimistic Response) */}
-        <View style={styles.actuatorCol}>
-          <AnimatedPressable
-            onPress={() => onToggle(outlet)}
-            disabled={actuatorDisabled}
-            accessibilityRole="switch"
-            accessibilityLabel={displayName}
-            accessibilityState={{
-              checked: outlet.isOn,
-              disabled: actuatorDisabled,
-            }}
-            onPressIn={() => {
-              if (!actuatorDisabled && !reduceMotion) {
-                actuatorScale.value = withTiming(0.92, { duration: 75 });
-              }
-            }}
-            onPressOut={() => {
-              if (!reduceMotion) {
-                actuatorScale.value = withTiming(1, { duration: 95 });
-              }
-            }}
-            style={[
-              styles.actuatorBezel,
-              {
-                backgroundColor: theme.colors.socketWell,
-                borderColor: isEnergized
-                  ? accent.color
-                  : theme.colors.borderDefault,
-                opacity: isOffline ? 0.55 : 1,
-              },
-              actuatorAnimStyle,
-            ]}
-          >
-            <View
-              style={[
-                styles.actuatorCap,
-                {
-                  backgroundColor: isEnergized
-                    ? accent.color
-                    : theme.colors.surfaceElevated,
-                },
-              ]}
-            >
-              <Power
-                size={19}
-                color={
-                  isEnergized ? accent.onAccent : theme.colors.textSecondary
-                }
-                strokeWidth={2.4}
-              />
-            </View>
-          </AnimatedPressable>
-        </View>
-      </View>
-
-      {/* Inline command failure recovery rail */}
-      {isError && outlet.lastError ? (
         <View
           style={[
-            styles.errorRail,
+            styles.emptyPlusCircle,
             {
-              flexDirection: rowDirection,
-              backgroundColor: theme.colors.statusErrorMuted,
-              borderTopColor: theme.colors.statusError,
+              backgroundColor: theme.isDark
+                ? '#181D2A'
+                : theme.colors.surfaceRecessed,
+              borderColor: theme.isDark
+                ? 'rgba(255, 255, 255, 0.09)'
+                : theme.colors.borderDefault,
             },
           ]}
         >
-          <AlertCircle size={14} color={theme.colors.statusError} />
+          <Plus
+            size={20}
+            color={theme.isDark ? '#CBD5E1' : theme.colors.textSecondary}
+            strokeWidth={1.85}
+          />
+        </View>
+
+        <Typography
+          variant="caption"
+          color={theme.isDark ? '#94A3B8' : theme.colors.textTertiary}
+          allowFontScaling={false}
+          align="center"
+          style={styles.emptyPortCode}
+        >
+          {channelLabel}
+        </Typography>
+
+        <Typography
+          variant="bodyMedium"
+          color={theme.isDark ? '#CBD5E1' : theme.colors.textSecondary}
+          allowFontScaling={false}
+          align="center"
+          style={styles.emptyAddLabel}
+        >
+          {t('common:defaults.addDeviceHint')}
+        </Typography>
+      </Pressable>
+    );
+  }
+
+  // Reactive theme.accentBorder / theme.accentGlow when ON; semantic red only when tripped
+  const borderColor = isTripped
+    ? 'rgba(239, 68, 68, 0.55)'
+    : isEnergized
+      ? theme.accentBorder
+      : theme.colors.borderDefault;
+
+  const borderTopColor = isTripped
+    ? 'rgba(239, 68, 68, 0.65)'
+    : isEnergized
+      ? theme.accentBorder
+      : theme.isDark
+        ? 'rgba(255, 255, 255, 0.12)'
+        : theme.colors.borderDefault;
+
+  const glowStopColor = isTripped ? '#EF4444' : theme.accent;
+
+  return (
+    <Pressable
+      onPress={handleOpenTile}
+      unstable_pressDelay={0}
+      accessibilityRole="button"
+      accessibilityLabel={fullDisplayName}
+      style={({ pressed }) => [
+        styles.tileShell,
+        {
+          backgroundColor: theme.isDark
+            ? isEnergized
+              ? '#151923'
+              : '#121620'
+            : theme.colors.surface,
+          borderColor,
+          borderWidth: 1,
+          borderTopWidth: 1,
+          borderTopColor,
+          borderRadius: theme.radii.lg,
+          opacity: pressed ? 0.9 : isOffline ? 0.88 : 1,
+        },
+      ]}
+    >
+      {/* Top Row: 62px 3D Appliance Showcase (with reactive localized radial backlight) + 44x44 Power Button */}
+      <View style={[styles.topRow, { flexDirection: rowDirection }]}>
+        <View style={styles.icon3DStage} pointerEvents="none">
+          {isEnergized || isTripped ? (
+            <View style={styles.localizedBacklight} pointerEvents="none">
+              <Svg
+                width={96}
+                height={96}
+                viewBox="0 0 96 96"
+                pointerEvents="none"
+              >
+                <Defs>
+                  <RadialGradient id={backlightGradId} cx="50%" cy="50%" r="50%">
+                    <Stop
+                      offset="0%"
+                      stopColor={glowStopColor}
+                      stopOpacity="0.44"
+                    />
+                    <Stop
+                      offset="42%"
+                      stopColor={glowStopColor}
+                      stopOpacity="0.16"
+                    />
+                    <Stop
+                      offset="74%"
+                      stopColor={glowStopColor}
+                      stopOpacity="0"
+                    />
+                    <Stop
+                      offset="100%"
+                      stopColor={glowStopColor}
+                      stopOpacity="0"
+                    />
+                  </RadialGradient>
+                </Defs>
+                <Rect x="0" y="0" width="96" height="96" fill={`url(#${backlightGradId})`} />
+              </Svg>
+            </View>
+          ) : null}
+
+          <View style={!isEnergized && !isTripped ? styles.dimmed3DIcon : undefined}>
+            <ApplianceIcon
+              name={outlet.icon}
+              size={62}
+              isOn={isEnergized}
+              accentColor={glowStopColor}
+              instanceId={`tile3d_${outlet.channelNumber}_${theme.accentId}`}
+            />
+          </View>
+        </View>
+
+        <AnimatedPressable
+          onPress={(e) => {
+            e.stopPropagation?.();
+            if (isSlotUnbound) {
+              void haptics.triggerSelection();
+              if (onBindSlot) {
+                onBindSlot(outlet);
+              } else {
+                onToggle(outlet);
+              }
+              return;
+            }
+            if (isTripped && onUnlockPort && portTelemetry) {
+              void haptics.triggerLightImpact();
+              onUnlockPort(portTelemetry.i);
+              return;
+            }
+            if (!actuatorDisabled) {
+              void haptics.triggerLightImpact();
+              onToggle(outlet);
+            }
+          }}
+          disabled={actuatorDisabled && !isTripped}
+          unstable_pressDelay={0}
+          hitSlop={8}
+          accessibilityRole="switch"
+          accessibilityLabel={shortName}
+          accessibilityState={{
+            checked: outlet.isOn,
+            disabled: actuatorDisabled && !isTripped,
+          }}
+          onPressIn={() => {
+            if ((!actuatorDisabled || isTripped) && !reduceMotion) {
+              actuatorScale.value = withSpring(
+                0.9,
+                theme.animations.springTactile
+              );
+            }
+          }}
+          onPressOut={() => {
+            if (!reduceMotion) {
+              actuatorScale.value = withSpring(
+                1,
+                theme.animations.springTactile
+              );
+            }
+          }}
+          style={[
+            styles.powerBtnCap,
+            {
+              backgroundColor: isTripped
+                ? theme.colors.statusErrorMuted
+                : isEnergized
+                  ? theme.accent
+                  : theme.isDark
+                    ? '#1B202E'
+                    : theme.colors.surfaceRecessed,
+              borderColor: isTripped
+                ? theme.colors.statusError
+                : isEnergized
+                  ? theme.accentBorder
+                  : theme.isDark
+                    ? 'rgba(255, 255, 255, 0.11)'
+                    : theme.colors.borderDefault,
+            },
+            actuatorAnimStyle,
+          ]}
+        >
+          {isTripped ? (
+            <LockOpen
+              size={17}
+              color={theme.colors.statusError}
+              strokeWidth={2}
+            />
+          ) : (
+            <Power
+              size={18}
+              color={
+                isEnergized
+                  ? theme.onAccent
+                  : theme.isDark
+                    ? '#CBD5E1'
+                    : theme.colors.textSecondary
+              }
+              strokeWidth={2.25}
+            />
+          )}
+        </AnimatedPressable>
+      </View>
+
+      {/* Middle Block: 12.5px Status Row (driven by theme.accent when ON) + 16.5px Bold Device Name */}
+      <View style={[styles.middleBlock, { alignItems: alignStart }]}>
+        <View style={[styles.portCaptionRow, { flexDirection: rowDirection }]}>
           <Typography
             variant="caption"
-            color={theme.colors.statusError}
-            numberOfLines={2}
-            style={styles.errorText}
+            color={theme.isDark ? '#94A3B8' : theme.colors.textSecondary}
+            allowFontScaling={false}
+            style={styles.portCaptionText}
           >
-            {outlet.lastError}
+            {channelLabel}
           </Typography>
-          <Pressable
-            onPress={() => onToggle(outlet)}
-            hitSlop={6}
-            style={[styles.retryAction, { flexDirection: rowDirection }]}
+          {outlet.settings.protectedFromMasterOff ? (
+            <Shield
+              size={12}
+              color={theme.accent}
+              strokeWidth={1.8}
+            />
+          ) : null}
+          <View
+            style={[
+              styles.stateDot,
+              {
+                backgroundColor: isTripped
+                  ? theme.colors.statusError
+                  : isEnergized
+                    ? theme.accent
+                    : '#64748B',
+              },
+            ]}
+          />
+          <Typography
+            variant="caption"
+            color={
+              isTripped
+                ? theme.colors.statusError
+                : isEnergized
+                  ? theme.accent
+                  : theme.isDark
+                    ? '#94A3B8'
+                    : theme.colors.textTertiary
+            }
+            allowFontScaling={false}
+            style={styles.portStateText}
           >
-            <RotateCcw size={12} color={theme.colors.statusError} />
-            <Typography variant="mono" color={theme.colors.statusError}>
-              {t('common:actions.retry')}
-            </Typography>
-          </Pressable>
-          <Pressable onPress={() => onDismissError(outlet.id)} hitSlop={6}>
-            <Typography variant="mono" tone="secondary">
-              {t('common:actions.ok')}
-            </Typography>
-          </Pressable>
+            {isTripped
+              ? 'مفصول'
+              : isSlotUnbound
+                ? t('common:errors.smartnestSlotUnboundBadge')
+                : outlet.isOn
+                  ? t('common:status.active')
+                  : t('common:status.standby')}
+          </Typography>
         </View>
-      ) : null}
-    </View>
+
+        <Typography
+          variant="headline"
+          color={
+            isEnergized
+              ? theme.colors.textPrimary
+              : theme.isDark
+                ? '#E2E8F0'
+                : theme.colors.textSecondary
+          }
+          numberOfLines={1}
+          align={isRTL ? 'right' : 'left'}
+          style={styles.deviceName}
+        >
+          {shortName}
+        </Typography>
+      </View>
+
+      {/* Bottom Block: Tripped State OR 12.5px High-Contrast Metrics + 3px Load Bar */}
+      {isTripped ? (
+        <View style={styles.trippedFooter}>
+          <View
+            style={[
+              styles.trippedBadge,
+              {
+                flexDirection: rowDirection,
+                backgroundColor: theme.colors.statusErrorMuted,
+                borderColor: 'rgba(239, 68, 68, 0.35)',
+              },
+            ]}
+          >
+            <Typography
+              variant="caption"
+              color={theme.colors.statusError}
+              allowFontScaling={false}
+              numberOfLines={1}
+              style={styles.trippedBadgeText}
+            >
+              {`تم الفصل (\u2066> ${limitDisplay}\u2069)`}
+            </Typography>
+            {onUnlockPort && portTelemetry ? (
+              <Pressable
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  void haptics.triggerLightImpact();
+                  onUnlockPort(portTelemetry.i);
+                }}
+                unstable_pressDelay={0}
+                hitSlop={6}
+              >
+                <Typography
+                  variant="caption"
+                  color={theme.colors.textPrimary}
+                  allowFontScaling={false}
+                  style={styles.unlockLinkText}
+                >
+                  فك القفل
+                </Typography>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      ) : (
+        <View style={styles.telemetryFooter}>
+          <View style={[styles.metricsRow, { flexDirection: rowDirection }]}>
+            <Typography
+              variant="mono"
+              color={
+                canShowLivePortMetrics
+                  ? loadBar.tone === 'red'
+                    ? theme.colors.statusError
+                    : theme.colors.textPrimary
+                  : theme.isDark
+                    ? '#CBD5E1'
+                    : theme.colors.textSecondary
+              }
+              allowFontScaling={false}
+              numberOfLines={1}
+              style={styles.tabularMetric}
+            >
+              {canShowLivePortMetrics
+                ? `\u2066${portAmps.toFixed(1)}A · ${portWatts}W\u2069`
+                : hasPortSensorFault
+                  ? 'عطل حساس'
+                  : '\u2066-- A · -- W\u2069'}
+            </Typography>
+
+            <Typography
+              variant="mono"
+              color={theme.isDark ? '#CBD5E1' : theme.colors.textSecondary}
+              allowFontScaling={false}
+              numberOfLines={1}
+              style={styles.tabularSubMetric}
+            >
+              {canShowLivePortMetrics
+                ? `\u2066${portKwh.toFixed(2)} kWh\u2069`
+                : `حد \u2066${limitDisplay}\u2069`}
+            </Typography>
+          </View>
+
+          {/* 3px Dynamic Load Bar — Strictly 0% filled when sensorsReady === false or currentAmps <= 0 */}
+          <View style={[styles.loadBarRow, { flexDirection: rowDirection }]}>
+            <View
+              style={[
+                styles.loadBarTrack,
+                {
+                  backgroundColor: theme.isDark
+                    ? 'rgba(255, 255, 255, 0.08)'
+                    : theme.colors.borderSubtle,
+                },
+              ]}
+            >
+              {barFillPct > 0 ? (
+                <View
+                  style={[
+                    styles.loadBarFill,
+                    {
+                      width: `${barFillPct}%`,
+                      backgroundColor: loadBarColor,
+                    },
+                  ]}
+                />
+              ) : null}
+            </View>
+            {canShowLivePortMetrics ? (
+              <Typography
+                variant="caption"
+                color={theme.isDark ? '#94A3B8' : theme.colors.textTertiary}
+                allowFontScaling={false}
+                style={styles.limitMicroLabel}
+              >
+                {`حد \u2066${limitDisplay}\u2069`}
+              </Typography>
+            ) : null}
+          </View>
+        </View>
+      )}
+    </Pressable>
   );
 });
 
 const styles = StyleSheet.create({
-  shell: {
-    borderWidth: 1,
+  tileShell: {
+    width: '48.4%',
+    maxWidth: '48.6%',
+    flexBasis: '48.4%',
+    flexGrow: 1,
+    minHeight: 164,
+    padding: 13,
+    justifyContent: 'space-between',
     overflow: 'hidden',
-    marginBottom: 12,
     position: 'relative',
   },
-  ambientCardGlow: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-  },
-  mainRow: {
-    alignItems: 'center',
-    minHeight: 84,
-  },
-  filamentTrack: {
-    width: 12,
-    alignSelf: 'stretch',
+  emptyTileShell: {
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 14,
+    paddingHorizontal: 10,
+    paddingVertical: 16,
+    gap: 6,
   },
-  filamentBar: {
-    width: 3.5,
-    flex: 1,
-    borderRadius: 2,
-  },
-  infoArea: {
-    flex: 1,
+  emptyPlusCircle: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    borderWidth: 1,
     alignItems: 'center',
-    paddingVertical: 14,
-    paddingHorizontal: 8,
-    gap: 12,
+    justifyContent: 'center',
+    marginBottom: 4,
   },
-  iconWell: {
-    width: 46,
-    height: 46,
+  emptyPortCode: {
+    width: '100%',
+    fontSize: 12.5,
+    lineHeight: 18,
+    textAlign: 'center',
+  },
+  emptyAddLabel: {
+    width: '100%',
+    fontSize: 13.5,
+    lineHeight: 20,
+    textAlign: 'center',
+  },
+  topRow: {
+    width: '100%',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    marginBottom: 6,
+  },
+  icon3DStage: {
+    width: 62,
+    height: 62,
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  localizedBacklight: {
+    position: 'absolute',
+    width: 96,
+    height: 96,
+    top: -17,
+    left: -17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  dimmed3DIcon: {
+    opacity: 0.45,
+  },
+  powerBtnCap: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  metaCol: {
-    flex: 1,
-  },
-  channelRow: {
-    alignItems: 'center',
-    gap: 6,
-    marginBottom: 2,
-  },
-  chCode: {
-    fontSize: 10,
-  },
-  sepDot: {
-    width: 3,
-    height: 3,
-    borderRadius: 1.5,
-  },
-  stateText: {
-    fontSize: 10,
-    flexShrink: 1,
-  },
-  shieldIcon: {
-    marginHorizontal: 2,
-  },
-  outletName: {
-    marginBottom: 4,
+  middleBlock: {
     width: '100%',
+    gap: 3,
+    marginBottom: 8,
   },
-  subRow: {
+  portCaptionRow: {
     alignItems: 'center',
+    gap: 5,
+    maxWidth: '100%',
+  },
+  portCaptionText: {
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  stateDot: {
+    width: 5.5,
+    height: 5.5,
+    borderRadius: 3,
+  },
+  portStateText: {
+    fontSize: 12.5,
+    lineHeight: 18,
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '600' as const }
+      : { fontFamily: 'IBMPlexSansArabic_600SemiBold' }),
+  },
+  deviceName: {
+    width: '100%',
+    fontSize: 16.5,
+    lineHeight: 22,
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '700' as const }
+      : { fontFamily: 'IBMPlexSansArabic_700Bold' }),
+  },
+  telemetryFooter: {
+    width: '100%',
+    gap: 6,
+  },
+  metricsRow: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     gap: 4,
   },
-  subText: {
+  tabularMetric: {
+    fontSize: 12.5,
+    lineHeight: 17,
+    writingDirection: 'ltr',
+    fontVariant: ['tabular-nums'],
     flexShrink: 1,
   },
-  chevron: {
-    marginHorizontal: 2,
+  tabularSubMetric: {
+    fontSize: 12.5,
+    lineHeight: 17,
+    writingDirection: 'ltr',
+    fontVariant: ['tabular-nums'],
+    flexShrink: 0,
   },
-  actuatorCol: {
-    paddingHorizontal: 12,
-    justifyContent: 'center',
-  },
-  actuatorBezel: {
-    width: 52,
-    height: 52,
-    borderRadius: 15,
-    borderWidth: 1,
-    padding: 4,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  actuatorCap: {
+  loadBarRow: {
     width: '100%',
-    height: '100%',
-    borderRadius: 11,
     alignItems: 'center',
-    justifyContent: 'center',
+    gap: 6,
   },
-  errorRail: {
-    alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-    borderTopWidth: 1,
-    gap: 8,
-  },
-  errorText: {
+  loadBarTrack: {
     flex: 1,
+    height: 3,
+    borderRadius: 999,
+    overflow: 'hidden',
   },
-  retryAction: {
+  loadBarFill: {
+    height: '100%',
+    borderRadius: 999,
+  },
+  limitMicroLabel: {
+    fontSize: 11,
+    lineHeight: 15,
+    flexShrink: 0,
+    fontVariant: ['tabular-nums'],
+  },
+  trippedFooter: {
+    width: '100%',
+  },
+  trippedBadge: {
+    width: '100%',
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+  },
+  trippedBadgeText: {
+    fontSize: 11.5,
+    lineHeight: 16,
+    flex: 1,
+    minWidth: 0,
+    fontVariant: ['tabular-nums'],
+  },
+  unlockLinkText: {
+    fontSize: 11.5,
+    lineHeight: 16,
+    textDecorationLine: 'underline',
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '600' as const }
+      : { fontFamily: 'IBMPlexSansArabic_600SemiBold' }),
+  },
+  inlineErrorRow: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+  },
+  retryInlineBtn: {
     alignItems: 'center',
     gap: 4,
   },

@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Image,
+  Platform,
   StyleSheet,
   Text,
   View,
@@ -13,7 +14,6 @@ import { useTranslation } from '../../i18n';
 import { getNativeDirectionStyle, getWebDirProp } from '../../utils/direction';
 import { Typography } from './Typography';
 
-// eslint-disable-next-line @typescript-eslint/no-require-imports
 const ELECTRONOVA_IMAGE = require('../../assets/electronova-logo.jpg');
 
 export interface ElectronovaLogoProps {
@@ -23,10 +23,18 @@ export interface ElectronovaLogoProps {
    * - 'emblem': Precision vector EN orbital emblem (used in Empty States)
    */
   variant?: 'hero' | 'badge' | 'emblem';
-  size?: 'sm' | 'md' | 'lg';
+  size?: 'sm' | 'md' | 'lg' | 'xl';
   showTagline?: boolean;
   /** Render the crisp high-DPI vector EN emblem on pure Obsidian canvas */
   useVectorMark?: boolean;
+  /** Soft translucent glass frame that blends seamlessly into gradient hero cards */
+  seamlessFrame?: boolean;
+  /** Optional explicit border color override for the hero EN frame (e.g., 'rgba(96, 165, 250, 0.35)') */
+  frameBorderColor?: string;
+  /** Optional wrapper around the square EN logo frame (for floating motion & ambient electric aura) */
+  frameWrapper?: (frameNode: React.ReactNode) => React.ReactNode;
+  /** Optional wrapper around the ELECTRONOVA wordmark & subtitle (for staggered entrance animation) */
+  wordmarkWrapper?: (wordmarkNode: React.ReactNode) => React.ReactNode;
   style?: StyleProp<ViewStyle>;
 }
 
@@ -39,6 +47,10 @@ export function ElectronovaLogo({
   size = 'md',
   showTagline = true,
   useVectorMark = false,
+  seamlessFrame = false,
+  frameBorderColor,
+  frameWrapper,
+  wordmarkWrapper,
   style,
 }: ElectronovaLogoProps) {
   const theme = useTheme();
@@ -100,29 +112,28 @@ export function ElectronovaLogo({
           <ElectronovaVectorMark size={markSize} />
         </View>
         <View style={styles.wordmarkCol}>
-          <View
-            {...getWebDirProp('ltr')}
-            style={[styles.wordmarkInline, getNativeDirectionStyle('ltr')]}
+          <Text
+            allowFontScaling={false}
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.85}
+            style={[
+              styles.badgeWordmark,
+              {
+                fontSize: wordFontSize,
+                color: theme.isDark ? '#FFFFFF' : '#0A1224',
+              },
+            ]}
           >
-            <Typography
-              variant="mono"
-              color={theme.isDark ? '#FFFFFF' : '#0A1224'}
-              style={[styles.badgeWordElectro, { fontSize: wordFontSize }]}
-            >
-              ELECTRO
-            </Typography>
-            <Typography
-              variant="mono"
-              color={theme.colors.electricBlue}
-              style={[styles.badgeWordNova, { fontSize: wordFontSize }]}
-            >
-              NOVA
-            </Typography>
-          </View>
+            ELECTRO
+            <Text style={{ color: theme.colors.electricBlue }}>NOVA</Text>
+          </Text>
           {showTagline ? (
             <Typography
               variant="mono"
               color={theme.colors.textTertiary}
+              allowFontScaling={false}
+              numberOfLines={1}
               style={styles.badgeTagline}
             >
               ENGINEERING THE NEXT GENERATION
@@ -134,39 +145,55 @@ export function ElectronovaLogo({
   }
 
   // 'hero' variant: seamless Obsidian card + crisp EN emblem + full ELECTRONOVA lockup
-  const imgSize = size === 'sm' ? 96 : size === 'lg' ? 160 : 132;
-  const frameRadius = Math.round(imgSize * 0.24);
+  const imgSize =
+    size === 'sm' ? 96 : size === 'xl' ? 168 : size === 'lg' ? 140 : 124;
+  const frameRadius = Math.round(imgSize * 0.25);
 
-  return (
-    <View style={[styles.heroContainer, style]}>
-      <View
-        style={[
-          styles.heroFrame,
-          {
-            width: imgSize,
-            height: imgSize,
-            borderRadius: frameRadius,
-            backgroundColor: '#07090E',
-            borderColor: 'rgba(56, 189, 248, 0.35)',
-          },
-        ]}
-      >
-        {useVectorMark ? (
-          <ElectronovaVectorMark size={imgSize * 0.72} />
-        ) : (
-          <Image
-            source={ELECTRONOVA_IMAGE}
-            style={{
-              width: '100%',
-              height: '100%',
-              borderRadius: Math.max(0, frameRadius - 1),
-            }}
-            resizeMode="cover"
-            accessibilityLabel="Electronova — Engineering The Next Generation"
-          />
-        )}
-      </View>
+  const resolvedFrameBorder =
+    frameBorderColor ??
+    (seamlessFrame
+      ? theme.isDark
+        ? 'rgba(96, 165, 250, 0.35)'
+        : theme.colors.borderSubtle
+      : 'rgba(96, 165, 250, 0.35)');
 
+  const frameElement = (
+    <View
+      style={[
+        styles.heroFrame,
+        {
+          width: imgSize,
+          height: imgSize,
+          borderRadius: frameRadius,
+          backgroundColor: seamlessFrame
+            ? theme.isDark
+              ? 'rgba(10, 12, 18, 0.35)'
+              : 'rgba(255, 255, 255, 0.65)'
+            : '#07101F',
+          borderColor: resolvedFrameBorder,
+        },
+      ]}
+    >
+      {useVectorMark ? (
+        <ElectronovaVectorMark size={imgSize * 0.72} />
+      ) : (
+        <Image
+          source={ELECTRONOVA_IMAGE}
+          fadeDuration={0}
+          style={{
+            width: '100%',
+            height: '100%',
+            borderRadius: Math.max(0, frameRadius - 1),
+          }}
+          resizeMode="cover"
+          accessibilityLabel="Electronova — Engineering The Next Generation"
+        />
+      )}
+    </View>
+  );
+
+  const wordmarkBlock = (
+    <View style={styles.heroTextStack}>
       <View style={styles.heroWordmarkWrap}>
         <Typography
           variant="monoLarge"
@@ -174,6 +201,7 @@ export function ElectronovaLogo({
           align="center"
           numberOfLines={1}
           adjustsFontSizeToFit
+          allowFontScaling={false}
           style={styles.heroWordmark}
         >
           ELECTRO
@@ -188,11 +216,19 @@ export function ElectronovaLogo({
           align="center"
           numberOfLines={1}
           adjustsFontSizeToFit
+          allowFontScaling={false}
           style={styles.heroTagline}
         >
           ENGINEERING THE NEXT GENERATION
         </Typography>
       ) : null}
+    </View>
+  );
+
+  return (
+    <View style={[styles.heroContainer, style]}>
+      {frameWrapper ? frameWrapper(frameElement) : frameElement}
+      {wordmarkWrapper ? wordmarkWrapper(wordmarkBlock) : wordmarkBlock}
     </View>
   );
 }
@@ -253,27 +289,25 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   wordmarkCol: {
+    flexShrink: 0,
     justifyContent: 'center',
   },
-  wordmarkInline: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  badgeWordElectro: {
+  badgeWordmark: {
+    fontFamily:
+      Platform.OS === 'web'
+        ? '"IBM Plex Sans Arabic", sans-serif'
+        : 'IBMPlexSansArabic_700Bold',
     fontSize: 13,
-    fontWeight: '700',
-    letterSpacing: 1.2,
-    writingDirection: 'ltr',
-  },
-  badgeWordNova: {
-    fontSize: 13,
-    fontWeight: '700',
-    letterSpacing: 1.2,
+    lineHeight: 18,
+    ...(Platform.OS === 'web' ? { fontWeight: '700' as const } : {}),
+    ...(Platform.OS === 'android' ? { includeFontPadding: false } : {}),
+    letterSpacing: Platform.OS === 'android' ? 0.5 : 1.0,
+    textAlign: 'left',
     writingDirection: 'ltr',
   },
   badgeTagline: {
     fontSize: 8.5,
-    letterSpacing: 1.1,
+    letterSpacing: Platform.OS === 'android' ? 0.4 : 1.1,
     marginTop: 1,
   },
   heroContainer: {
@@ -290,6 +324,12 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     marginBottom: 4,
   },
+  heroTextStack: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
   heroWordmarkWrap: {
     width: '100%',
     alignItems: 'center',
@@ -299,8 +339,8 @@ const styles = StyleSheet.create({
   heroWordmark: {
     width: '100%',
     fontSize: 20,
-    fontWeight: '700',
-    letterSpacing: 2.2,
+    ...(Platform.OS === 'web' ? { fontWeight: '700' as const } : {}),
+    letterSpacing: Platform.OS === 'android' ? 1.2 : 2.2,
     textAlign: 'center',
     writingDirection: 'ltr',
   },

@@ -1,5 +1,5 @@
 import React from 'react';
-import { StyleSheet, View, type ViewStyle } from 'react-native';
+import { Platform, StyleSheet, View, type ViewStyle } from 'react-native';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
 import { BreathingDot } from './BreathingDot';
@@ -98,7 +98,7 @@ export function Badge({
       <Typography
         variant="caption"
         color={palette.text}
-        numberOfLines={1}
+        allowFontScaling={false}
         style={styles.text}
       >
         {label}
@@ -111,15 +111,19 @@ const styles = StyleSheet.create({
   container: {
     flexShrink: 0,
     alignItems: 'center',
-    paddingHorizontal: 10,
+    justifyContent: 'center',
+    paddingHorizontal: 12,
     paddingVertical: 5,
     borderWidth: 1,
-    gap: 5,
+    gap: 6,
   },
   text: {
-    flexShrink: 1,
+    flexShrink: 0,
     fontSize: 12,
-    lineHeight: 16,
-    fontWeight: '600',
+    lineHeight: 17,
+    paddingHorizontal: 2,
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '600' as const }
+      : { fontFamily: 'IBMPlexSansArabic_600SemiBold' }),
   },
 });

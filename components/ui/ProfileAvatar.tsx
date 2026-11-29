@@ -106,27 +106,28 @@ export const ProfileAvatar = memo(function ProfileAvatar({
           borderRadius: size / 2,
           borderColor,
           borderWidth: selected ? 1.8 : 1,
-          backgroundColor: theme.isDark ? '#0D1017' : '#EEF2F8',
+          backgroundColor: theme.isDark ? '#121620' : '#EEF2F8',
         },
       ]}
     >
       <View style={styles.backdrop} pointerEvents="none">
         <Svg width={size} height={size} viewBox="0 0 52 52">
           <Defs>
-            <RadialGradient id={gradId} cx="50%" cy="42%" r="54%">
+            <RadialGradient id={gradId} cx="50%" cy="50%" r="50%">
               <Stop
                 offset="0%"
                 stopColor={theme.colors.accent}
                 stopOpacity={
                   selected
                     ? theme.isDark
-                      ? '0.32'
+                      ? '0.30'
                       : '0.20'
                     : theme.isDark
-                      ? '0.10'
-                      : '0.06'
+                      ? '0.08'
+                      : '0.05'
                 }
               />
+              <Stop offset="78%" stopColor={theme.colors.accent} stopOpacity="0" />
               <Stop offset="100%" stopColor={theme.colors.accent} stopOpacity="0" />
             </RadialGradient>
           </Defs>

@@ -48,7 +48,9 @@ class MockDeviceService implements IDeviceService {
     targetState: boolean,
     simulation: SimulationConfig = DEFAULT_SIMULATION_CONFIG
   ): Promise<CommandResult<{ outletId: string; isOn: boolean }>> {
-    await sleep(simulation.latencyMs);
+    if (simulation.latencyMs > 0) {
+      await sleep(simulation.latencyMs);
+    }
     const timestamp = new Date().toISOString();
 
     const failure = this.shouldFail(simulation);
@@ -73,7 +75,9 @@ class MockDeviceService implements IDeviceService {
     eligibleOutletIds: string[],
     simulation: SimulationConfig = DEFAULT_SIMULATION_CONFIG
   ): Promise<CommandResult<{ updatedOutletIds: string[]; isOn: boolean }>> {
-    await sleep(Math.round(simulation.latencyMs * 1.15));
+    if (simulation.latencyMs > 0) {
+      await sleep(Math.round(simulation.latencyMs * 1.15));
+    }
     const timestamp = new Date().toISOString();
 
     const failure = this.shouldFail(simulation);
@@ -100,7 +104,9 @@ class MockDeviceService implements IDeviceService {
     currentStates: Record<string, boolean>,
     simulation: SimulationConfig = DEFAULT_SIMULATION_CONFIG
   ): Promise<CommandResult<OutletSyncSnapshot>> {
-    await sleep(Math.round(simulation.latencyMs * 0.9));
+    if (simulation.latencyMs > 0) {
+      await sleep(Math.round(simulation.latencyMs * 0.9));
+    }
     const timestamp = new Date().toISOString();
 
     if (simulation.offlineMode) {

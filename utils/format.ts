@@ -1,5 +1,5 @@
 import { getCurrentLanguage, translate } from '../i18n';
-import type { AppLanguage } from '../types';
+import type { AppLanguage, Outlet } from '../types';
 
 export function formatChannelCode(
   channelNumber: number,
@@ -88,16 +88,9 @@ export function formatDateGroupLabel(
 }
 
 const DEFAULT_NAME_KEY_MAP: Record<string, string> = {
-  'Studio Display': 'common:defaults.outlet1Name',
-  'شاشة الاستوديو': 'common:defaults.outlet1Name',
-  'Task Lamp': 'common:defaults.outlet2Name',
-  'مصباح المكتب': 'common:defaults.outlet2Name',
-  'Audio Monitors': 'common:defaults.outlet3Name',
-  'Audio Rig': 'common:defaults.outlet3Name',
-  'سماعات المراقبة': 'common:defaults.outlet3Name',
-  'Network Switch': 'common:defaults.outlet4Name',
-  'Network Hub': 'common:defaults.outlet4Name',
-  'موزع الشبكة': 'common:defaults.outlet4Name',
+  'Desk Lamp': 'common:defaults.outlet1Name',
+  'Task Lamp': 'common:defaults.outlet1Name',
+  'مصباح المكتب': 'common:defaults.outlet1Name',
   'Studio Desk Strip': 'common:defaults.deviceName',
   'مشترك مكتب الاستوديو': 'common:defaults.deviceName',
   Workspace: 'common:defaults.roomName',
@@ -111,6 +104,47 @@ const DEFAULT_NAME_KEY_MAP: Record<string, string> = {
   'Primary Account': 'common:defaults.displayName',
   'حساب رئيسي': 'common:defaults.displayName',
 };
+
+/**
+ * Returns whether an outlet slot has an assigned/configured device.
+ */
+export function isOutletConfigured(
+  outlet: Pick<Outlet, 'name' | 'isConfigured'>
+): boolean {
+  return outlet.isConfigured !== false && Boolean(outlet.name?.trim());
+}
+
+/**
+ * Returns the localized display name for an outlet, falling back dynamically
+ * to a localized unassigned-slot label when the outlet is not yet configured.
+ */
+export function getOutletDisplayName(
+  outlet: Pick<Outlet, 'channelNumber' | 'name' | 'isConfigured'>,
+  lang?: AppLanguage
+): string {
+  if (!isOutletConfigured(outlet)) {
+    return translate(
+      'common:defaults.unassignedOutlet',
+      { number: outlet.channelNumber },
+      lang
+    );
+  }
+  return localizeDefaultLabel(outlet.name, lang);
+}
+
+/**
+ * Returns a concise outlet label without repeating the channel number prefix
+ * when the channel badge (e.g., "مقبس 02") is already rendered alongside it.
+ */
+export function getOutletShortName(
+  outlet: Pick<Outlet, 'channelNumber' | 'name' | 'isConfigured'>,
+  lang?: AppLanguage
+): string {
+  if (!isOutletConfigured(outlet)) {
+    return translate('common:defaults.addDeviceHint', undefined, lang);
+  }
+  return localizeDefaultLabel(outlet.name, lang);
+}
 
 /**
  * If an outlet or device still carries one of the factory-default names,
@@ -180,6 +214,8 @@ export function createId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${rand}`;
 }
 
+export type TimePeriod = 'AM' | 'PM';
+
 export function parseTimeHHMM(hhmm: string): { hour: number; minute: number } {
   const match = (hhmm ?? '').trim().match(/^(\d{1,2}):(\d{1,2})$/);
   if (!match) return { hour: 8, minute: 30 };
@@ -192,6 +228,45 @@ export function formatTimeHHMM(hour: number, minute: number): string {
   const h = ((Math.trunc(hour) % 24) + 24) % 24;
   const m = ((Math.trunc(minute) % 60) + 60) % 60;
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+export function to12HourParts(hhmm: string): {
+  hour12: number;
+  minute: number;
+  period: TimePeriod;
+} {
+  const { hour, minute } = parseTimeHHMM(hhmm);
+  const period: TimePeriod = hour >= 12 ? 'PM' : 'AM';
+  const hour12 = hour % 12 === 0 ? 12 : hour % 12;
+  return { hour12, minute, period };
+}
+
+export function from12HourParts(
+  hour12: number,
+  minute: number,
+  period: TimePeriod
+): string {
+  const safeH12 =
+    hour12 === 0 ? 12 : Math.max(1, Math.min(12, Math.trunc(hour12)));
+  const hour24 =
+    period === 'AM'
+      ? safeH12 === 12
+        ? 0
+        : safeH12
+      : safeH12 === 12
+        ? 12
+        : safeH12 + 12;
+  return formatTimeHHMM(hour24, minute);
+}
+
+export function formatTime12Hour(hhmm: string, lang?: AppLanguage): string {
+  const activeLang = lang ?? getCurrentLanguage();
+  const { hour12, minute, period } = to12HourParts(hhmm);
+  const hh = String(hour12).padStart(2, '0');
+  const mm = String(minute).padStart(2, '0');
+  const suffix =
+    activeLang === 'ar' ? (period === 'AM' ? 'ص' : 'م') : period;
+  return `${hh}:${mm} ${suffix}`;
 }
 
 export function addMinutesToTime(hhmm: string, deltaMinutes: number): string {

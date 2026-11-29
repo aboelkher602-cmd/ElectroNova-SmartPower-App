@@ -5,16 +5,31 @@ import {
   IBMPlexSansArabic_700Bold,
   useFonts,
 } from '@expo-google-fonts/ibm-plex-sans-arabic';
-import { Stack, useRouter, useSegments } from 'expo-router';
+import {
+  SplashScreen,
+  Stack,
+  useRootNavigationState,
+  useRouter,
+  useSegments,
+} from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as WebBrowser from 'expo-web-browser';
-import React, { useEffect, useState } from 'react';
-import { I18nManager, Platform, StyleSheet, View } from 'react-native';
+import React, { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
+import {
+  I18nManager,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { BrandedSplashScreen } from '../components/ui/BrandedSplashScreen';
 import { ToastOverlay } from '../components/ui/ToastOverlay';
+import { useAutomationScheduler } from '../hooks/useAutomationScheduler';
 import { useTheme } from '../hooks/useTheme';
+import { subscribeToPhoneNetworkMonitor } from '../services/wifiReconnectService';
 import { useAuthStore } from '../store/authStore';
 import { useDeviceStore } from '../store/useDeviceStore';
 import {
@@ -22,6 +37,24 @@ import {
   usePreferencesStore,
 } from '../store/usePreferencesStore';
 import { getWebDirProp } from '../utils/direction';
+
+function safePreventAutoHideSplash(): void {
+  try {
+    void SplashScreen.preventAutoHideAsync().catch(() => {});
+  } catch {
+    // Ignore if native splash screen module is unavailable
+  }
+}
+
+export function safeHideSplashScreen(): void {
+  try {
+    void SplashScreen.hideAsync().catch(() => {});
+  } catch {
+    // Ignore if splash screen is already hidden or unavailable
+  }
+}
+
+safePreventAutoHideSplash();
 
 try {
   WebBrowser.maybeCompleteAuthSession();
@@ -34,7 +67,87 @@ if (Platform.OS !== 'web') {
     I18nManager.allowRTL(false);
     I18nManager.forceRTL(false);
   } catch {
-    // ignore if restricted by environment
+    // Ignore if restricted by environment
+  }
+}
+
+interface RootErrorBoundaryProps {
+  children: ReactNode;
+}
+
+interface RootErrorBoundaryState {
+  hasError: boolean;
+  errorMessage: string | null;
+}
+
+export class RootErrorBoundary extends Component<
+  RootErrorBoundaryProps,
+  RootErrorBoundaryState
+> {
+  constructor(props: RootErrorBoundaryProps) {
+    super(props);
+    this.state = {
+      hasError: false,
+      errorMessage: null,
+    };
+  }
+
+  static getDerivedStateFromError(error: unknown): RootErrorBoundaryState {
+    const message =
+      error instanceof Error ? error.message : 'Unexpected application error';
+    return {
+      hasError: true,
+      errorMessage: message,
+    };
+  }
+
+  componentDidCatch(error: Error, errorInfo: ErrorInfo): void {
+    safeHideSplashScreen();
+    if (typeof __DEV__ !== 'undefined' && __DEV__) {
+      console.error('[RootErrorBoundary]', error, errorInfo);
+    }
+  }
+
+  private handleReset = (): void => {
+    this.setState({ hasError: false, errorMessage: null });
+  };
+
+  render(): ReactNode {
+    if (this.state.hasError) {
+      return (
+        <View style={styles.errorContainer}>
+          <StatusBar style="light" />
+          <View style={styles.errorCard}>
+            <Text style={styles.errorBrand}>ELECTRONOVA</Text>
+            <Text style={styles.errorTitle}>
+              حدث خطأ غير متوقع · Unexpected Error
+            </Text>
+            <Text style={styles.errorSubtitle}>
+              تم تفعيل الحماية التلقائية لمنع إغلاق التطبيق. يرجى المحاولة مرة أخرى.
+            </Text>
+            {this.state.errorMessage ? (
+              <Text numberOfLines={3} style={styles.errorDetail}>
+                {this.state.errorMessage}
+              </Text>
+            ) : null}
+            <Pressable
+              onPress={this.handleReset}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.errorButton,
+                pressed ? { opacity: 0.82 } : null,
+              ]}
+            >
+              <Text style={styles.errorButtonText}>
+                إعادة المحاولة · Try Again
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      );
+    }
+
+    return this.props.children;
   }
 }
 
@@ -42,6 +155,7 @@ function RootNavigationShell() {
   const theme = useTheme();
   const router = useRouter();
   const segments = useSegments();
+  const rootNavigationState = useRootNavigationState();
 
   const [fontsLoaded, fontError] = useFonts({
     IBMPlexSansArabic_400Regular,
@@ -57,26 +171,79 @@ function RootNavigationShell() {
   const hasCompletedOnboarding = usePreferencesStore(
     (s) => s.hasCompletedOnboarding
   );
+
+  // Safety fallback so a slow font or storage adapter on a physical device never hangs startup
+  const [startupTimeoutReached, setStartupTimeoutReached] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setStartupTimeoutReached(true);
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, []);
+
   const isReady =
-    hasHydrated &&
-    deviceHydrated &&
-    hasRestoredSession &&
-    (fontsLoaded || Boolean(fontError));
+    (hasHydrated &&
+      deviceHydrated &&
+      hasRestoredSession &&
+      (fontsLoaded || Boolean(fontError))) ||
+    startupTimeoutReached;
   const [splashDismissed, setSplashDismissed] = useState(false);
 
+  // Global routine scheduler: checks enabled routines every 5s across all tabs
+  useAutomationScheduler(isReady);
+
+  // Requirement 8.1: Global Phone Network Monitor (NetInfo + native ConnectivityManager)
   useEffect(() => {
-    applyPlatformDirection(language);
+    const unsub = subscribeToPhoneNetworkMonitor();
+    return () => {
+      unsub();
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      applyPlatformDirection(language);
+    } catch {
+      // Ignore direction errors
+    }
   }, [language]);
 
   useEffect(() => {
-    if (!hasHydrated || !deviceHydrated) return;
-    void useAuthStore.getState().restoreSession().catch(() => {});
-  }, [hasHydrated, deviceHydrated]);
+    if ((!hasHydrated || !deviceHydrated) && !startupTimeoutReached) return;
+    try {
+      void useAuthStore.getState().restoreSession().catch(() => {});
+    } catch {
+      // Ignore session restore errors
+    }
+  }, [hasHydrated, deviceHydrated, startupTimeoutReached]);
+
+  const hasTriggeredBootConnectRef = useRef(false);
 
   useEffect(() => {
-    if (!deviceHydrated || !hasRestoredSession) return;
-    void useDeviceStore.getState().initializeConnection().catch(() => {});
-  }, [deviceHydrated, hasRestoredSession]);
+    if ((!deviceHydrated || !hasRestoredSession) && !startupTimeoutReached) {
+      return;
+    }
+    if (hasTriggeredBootConnectRef.current) {
+      return;
+    }
+    hasTriggeredBootConnectRef.current = true;
+    try {
+      void useDeviceStore.getState().initializeConnection().catch(() => {});
+    } catch {
+      // Ignore connection probe errors
+    }
+  }, [deviceHydrated, hasRestoredSession, startupTimeoutReached]);
+
+  // Dismiss native splash screen safely once fonts and initial store hydration are ready,
+  // revealing the BrandedSplashScreen JS overlay which crossfades out smoothly (~650ms).
+  const fontsReady = fontsLoaded || Boolean(fontError) || startupTimeoutReached;
+  useEffect(() => {
+    if (!fontsReady || (!hasHydrated && !startupTimeoutReached)) return;
+    const frameId = requestAnimationFrame(() => {
+      safeHideSplashScreen();
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [fontsReady, hasHydrated, startupTimeoutReached]);
 
   // Inject preferred Arabic font stack (IBM Plex Sans Arabic -> Cairo -> Tajawal) on Web
   useEffect(() => {
@@ -93,16 +260,31 @@ function RootNavigationShell() {
     }
   }, []);
 
+  // Safely route between Onboarding and Tabs only AFTER the root navigation container is mounted
   useEffect(() => {
-    if (!isReady) return;
+    if (!isReady || !rootNavigationState?.key) return;
 
-    const inOnboarding = segments[0] === 'onboarding';
-    if (!hasCompletedOnboarding && !inOnboarding) {
-      router.replace('/onboarding');
-    } else if (hasCompletedOnboarding && inOnboarding) {
-      router.replace('/(tabs)');
-    }
-  }, [isReady, hasCompletedOnboarding, segments, router]);
+    const frameId = requestAnimationFrame(() => {
+      try {
+        const inOnboarding = segments[0] === 'onboarding';
+        if (!hasCompletedOnboarding && !inOnboarding) {
+          router.replace('/onboarding');
+        } else if (hasCompletedOnboarding && inOnboarding) {
+          router.replace('/(tabs)');
+        }
+      } catch {
+        // Prevent any premature navigation race from crashing standalone APK builds
+      }
+    });
+
+    return () => cancelAnimationFrame(frameId);
+  }, [
+    isReady,
+    rootNavigationState?.key,
+    hasCompletedOnboarding,
+    segments,
+    router,
+  ]);
 
   return (
     <View
@@ -112,63 +294,71 @@ function RootNavigationShell() {
         { backgroundColor: theme.colors.canvas },
       ]}
     >
-      <StatusBar style={splashDismissed ? (theme.isDark ? 'light' : 'dark') : 'light'} />
-      {isReady ? (
-        <Stack
-          screenOptions={{
+      <StatusBar
+        style={splashDismissed ? (theme.isDark ? 'light' : 'dark') : 'light'}
+      />
+      <Stack
+        screenOptions={{
+          headerShown: false,
+          contentStyle: { backgroundColor: theme.colors.canvas },
+          animation: 'fade_from_bottom',
+          animationDuration: 220,
+        }}
+      >
+        <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+        <Stack.Screen
+          name="onboarding"
+          options={{ headerShown: false, gestureEnabled: false }}
+        />
+        <Stack.Screen
+          name="outlet/[id]"
+          options={{
             headerShown: false,
-            contentStyle: { backgroundColor: theme.colors.canvas },
-            animation: 'fade_from_bottom',
+            animation: 'ios_from_right',
+            animationDuration: 220,
           }}
-        >
-          <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-          <Stack.Screen
-            name="onboarding"
-            options={{ headerShown: false, gestureEnabled: false }}
-          />
-          <Stack.Screen
-            name="outlet/[id]"
-            options={{
-              headerShown: false,
-              animation: 'slide_from_right',
-            }}
-          />
-          <Stack.Screen
-            name="about"
-            options={{
-              headerShown: false,
-              animation: 'slide_from_right',
-            }}
-          />
-          <Stack.Screen
-            name="release-notes"
-            options={{
-              headerShown: false,
-              animation: 'slide_from_right',
-            }}
-          />
-          <Stack.Screen
-            name="diagnostics"
-            options={{
-              headerShown: false,
-              animation: 'slide_from_right',
-            }}
-          />
-          <Stack.Screen
-            name="oauthredirect"
-            options={{
-              headerShown: false,
-              animation: 'none',
-            }}
-          />
-        </Stack>
-      ) : null}
+        />
+        <Stack.Screen
+          name="about"
+          options={{
+            headerShown: false,
+            animation: 'ios_from_right',
+            animationDuration: 220,
+          }}
+        />
+        <Stack.Screen
+          name="release-notes"
+          options={{
+            headerShown: false,
+            animation: 'ios_from_right',
+            animationDuration: 220,
+          }}
+        />
+        <Stack.Screen
+          name="diagnostics"
+          options={{
+            headerShown: false,
+            animation: 'ios_from_right',
+            animationDuration: 220,
+          }}
+        />
+        <Stack.Screen
+          name="oauthredirect"
+          options={{
+            headerShown: false,
+            animation: 'none',
+          }}
+        />
+      </Stack>
       <ToastOverlay />
       {!splashDismissed ? (
         <BrandedSplashScreen
           isReady={isReady}
           minDurationMs={1450}
-          onFinish={() => setSplashDismissed(true)}
+          onFinish={() => {
+            safeHideSplashScreen();
+            setSplashDismissed(true);
+          }}
         />
       ) : null}
     </View>
@@ -177,11 +367,13 @@ function RootNavigationShell() {
 
 export default function RootLayout() {
   return (
-    <GestureHandlerRootView style={styles.flex}>
-      <SafeAreaProvider>
-        <RootNavigationShell />
-      </SafeAreaProvider>
-    </GestureHandlerRootView>
+    <RootErrorBoundary>
+      <GestureHandlerRootView style={styles.flex}>
+        <SafeAreaProvider>
+          <RootNavigationShell />
+        </SafeAreaProvider>
+      </GestureHandlerRootView>
+    </RootErrorBoundary>
   );
 }
 
@@ -189,13 +381,57 @@ const styles = StyleSheet.create({
   flex: {
     flex: 1,
   },
-  loading: {
+  errorContainer: {
     flex: 1,
+    backgroundColor: '#0B0F19',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 20,
+    paddingHorizontal: 24,
   },
-  spinner: {
+  errorCard: {
+    width: '100%',
+    maxWidth: 420,
+    backgroundColor: '#121826',
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: 'rgba(41, 151, 255, 0.35)',
+    padding: 24,
+    alignItems: 'center',
+    gap: 12,
+  },
+  errorBrand: {
+    color: '#2997FF',
+    fontSize: 13,
+    fontWeight: '700',
+    letterSpacing: 2,
+  },
+  errorTitle: {
+    color: '#F8FAFC',
+    fontSize: 18,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  errorSubtitle: {
+    color: '#94A3B8',
+    fontSize: 14,
+    lineHeight: 21,
+    textAlign: 'center',
+  },
+  errorDetail: {
+    color: '#64748B',
+    fontSize: 12,
+    textAlign: 'center',
+  },
+  errorButton: {
     marginTop: 8,
+    backgroundColor: '#2997FF',
+    paddingHorizontal: 24,
+    paddingVertical: 12,
+    borderRadius: 12,
+  },
+  errorButtonText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700',
   },
 });

@@ -3,6 +3,7 @@
     "lastSeen": "آخر ظهور {{time}} · {{mode}}",
     "synced": "آخر تحديث {{time}} · {{mode}}",
     "demoMode": "الوضع التجريبي",
+    "electronovaCloud": "سحابة ElectroNova",
     "mqttWss": "اتصال مباشر آمن",
     "secureBridge": "اتصال سحابي آمن",
     "smartnestCloud": "سحابة Smartnest",
@@ -21,17 +22,29 @@
   },
   "updateBanner": {
     "title": "مشترك الطاقة محدّث وجاهز (v{{version}})",
-    "subtitle": "تم تفعيل التصميم ثلاثي الأبعاد والربط المباشر مع ESP32 و Smartnest.",
+    "subtitle": "تم تفعيل التصميم ثلاثي الأبعاد، والربط المباشر مع ESP32 عبر سحابة ElectroNova Cloud، والأوضاع السريعة.",
     "whatsNew": "ما الجديد؟"
   },
   "trustCard": {
-    "title": "الأمان وحالة الكهرباء",
+    "title": "الأمان وحالة الاتصال",
     "healthyStatus": "الاتصال مستقر — جميع المقابس تستجيب فوراً",
     "offlineStatus": "المشترك غير متصل — تحتفظ أجهزتك بحالتها الحالية بأمان",
+    "connectionLabel": "حالة الاتصال",
+    "connectedBadge": "متصل وجاهز",
+    "offlineBadge": "غير متصل",
+    "demoBadge": "وضع تجريبي",
+    "wifiLabel": "شبكة الواي فاي",
+    "wifiCloudConnected": "متصل عبر السحابة",
+    "protectedLabel": "الأجهزة المحمية",
+    "protectedVal": "{{count}} من 4 مقابس",
+    "safetyCheckLabel": "الأمان الكهربائي · آخر تحقق",
+    "safeNormal": "آمن • طبيعي",
+    "alertOverheat": "تنبيه حرارة",
+    "alertOverload": "تنبيه حمل زائد",
     "protectedSummary": "{{count}} جهاز محمي من الإيقاف غير المقصود",
     "noProtectedSummary": "يمكنك تفعيل حماية الراوتر أو الأجهزة المهمة من إعدادات أي مقبس",
     "recentActivityTitle": "آخر الحركات",
-    "viewAllActivity": "عرض السجل الكامل"
+    "viewAllActivity": "عرض السجل"
   },
   "deviceRenameSheet": {
     "title": "تسمية المشترك والغرفة",
@@ -85,6 +98,22 @@
     "hostIp": "عنوان الشبكة",
     "firmware": "إصدار النظام"
   },
+  "liveTelemetry": {
+    "tempTitle": "حرارة المشترك",
+    "tempSafeBadge": "آمن",
+    "tempWarnBadge": "مرتفع",
+    "tempCutoutBadge": "خطر",
+    "tempThresholdsSub": "آمن < 58°C · فصل ≥ 65°C",
+    "currentTitle": "التيار المسحوب",
+    "currentSafeBadge": "آمن",
+    "currentWarnBadge": "مرتفع",
+    "currentOverloadBadge": "خطر",
+    "currentTapHint": "المس لعرض قياس التيار والحماية",
+    "overcurrentBannerTitle": "تم فصل الدائرة تلقائياً — تجاوز التيار الحد الآمن 10 أمبير",
+    "overcurrentBannerMsg": "تم قفل تشغيل المقابس مؤقتاً لحماية المشترك ({{amps}} A / 10 A). افصل الأجهزة عالية الاستهلاك أولاً.",
+    "thermalLockBannerTitle": "تم الفصل الحراري تلقائياً — تجاوزت الحرارة 65.0°C",
+    "thermalLockBannerMsg": "تم قفل تشغيل المقابس حتى تنخفض حرارة المشترك ({{temp}}°C) دون الحد الآمن."
+  },
   "confirmDialogs": {
     "outletOffTitle": "هل تريد إيقاف {{name}}؟",
     "outletOffMessage": "{{channel}} يعمل حالياً{{protectedClause}}. هل تود إيقاف تشغيله الآن؟",
@@ -135,8 +164,10 @@
   "editorSheet": {
     "title": "تخصيص {{channel}}",
     "subtitle": "اختر اسماً وأيقونة ولوناً يميز هذا الجهاز.",
+    "addTitle": "إضافة جهاز — {{channel}}",
+    "addSubtitle": "أدخل اسم الجهاز المتصل واختر أيقونته ولون الإضاءة.",
     "outletNameLabel": "اسم الجهاز المتصل",
-    "outletNamePlaceholder": "مثال: شاشة المكتب أو ماكينة القهوة",
+    "outletNamePlaceholder": "مثال: المروحة، الشاشة، الشاحن",
     "categoryLabel": "نوع الجهاز",
     "accentLabel": "لون الإضاءة المميز",
     "iconLabel": "الشكل التوضيحي"
@@ -158,14 +189,16 @@
   },
   "automation": {
     "kicker": "راحتك اليومية",
-    "previewBadge": "معاينة تفاعلية",
+    "previewBadge": "مفعّل تلقائياً",
     "title": "الروتين والمواعيد",
     "subtitle": "اضبط مواعيد تلقائية لتشغيل إضاءة الصباح أو إيقاف الأجهزة غير الضرورية ليلاً.",
-    "previewBannerTitle": "معاينة الروتين الذكي",
-    "previewBannerMsg": "يمكنك تصميم وحفظ جداولك اليومية هنا على هاتفك. سيتم تفعيل التشغيل التلقائي المستقل مع تحديث المشترك القادم.",
-    "routinesHeader": "مواعيدك المجدولة ({{count}})",
+    "previewBannerTitle": "التنفيذ التلقائي مفعّل",
+    "previewBannerMsg": "يتم تنفيذ الروتينات المفعّلة تلقائياً في مواعيدها المحددة وتسجيلها في سجل النشاط.",
+    "routinesHeader": "مواعيدك المجدولة ({{count}} / {{max}})",
     "routinesSub": "محفوظة على جهازك وجاهزة للتعديل",
     "newRoutineBtn": "إضافة روتين",
+    "limitReachedTitle": "الحد الأقصى للروتينات",
+    "limitReachedMsg": "وصلت للحد الأقصى (10 روتينات). احذف روتيناً لإضافة جديد.",
     "emptyTitle": "لم تضف أي روتين يومي بعد",
     "emptyDesc": "وفّر وقتك عبر جدولة تشغيل أجهزتك صباحاً أو إيقافها تلقائياً وقت النوم.",
     "restoreSampleBtn": "إضافة مواعيد مقترحة جاهزة",
@@ -175,7 +208,7 @@
     "editSheetTitle": "تعديل الروتين",
     "sheetSub": "اختر الجهاز، والوقت، والأيام التي تود تكرار الروتين فيها.",
     "routineNameLabel": "اسم الروتين",
-    "routineNamePlaceholder": "مثال: إضاءة الصباح أو إيقاف نهاية اليوم",
+    "routineNamePlaceholder": "مثال: بداية يوم العمل",
     "targetScopeLabel": "الجهاز المستهدف",
     "singleOutlet": "جهاز محدد",
     "masterBus": "المشترك بالكامل",
@@ -195,7 +228,7 @@
     "saveScheduleBtn": "حفظ الروتين",
     "updateScheduleBtn": "حفظ التعديلات",
     "sample1Name": "بداية يوم العمل",
-    "sample1Desc": "تشغيل شاشة الاستوديو صباحاً",
+    "sample1Desc": "تشغيل مصباح المكتب صباحاً",
     "sample2Name": "إضاءة المساء الهادئة",
     "sample2Desc": "تشغيل مصباح المكتب مع الغروب",
     "sample3Name": "توفير الطاقة ليلاً",
@@ -225,6 +258,21 @@
     "clearDemoBtn": "مسح السجل التجريبي",
     "resetSampleLogBtn": "استعادة الأنشطة الافتراضية",
     "systemBus": "المشترك بالكامل",
+    "electricalProtection": {
+      "sectionTitle": "قياس التيار والحماية الكهربائية",
+      "sectionSubtitle": "مراقبة لحظية للتيار المسحوب والقدرة والحرارة مع فصل تلقائي عند تجاوز الحدود الآمنة",
+      "statusSafeBadge": "الحماية نشطة · آمن",
+      "statusOvercurrentBadge": "حمل زائد > 10A",
+      "statusOverheatBadge": "فصل حراري ≥ 65°C",
+      "totalCurrentLabel": "التيار الكلي",
+      "instantPowerLabel": "القدرة اللحظية",
+      "voltageLabel": "الجهد الكهربائي",
+      "stripTempLabel": "درجة حرارة المشترك",
+      "overcurrentThresholdLabel": "حد فصل التيار الزائد",
+      "overcurrentThresholdVal": "10.0 A",
+      "thermalThresholdLabel": "حد الفصل الحراري",
+      "thermalThresholdVal": "65.0 °C"
+    },
     "events": {
       "outletTurnedOnTitle": "تم تشغيل {{name}}",
       "outletTurnedOffTitle": "تم إيقاف {{name}}",
@@ -256,29 +304,37 @@
       "hwDisconnectedDesc": "المشترك غير متصل حالياً."
     }
   },
-  "voice": {
-    "headerBtn": "أمر صوتي",
-    "title": "مساعد إلكترونوفا الصوتي",
-    "subtitle": "تحدّث بالمصري أو العربية أو الإنجليزية — المساعد يفهم قصدك ويرد عليك صوتياً.",
-    "micBtn": "ميكروفون الأوامر الصوتية",
-    "listening": "جاري الاستماع الآن... تكلّم",
-    "tapToSpeak": "اضغط على الميكروفون للتحدث أو اختر أمراً سريعاً بالأسفل",
-    "unavailableTitle": "الميكروفون المباشر غير متاح في Expo Go",
-    "permissionDenied": "تم رفض إذن الميكروفون أو التعرّف على الصوت. فعّل الإذن من إعدادات الهاتف أو استخدم الأوامر المكتوبة بالأسفل.",
-    "expoGoFallbackHint": "التعرّف الصوتي عبر الميكروفون المباشر يتطلب نسخة التطوير (Development Build: npx expo run:android). يمكنك الآن كتابة الأمر أو الضغط على أي أمر سريع بالأسفل لتجربة التنفيذ والرد الصوتي.",
-    "inputPlaceholder": "مثال: الجو ضلمة أو أنا رايح أنام أو شغل الشاشة",
-    "sendBtn": "إرسال للمساعد",
-    "quickCommandsLabel": "أوامر سريعة بأسماء مقبسك الحالية",
-    "tapToStop": "اضغط لإيقاف الصوت",
-    "muteBtn": "كتم صوت المساعد",
-    "unmuteBtn": "تشغيل صوت المساعد",
-    "replayBtn": "استماع",
-    "confirmCriticalBtn": "تأكيد الإيقاف",
-    "cancelCriticalBtn": "إبقاءه شغال",
-    "idleStatus": "جاهز",
-    "processingStatus": "جارٍ الفهم...",
-    "successStatus": "تم التنفيذ",
-    "warningStatus": "تأكيد",
-    "errorStatus": "تعذر التنفيذ"
+  "quickScenes": {
+    "headerBtn": "أوضاع سريعة",
+    "title": "الأوضاع السريعة",
+    "subtitle": "نفّذ سيناريو طاقة جاهز بضغطة واحدة مع حماية أجهزتك الأساسية.",
+    "protectedNote": "الأجهزة المحمية تبقى قيد التشغيل بأمان في أوضاع النوم وتوفير الطاقة.",
+    "readyTag": "تطبيق",
+    "activeTag": "مُطبّق بالفعل",
+    "noMatchTag": "لا توجد مقابس مطابقة",
+    "willSwitchCount": "يُحدّث {{count}} مقبس",
+    "appliedTitle": "تم تفعيل {{scene}}",
+    "appliedDesc": "تم تحديث {{count}} مقبس بنجاح.",
+    "alreadyActiveDesc": "المقابس مضبوطة بالفعل على هذا الوضع.",
+    "noMatchingDesc": "لم يتم تخصيص مقابس مناسبة لهذا الوضع بعد.",
+    "partialErrorTitle": "تعذر تحديث بعض المقابس",
+    "presets": {
+      "work": {
+        "title": "وضع العمل",
+        "desc": "يشغّل مقابس العمل والإضاءة ويوقف أجهزة الترفيه والصوت."
+      },
+      "sleep": {
+        "title": "وضع النوم",
+        "desc": "يوقف جميع المقابس غير المحمية ويبقي الأجهزة الحساسة تعمل."
+      },
+      "entertainment": {
+        "title": "وضع الترفيه",
+        "desc": "يشغّل مقابس الترفيه والألعاب والصوتيات المهيأة فوراً."
+      },
+      "eco": {
+        "title": "توفير الطاقة",
+        "desc": "يوقف جميع المقابس باستثناء الجهاز المحمي الأساسي فقط."
+      }
+    }
   }
 }

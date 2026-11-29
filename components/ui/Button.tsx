@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { memo } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -26,6 +26,7 @@ export interface ButtonProps {
   size?: ButtonSize;
   disabled?: boolean;
   loading?: boolean;
+  spinnerColor?: string;
   fullWidth?: boolean;
   icon?: React.ReactNode;
   style?: ViewStyle;
@@ -34,13 +35,14 @@ export interface ButtonProps {
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 
-export function Button({
+export const Button = memo(function Button({
   label,
   onPress,
   variant = 'primary',
   size = 'md',
   disabled = false,
   loading = false,
+  spinnerColor,
   fullWidth = false,
   icon,
   style,
@@ -87,6 +89,7 @@ export function Button({
     <AnimatedPressable
       onPress={onPress}
       disabled={isDisabled}
+      unstable_pressDelay={0}
       hitSlop={4}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? label}
@@ -113,31 +116,38 @@ export function Button({
           backgroundColor: palette.bg,
           borderColor: palette.border,
           borderWidth: variant === 'ghost' ? 0 : 1,
-          opacity: isDisabled ? 0.5 : 1,
+          opacity: disabled && !loading ? 0.5 : 1,
           alignSelf: fullWidth ? 'stretch' : 'auto',
         },
         animatedStyle,
         style,
       ]}
     >
-      {loading ? (
-        <ActivityIndicator size="small" color={palette.text} />
-      ) : (
-        <View style={[styles.content, { flexDirection: rowDirection }]}>
-          {icon ? <View style={styles.iconSlot}>{icon}</View> : null}
-          <Typography
-            variant={size === 'sm' ? 'small' : 'subheadline'}
-            color={palette.text}
-            align="center"
-            style={styles.label}
-          >
-            {label}
-          </Typography>
-        </View>
-      )}
+      <View style={[styles.content, { flexDirection: rowDirection }]}>
+        {loading ? (
+          <View style={styles.spinnerSlot}>
+            <ActivityIndicator
+              size="small"
+              color={spinnerColor ?? palette.text}
+              style={styles.spinner}
+            />
+          </View>
+        ) : icon ? (
+          <View style={styles.iconSlot}>{icon}</View>
+        ) : null}
+        <Typography
+          variant={size === 'sm' ? 'small' : 'subheadline'}
+          color={loading && spinnerColor ? spinnerColor : palette.text}
+          align="center"
+          allowFontScaling={false}
+          style={styles.label}
+        >
+          {label}
+        </Typography>
+      </View>
     </AnimatedPressable>
   );
-}
+});
 
 const styles = StyleSheet.create({
   base: {
@@ -153,6 +163,17 @@ const styles = StyleSheet.create({
   iconSlot: {
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  spinnerSlot: {
+    width: 20,
+    height: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  spinner: {
+    width: 20,
+    height: 20,
   },
   label: {
     fontWeight: '600',

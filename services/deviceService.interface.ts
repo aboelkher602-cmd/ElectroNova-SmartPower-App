@@ -36,7 +36,8 @@ export interface IDeviceService {
   /** Fetch / synchronize latest device state from strip */
   syncDeviceState(
     currentStates: Record<string, boolean>,
-    simulation?: SimulationConfig
+    simulation?: SimulationConfig,
+    options?: { manual?: boolean }
   ): Promise<CommandResult<OutletSyncSnapshot>>;
 
   /** Retrieve device metadata & connection status */

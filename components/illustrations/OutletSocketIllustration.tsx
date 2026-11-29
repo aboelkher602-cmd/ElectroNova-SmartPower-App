@@ -1,11 +1,10 @@
 import React, { useEffect } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
   withRepeat,
   withSequence,
-  withSpring,
   withTiming,
 } from 'react-native-reanimated';
 import Svg, { Circle, Line, Path, Rect } from 'react-native-svg';
@@ -28,13 +27,10 @@ export interface OutletSocketIllustrationProps {
   isOn: boolean;
   isOffline: boolean;
   commandStatus: CommandStatus;
-  onPressToggle: () => void;
 }
 
-const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
-
 /**
- * Interactive circuit & socket schematic for the Outlet Details screen.
+ * Visual circuit & socket schematic for the Outlet Details screen.
  * Shows the AC relay contact switch closing when energized and opening when in standby,
  * connected to the physical 3-pin socket receptacle and appliance load.
  */
@@ -45,14 +41,12 @@ export function OutletSocketIllustration({
   isOn,
   isOffline,
   commandStatus,
-  onPressToggle,
 }: OutletSocketIllustrationProps) {
   const theme = useTheme();
   const { t } = useTranslation();
   const reduceMotion = useReducedMotion();
   const accent = resolveAccentColor(accentColor, theme.mode);
 
-  const scale = useSharedValue(1);
   const pulse = useSharedValue(1);
 
   const isPending = commandStatus === 'pending';
@@ -75,7 +69,6 @@ export function OutletSocketIllustration({
   }, [isPending, reduceMotion, pulse]);
 
   const animStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: scale.value }],
     opacity: pulse.value,
   }));
 
@@ -88,22 +81,9 @@ export function OutletSocketIllustration({
         : theme.colors.borderStrong;
 
   return (
-    <View style={styles.container}>
-      <AnimatedPressable
-        onPress={onPressToggle}
-        disabled={isPending}
-        onPressIn={() => {
-          if (!reduceMotion && !isPending) {
-            scale.value = withSpring(0.96, theme.animations.springTactile);
-          }
-        }}
-        onPressOut={() => {
-          if (!reduceMotion) {
-            scale.value = withSpring(1, theme.animations.springTactile);
-          }
-        }}
-        accessibilityRole="switch"
-        accessibilityState={{ checked: isOn, busy: isPending }}
+    <View style={styles.container} pointerEvents="none">
+      <Animated.View
+        pointerEvents="none"
         style={[
           styles.diagramBox,
           {
@@ -222,7 +202,7 @@ export function OutletSocketIllustration({
             }`}
           </Typography>
         </View>
-      </AnimatedPressable>
+      </Animated.View>
       <Typography
         variant="caption"
         tone="tertiary"

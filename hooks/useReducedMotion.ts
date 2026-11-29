@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
 import { AccessibilityInfo, Platform } from 'react-native';
 
 function getInitialReducedMotion(): boolean {
@@ -16,72 +16,77 @@ function getInitialReducedMotion(): boolean {
   return false;
 }
 
+let cachedReducedMotion = getInitialReducedMotion();
+let initialized = false;
+const listeners = new Set<() => void>();
+
+function notifyListeners(): void {
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function ensureSubscribed(): void {
+  if (initialized) return;
+  initialized = true;
+
+  if (
+    Platform.OS === 'web' &&
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function'
+  ) {
+    const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    cachedReducedMotion = mql.matches;
+    const handleChange = (event: MediaQueryListEvent) => {
+      cachedReducedMotion = event.matches;
+      notifyListeners();
+    };
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', handleChange);
+    } else {
+      mql.addListener?.(handleChange);
+    }
+    return;
+  }
+
+  AccessibilityInfo.isReduceMotionEnabled()
+    .then((enabled) => {
+      const next = Boolean(enabled);
+      if (next !== cachedReducedMotion) {
+        cachedReducedMotion = next;
+        notifyListeners();
+      }
+    })
+    .catch(() => {
+      // ignore if unsupported
+    });
+
+  AccessibilityInfo.addEventListener?.('reduceMotionChanged', (enabled) => {
+    const next = Boolean(enabled);
+    if (next !== cachedReducedMotion) {
+      cachedReducedMotion = next;
+      notifyListeners();
+    }
+  });
+}
+
+function subscribe(listener: () => void): () => void {
+  ensureSubscribed();
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function getSnapshot(): boolean {
+  return cachedReducedMotion;
+}
+
 /**
- * Detects whether the user has requested reduced motion in system accessibility settings
- * (prefers-reduced-motion on web, AccessibilityInfo on native).
+ * Shared reduced-motion detector backed by `useSyncExternalStore` and a single
+ * module-level AccessibilityInfo subscription so cards/buttons avoid redundant
+ * native bridge calls on mount.
  */
 export function useReducedMotion(): boolean {
-  const [reduceMotion, setReduceMotion] = useState<boolean>(
-    getInitialReducedMotion
-  );
-
-  useEffect(() => {
-    let mounted = true;
-
-    if (
-      Platform.OS === 'web' &&
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function'
-    ) {
-      const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
-      setReduceMotion(mql.matches);
-
-      const handleChange = (event: MediaQueryListEvent) => {
-        if (mounted) {
-          setReduceMotion(event.matches);
-        }
-      };
-
-      if (typeof mql.addEventListener === 'function') {
-        mql.addEventListener('change', handleChange);
-        return () => {
-          mounted = false;
-          mql.removeEventListener('change', handleChange);
-        };
-      }
-
-      // Legacy Safari fallback
-      mql.addListener?.(handleChange);
-      return () => {
-        mounted = false;
-        mql.removeListener?.(handleChange);
-      };
-    }
-
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((enabled) => {
-        if (mounted) {
-          setReduceMotion(Boolean(enabled));
-        }
-      })
-      .catch(() => {
-        // ignore if unsupported
-      });
-
-    const subscription = AccessibilityInfo.addEventListener?.(
-      'reduceMotionChanged',
-      (enabled) => {
-        if (mounted) {
-          setReduceMotion(Boolean(enabled));
-        }
-      }
-    );
-
-    return () => {
-      mounted = false;
-      subscription?.remove?.();
-    };
-  }, []);
-
-  return reduceMotion;
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }

@@ -6,17 +6,43 @@ import {
   DEFAULT_DEVICE_INFO,
   DEFAULT_SIMULATION_CONFIG,
 } from '../constants/defaults';
+import {
+  getPrimarySmartnestDeviceId,
+  isElectroNovaStripSerial,
+  normalizeSmartnestOutletMap,
+  SMARTNEST_DEFAULT_OUTLET_IDS,
+  smartnestOutletMapToArray,
+} from '../constants/smartnest';
+import { getVisibleOutletsForHome } from '../features/dashboard/selectors';
 import { translate } from '../i18n';
 import {
+  buildElectronovaCloudConnectionConfig,
+  buildSmartnestConnectionConfig,
   credentialStorage,
   resolveBootHardwareConfig,
 } from '../services/credentialStorage';
+import {
+  accumulatePortDailyEnergySync,
+  calculatePortPowerWatts,
+  clampPortLimitAmps,
+  createInitialPortsTelemetry,
+  DEFAULT_LINE_VOLTAGE,
+  DEFAULT_PORT_LIMIT_AMPS,
+  loadDailyEnergyRecord,
+  loadPersistedPortLimits,
+  normalizePortLimitsTuple,
+  savePersistedPortLimits,
+} from '../services/dailyEnergyService';
+import { deviceConnectionService } from '../services/deviceConnectionService';
 import { deviceRepository } from '../services/deviceRepository';
 import {
   getDeviceService,
   setDeviceTransport,
 } from '../services/serviceRegistry';
-import { persistentStorage } from '../services/storage';
+import {
+  flushPersistentStorage,
+  persistentStorage,
+} from '../services/storage';
 import type {
   AccentColorId,
   AccountDeviceSettings,
@@ -26,22 +52,40 @@ import type {
   CommandStatus,
   ConnectionLifecycleState,
   ConnectivityState,
+  DeveloperDiagnosticInfo,
   DeviceInfo,
+  ErrorSubsystem,
   HardwareConnectionConfig,
   HardwareCredentials,
+  HardwareProtocol,
+  HardwareSafetyAlert,
+  HardwareTelemetrySnapshot,
   Outlet,
   OutletSettings,
+  PortTelemetry,
   SimulationConfig,
+  SmartnestOutletMap,
   TransportEnvironment,
 } from '../types';
-import { formatChannelCode, localizeDefaultLabel } from '../utils/format';
+import {
+  presentError,
+  type PresentedError,
+  type PresentErrorInput,
+} from '../utils/errorPresenter';
+import {
+  formatChannelCode,
+  getOutletDisplayName,
+} from '../utils/format';
 import { useActivityStore } from './useActivityStore';
+import { usePreferencesStore } from './usePreferencesStore';
 
 export interface ToastNotice {
   id: string;
   tone: 'success' | 'error' | 'warning' | 'info';
   title: string;
   message?: string;
+  subsystem?: ErrorSubsystem;
+  diagnostic?: DeveloperDiagnosticInfo | null;
 }
 
 interface DeviceState {
@@ -66,6 +110,35 @@ interface DeviceState {
   connectionLifecycle: ConnectionLifecycleState;
   connectionDetail: string | null;
 
+  /** Non-secret paired device metadata & live telemetry from ESP32 / Smartnest */
+  pairedDeviceId: string | null;
+  smartnestOutletDeviceIds: SmartnestOutletMap;
+  connectionMode: HardwareProtocol | 'demo';
+  mqttConnected: boolean;
+  espOnline: boolean;
+  lastEspHeartbeatMs: number | null;
+  hardwareOfflineReason: string | null;
+  telemetry: HardwareTelemetrySnapshot;
+  ports: [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry];
+  portLimits: [number, number, number, number];
+  sensorsReady: boolean;
+  sensorFault: boolean;
+  thermalCut: boolean;
+  thermalCooldownSec: number;
+  currentAmps: number | null;
+  powerWatts: number | null;
+  temperatureC: number | null;
+  voltage: number;
+  overcurrentCut: boolean;
+  safetyAlert: HardwareSafetyAlert;
+  lastPresentedError: PresentedError | null;
+  /** True once at least one authoritative hardware state report has arrived in this session */
+  hasLiveHardwareTruth: boolean;
+  /** ISO timestamp of the latest authoritative hardware state report */
+  hardwareSyncedAt: string | null;
+  /** Persisted backup of real hardware outlet states while temporarily browsing Demo Mode */
+  savedHardwareOutletsBackup: Outlet[] | null;
+
   /** Concurrency locks preventing conflicting rapid commands */
   masterCommandStatus: CommandStatus;
   masterError: string | null;
@@ -88,13 +161,29 @@ interface DeviceState {
     options?: { overrideProtected?: boolean }
   ) => Promise<CommandResult<{ updatedOutletIds: string[]; isOn: boolean }>>;
   syncDevice: (options?: { silent?: boolean }) => Promise<CommandResult<unknown>>;
+  setPortCurrentLimit: (
+    portIndex: 0 | 1 | 2 | 3,
+    maxAmps: number
+  ) => Promise<CommandResult<{ limits: [number, number, number, number] }>>;
+  setAllPortCurrentLimits: (
+    limits: [number, number, number, number]
+  ) => Promise<CommandResult<{ limits: [number, number, number, number] }>>;
+  unlockTrippedPort: (
+    portIndex: 0 | 1 | 2 | 3,
+    options?: { turnOnAfterUnlock?: boolean }
+  ) => Promise<CommandResult<void>>;
   clearOutletError: (outletId: string) => void;
   clearMasterError: () => void;
   showNotice: (
     tone: ToastNotice['tone'],
     title: string,
-    message?: string
+    message?: string,
+    diagnostic?: DeveloperDiagnosticInfo | null
   ) => void;
+  presentErrorNotice: (
+    input: PresentErrorInput,
+    tone?: ToastNotice['tone']
+  ) => PresentedError;
   dismissNotice: () => void;
 
   // Hardware & Transport Actions
@@ -103,6 +192,7 @@ interface DeviceState {
     probeTimeoutMs?: number;
     platformOS?: string;
     reconnectBaseDelayMs?: number;
+    allowLocalBridgeProbe?: boolean;
   }) => Promise<void>;
   setAutoFallbackEnabled: (enabled: boolean) => void;
   setManualDemoOverride: (locked: boolean) => void;
@@ -112,6 +202,26 @@ interface DeviceState {
     credentials?: HardwareCredentials,
     rememberCredentials?: boolean
   ) => Promise<CommandResult<{ state: ConnectionLifecycleState }>>;
+  pairSmartnestDevice: (params: {
+    deviceId: string;
+    name?: string;
+    firmwareVersion?: string;
+    endpointUrl?: string;
+    smartnestOutletDeviceIds?: Partial<SmartnestOutletMap>;
+  }) => Promise<CommandResult<{ state: ConnectionLifecycleState }>>;
+  updateSmartnestSlotIds: (
+    outletMap: Partial<SmartnestOutletMap>,
+    credentials?: HardwareCredentials,
+    rememberCredentials?: boolean
+  ) => Promise<CommandResult<{ state: ConnectionLifecycleState }>>;
+  getVisibleLiveOutlets: () => Outlet[];
+  pairElectronovaCloudDevice: (params: {
+    deviceId: string;
+    name?: string;
+    firmwareVersion?: string;
+    endpointUrl?: string;
+  }) => Promise<CommandResult<{ state: ConnectionLifecycleState }>>;
+  clearPairedDevice: () => Promise<void>;
   disconnectHardware: () => void;
 
   // Customization Actions (persisted)
@@ -134,6 +244,7 @@ interface DeviceState {
   setAlwaysFailCommands: (alwaysFail: boolean) => void;
   setLatencyMs: (latencyMs: number) => void;
   resetDeviceDemoData: () => void;
+  exitDeveloperSimulationMode: () => Promise<void>;
   applyAccountDeviceSnapshot: (
     snapshot: AccountDeviceSettings,
     options?: { syncTimestamp?: string; disconnectHardware?: boolean }
@@ -157,8 +268,168 @@ function scheduleOutletStatusReset(
   statusResetTimers.set(outletId, timer);
 }
 
+const DEFAULT_PORT_LIMITS: [number, number, number, number] = [
+  DEFAULT_PORT_LIMIT_AMPS,
+  DEFAULT_PORT_LIMIT_AMPS,
+  DEFAULT_PORT_LIMIT_AMPS,
+  DEFAULT_PORT_LIMIT_AMPS,
+];
+
+const INITIAL_TELEMETRY: HardwareTelemetrySnapshot = {
+  sensorsReady: false,
+  sensorFault: false,
+  temp: null,
+  tempExt: null,
+  tempEsp: null,
+  tempDanger: 65.0,
+  thermalCut: false,
+  thermalCooldownSec: 0,
+  lastTrip: 'NONE',
+  uptime: null,
+  online: false,
+  ports: createInitialPortsTelemetry(DEFAULT_PORT_LIMITS),
+  amps: null,
+  watts: null,
+  voltage: DEFAULT_LINE_VOLTAGE,
+  overcurrentCut: false,
+  alert: 'OK',
+  updatedAt: null,
+};
+
+let silentSyncInFlight = false;
+let thermalCooldownInterval: ReturnType<typeof setInterval> | null = null;
+
+export function formatOvercurrentTripWarning(maxAmps: number): string {
+  const formattedLimit =
+    maxAmps % 1 === 0 ? maxAmps.toFixed(0) : maxAmps.toFixed(1);
+  return `تم فصل المقبس لتجاوز التيار المسموح (${formattedLimit} أمبير) — افحص الحمل ثم أعد التشغيل`;
+}
+
+export const THERMAL_CUTOUT_WARNING_AR =
+  'تحذير: درجة الحرارة تجاوزت الحد المسموح (65°C) — تم فصل جميع المقابس للحماية';
+
+/**
+ * In-flight window (2500ms) guarding optimistic outlet toggles against stale
+ * periodic telemetry packets while the MQTT command is in transit.
+ */
+export const OPTIMISTIC_IN_FLIGHT_GUARD_MS = 2500;
+
+interface OptimisticOutletGuardEntry {
+  targetState: boolean;
+  expiresAtMs: number;
+}
+
+const optimisticOutletGuards = new Map<string, OptimisticOutletGuardEntry>();
+
+function setOptimisticOutletGuard(
+  outletId: string,
+  targetState: boolean,
+  nowMs = Date.now()
+): void {
+  optimisticOutletGuards.set(outletId, {
+    targetState,
+    expiresAtMs: nowMs + OPTIMISTIC_IN_FLIGHT_GUARD_MS,
+  });
+}
+
+function clearOptimisticOutletGuard(outletId: string): void {
+  optimisticOutletGuards.delete(outletId);
+}
+
+function shouldGuardOptimisticOutlet(
+  outletId: string,
+  incomingState: boolean | undefined,
+  nowMs = Date.now()
+): boolean {
+  const guard = optimisticOutletGuards.get(outletId);
+  if (!guard) return false;
+  if (nowMs > guard.expiresAtMs) {
+    optimisticOutletGuards.delete(outletId);
+    return false;
+  }
+  if (incomingState === guard.targetState) {
+    optimisticOutletGuards.delete(outletId);
+    return false;
+  }
+  return true;
+}
+
+function mapProtocolToTransportMode(
+  protocol?: HardwareProtocol
+): DeviceInfo['transportMode'] {
+  if (protocol === 'electronova_cloud') return 'hardware-electronova-cloud';
+  if (protocol === 'smartnest') return 'hardware-smartnest';
+  if (protocol === 'mqtt-wss') return 'hardware-mqtt-wss';
+  return 'hardware-bridge';
+}
+
 let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+let lastPresentedErrorToastKey = '';
+let lastPresentedErrorToastAtMs = 0;
 let bootProbeInFlight = false;
+
+interface LiveHardwareIsolationSnapshot {
+  outlets: Outlet[];
+  deviceInfo: DeviceInfo;
+  pairedDeviceId: string | null;
+  connectionMode: DeviceState['connectionMode'];
+}
+
+let savedLiveSnapshotBeforeDemo: LiveHardwareIsolationSnapshot | null = null;
+
+function cloneOutletsSnapshot(outlets: Outlet[]): Outlet[] {
+  return outlets.map((o) => ({
+    ...o,
+    settings: { ...o.settings },
+    commandStatus: 'idle',
+    lastError: null,
+  }));
+}
+
+function captureHardwareBackup(state: DeviceState): Outlet[] | null {
+  if (!state.isDemoMode && state.transportEnvironment === 'hardware') {
+    const cloned = cloneOutletsSnapshot(state.outlets);
+    savedLiveSnapshotBeforeDemo = {
+      outlets: cloned,
+      deviceInfo: { ...state.deviceInfo },
+      pairedDeviceId: state.pairedDeviceId,
+      connectionMode: state.connectionMode,
+    };
+    return cloned;
+  }
+  return state.savedHardwareOutletsBackup
+    ? cloneOutletsSnapshot(state.savedHardwareOutletsBackup)
+    : null;
+}
+
+function restoreRealHardwareOutlets(
+  currentOutlets: Outlet[],
+  backup: Outlet[] | null,
+  liveRepoStates: Partial<Record<number, boolean>>
+): Outlet[] {
+  const sourceBackup = backup ?? savedLiveSnapshotBeforeDemo?.outlets ?? null;
+  const baseOutlets = sourceBackup
+    ? cloneOutletsSnapshot(sourceBackup)
+    : cloneOutletsSnapshot(currentOutlets);
+  return baseOutlets.map((o) => {
+    const liveVal = liveRepoStates[o.channelNumber];
+    if (liveVal !== undefined) {
+      return {
+        ...o,
+        isOn: liveVal,
+        commandStatus: 'idle',
+        lastError: null,
+      };
+    }
+    return o;
+  });
+}
+
+function flushDevicePersistenceIfLive(state: Pick<DeviceState, 'transportEnvironment' | 'isDemoMode'>): void {
+  if (state.transportEnvironment === 'hardware' && !state.isDemoMode) {
+    void flushPersistentStorage('smartpower-device-v1');
+  }
+}
 
 export const useDeviceStore = create<DeviceState>()(
   persist(
@@ -166,17 +437,270 @@ export const useDeviceStore = create<DeviceState>()(
       const pushNotice = (
         tone: ToastNotice['tone'],
         title: string,
-        message?: string
+        message?: string,
+        diagnostic?: DeveloperDiagnosticInfo | null
       ) => {
         if (noticeTimer) {
           clearTimeout(noticeTimer);
         }
         const id = `notice_${Date.now()}`;
-        set({ notice: { id, tone, title, message } });
+        set({
+          notice: {
+            id,
+            tone,
+            title,
+            message,
+            diagnostic: diagnostic ?? null,
+          },
+        });
         noticeTimer = setTimeout(() => {
           set((state) => (state.notice?.id === id ? { notice: null } : state));
-        }, 3200);
+        }, diagnostic ? 5500 : 3200);
       };
+
+      const pushPresentedError = (
+        input: PresentErrorInput,
+        tone: ToastNotice['tone'] = 'error'
+      ): PresentedError => {
+        const presented = presentError(input);
+
+        // Suppress false ESP32_OFFLINE error toasts when MQTT is connected and recent telemetry is streaming
+        if (
+          input.code === 'ESP32_OFFLINE' &&
+          deviceRepository.isMqttConnected() &&
+          deviceRepository.hasRecentTelemetry()
+        ) {
+          void deviceRepository
+            .publishStatusCheck({ force: true })
+            .catch(() => {});
+          return presented;
+        }
+
+        const dedupeKey = `${input.code ?? ''}:${presented.userMessage}`;
+        const nowMs = Date.now();
+        const dedupeWindowMs =
+          input.code === 'ESP32_OFFLINE' ||
+          input.code === 'OFFLINE' ||
+          input.code === 'MQTT_DISCONNECTED'
+            ? 8000
+            : 2500;
+        const isDuplicateActiveToast =
+          get().notice !== null &&
+          lastPresentedErrorToastKey === dedupeKey &&
+          nowMs - lastPresentedErrorToastAtMs < dedupeWindowMs;
+        set({ lastPresentedError: presented });
+        if (!isDuplicateActiveToast) {
+          lastPresentedErrorToastKey = dedupeKey;
+          lastPresentedErrorToastAtMs = nowMs;
+          pushNotice(
+            tone,
+            presented.title,
+            presented.userMessage,
+            presented.diagnostic
+          );
+        }
+        return presented;
+      };
+
+      const startThermalCooldownCountdown = (initialSeconds = 3) => {
+        const startSec = Math.max(3, Math.ceil(initialSeconds));
+        if (thermalCooldownInterval) {
+          clearInterval(thermalCooldownInterval);
+          thermalCooldownInterval = null;
+        }
+        set((state) => ({
+          thermalCooldownSec: Math.max(state.thermalCooldownSec, startSec),
+          telemetry: {
+            ...state.telemetry,
+            thermalCooldownSec: Math.max(
+              state.telemetry.thermalCooldownSec,
+              startSec
+            ),
+          },
+        }));
+
+        thermalCooldownInterval = setInterval(() => {
+          const curr = get();
+          const activeTemp =
+            curr.temperatureC ?? curr.telemetry.temp ?? curr.telemetry.tempExt;
+          const stillAbove65 = activeTemp !== null && activeTemp > 65.0;
+          if (stillAbove65) {
+            // Hold 3-second cooldown at 3s while temperature remains > 65°C
+            if (curr.thermalCooldownSec < 3) {
+              set((st) => ({
+                thermalCooldownSec: 3,
+                telemetry: { ...st.telemetry, thermalCooldownSec: 3 },
+              }));
+            }
+            return;
+          }
+
+          const nextSec = Math.max(0, curr.thermalCooldownSec - 1);
+          if (nextSec <= 0) {
+            if (thermalCooldownInterval) {
+              clearInterval(thermalCooldownInterval);
+              thermalCooldownInterval = null;
+            }
+            set((st) => ({
+              thermalCut: false,
+              thermalCooldownSec: 0,
+              safetyAlert:
+                st.ports.some((p) => p.tripped) ? 'OVERCURRENT' : 'OK',
+              telemetry: {
+                ...st.telemetry,
+                thermalCut: false,
+                thermalCooldownSec: 0,
+                alert: st.ports.some((p) => p.tripped) ? 'OVERCURRENT' : 'OK',
+              },
+            }));
+          } else {
+            set((st) => ({
+              thermalCooldownSec: nextSec,
+              telemetry: {
+                ...st.telemetry,
+                thermalCooldownSec: nextSec,
+              },
+            }));
+          }
+        }, 1000);
+      };
+
+      void loadDailyEnergyRecord().catch(() => {});
+      void loadPersistedPortLimits()
+        .then((savedLimits) => {
+          set((state) => ({
+            portLimits: savedLimits,
+            ports: state.ports.map((p, idx) => ({
+              ...p,
+              maxA: savedLimits[idx as 0 | 1 | 2 | 3],
+            })) as [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry],
+            telemetry: {
+              ...state.telemetry,
+              ports: state.telemetry.ports.map((p, idx) => ({
+                ...p,
+                maxA: savedLimits[idx as 0 | 1 | 2 | 3],
+              })) as [
+                PortTelemetry,
+                PortTelemetry,
+                PortTelemetry,
+                PortTelemetry,
+              ],
+            },
+          }));
+        })
+        .catch(() => {});
+
+      // Hard guard: NEVER allow hardware sockets or background reconnects while Demo Mode is active
+      deviceConnectionService.setExternalConnectionGuard(() => {
+        const curr = get();
+        return !curr.isDemoMode && curr.transportEnvironment !== 'mock';
+      });
+
+      // Keep Smartnest slot bindings & primary strip ID synchronized whenever credentialStorage config updates
+      credentialStorage.onConfigChanged(() => {
+        void credentialStorage.getConnectionConfig().then((cfg) => {
+          const nextMap = normalizeSmartnestOutletMap(
+            cfg.smartnestOutletDeviceIds
+          );
+          const nextPrimary = getPrimarySmartnestDeviceId(nextMap);
+          set((state) => {
+            const isSmartnestMode =
+              cfg.protocol === 'smartnest' || state.connectionMode === 'smartnest';
+            const nextPairedId = isSmartnestMode
+              ? nextPrimary
+              : state.pairedDeviceId;
+            const nextDeviceInfoId = isSmartnestMode
+              ? nextPrimary || DEFAULT_DEVICE_INFO.id
+              : state.deviceInfo.id;
+            const nextOutlets =
+              isSmartnestMode && !state.isDemoMode && !nextPrimary
+                ? state.outlets.map((o) =>
+                    o.isOn || o.commandStatus !== 'idle'
+                      ? {
+                          ...o,
+                          isOn: false,
+                          commandStatus: 'idle' as CommandStatus,
+                          lastError: null,
+                        }
+                      : o
+                  )
+                : state.outlets;
+
+            return {
+              smartnestOutletDeviceIds: nextMap,
+              pairedDeviceId: nextPairedId,
+              outlets: nextOutlets,
+              deviceInfo: {
+                ...state.deviceInfo,
+                id: nextDeviceInfoId,
+              },
+            };
+          });
+        });
+      });
+
+      // Subscribe to ESP32 Liveness / Heartbeat Watchdog transitions
+      deviceRepository.onEspOnlineChange((espOnline, lastHeartbeatMs) => {
+        const curr = get();
+        const mqttConnected = deviceRepository.isMqttConnected();
+        const hwOfflineReason = espOnline
+          ? null
+          : deviceRepository.getHardwareOfflineReason();
+        if (curr.transportEnvironment !== 'hardware' || curr.isDemoMode) {
+          set({
+            mqttConnected,
+            espOnline,
+            lastEspHeartbeatMs: lastHeartbeatMs,
+            hardwareOfflineReason: hwOfflineReason,
+          });
+          return;
+        }
+
+        const recoveredOnline = mqttConnected && espOnline;
+        const nextConnectivity: ConnectivityState = recoveredOnline
+          ? 'online'
+          : curr.connectionLifecycle === 'connecting' ||
+              curr.connectionLifecycle === 'reconnecting'
+            ? 'syncing'
+            : 'offline';
+
+        set((state) => {
+          const errCode = state.lastPresentedError?.diagnostic?.code;
+          const isStaleOfflineNotice =
+            recoveredOnline &&
+            state.notice?.tone === 'error' &&
+            (errCode === 'ESP32_OFFLINE' ||
+              errCode === 'OFFLINE' ||
+              errCode === 'MQTT_DISCONNECTED' ||
+              (state.lastPresentedError?.subsystem === 'MQTT' &&
+                (state.notice?.message ?? '').includes('المشترك غير متصل')));
+          return {
+            mqttConnected,
+            espOnline,
+            lastEspHeartbeatMs: lastHeartbeatMs,
+            hardwareOfflineReason: hwOfflineReason,
+            connectivity: nextConnectivity,
+            connectionLifecycle: recoveredOnline
+              ? 'connected'
+              : state.connectionLifecycle,
+            connectionDetail: recoveredOnline
+              ? null
+              : hwOfflineReason ?? state.connectionDetail,
+            lastPresentedError: recoveredOnline
+              ? null
+              : state.lastPresentedError,
+            notice: isStaleOfflineNotice ? null : state.notice,
+            telemetry: {
+              ...state.telemetry,
+              online: espOnline,
+            },
+            deviceInfo: {
+              ...state.deviceInfo,
+              signalStrength: recoveredOnline ? 'Excellent' : 'Offline',
+            },
+          };
+        });
+      });
 
       // Subscribe to unsolicited physical button & telemetry updates from DeviceRepository
       deviceRepository.onHardwareStateSync((event) => {
@@ -186,31 +710,396 @@ export const useDeviceStore = create<DeviceState>()(
         let changedOutlet: Outlet | undefined;
         let changedNewState: boolean | undefined;
 
+        const nextVoltage =
+          event.voltage !== undefined
+            ? event.voltage
+            : (curr.telemetry.voltage ?? DEFAULT_LINE_VOLTAGE);
+        const nextTempExt =
+          event.tempExt !== undefined ? event.tempExt : curr.telemetry.tempExt;
+        const nextTempEsp =
+          event.tempEsp !== undefined ? event.tempEsp : curr.telemetry.tempEsp;
+        const nextTemp =
+          event.temp !== undefined
+            ? event.temp
+            : nextTempExt !== null
+              ? nextTempExt
+              : curr.telemetry.temp;
+        const nextTempDanger =
+          event.tempDanger !== undefined
+            ? event.tempDanger
+            : (curr.telemetry.tempDanger ?? 65.0);
+
+        const isOverTempNow =
+          event.thermalCut === true ||
+          (nextTemp !== null && nextTemp > nextTempDanger) ||
+          (nextTempExt !== null && nextTempExt > nextTempDanger);
+
+        const nextSensorsReady =
+          event.sensorsReady !== undefined
+            ? event.sensorsReady
+            : Array.isArray(event.ports) && event.ports.length > 0
+              ? true
+              : event.amps !== undefined
+                ? true
+                : curr.sensorsReady;
+        const nextSensorFault =
+          event.sensorFault !== undefined
+            ? event.sensorFault
+            : curr.sensorFault;
+
+        const nextPortLimits: [number, number, number, number] = [
+          ...curr.portLimits,
+        ];
+        let newlyTrippedPortIndex: (0 | 1 | 2 | 3) | null = null;
+        let newlyTrippedPortLimit = DEFAULT_PORT_LIMIT_AMPS;
+        let newlyTrippedPortAmps: number | null = null;
+
+        const nextPorts = curr.ports.map((prevPort, idx) => {
+          const portIdx = idx as 0 | 1 | 2 | 3;
+          const incomingPort = Array.isArray(event.ports)
+            ? event.ports.find((p, pIdx) => (p.i ?? pIdx) === portIdx)
+            : undefined;
+
+          const maxA =
+            incomingPort?.maxA !== undefined
+              ? clampPortLimitAmps(incomingPort.maxA)
+              : nextPortLimits[portIdx];
+          nextPortLimits[portIdx] = maxA;
+
+          const sensorOk =
+            incomingPort?.sensorOk !== undefined
+              ? Boolean(incomingPort.sensorOk)
+              : !nextSensorFault && prevPort.sensorOk;
+
+          const rawAmps =
+            incomingPort?.a !== undefined
+              ? incomingPort.a
+              : !Array.isArray(event.ports) &&
+                  portIdx === 0 &&
+                  event.amps !== undefined
+                ? event.amps
+                : prevPort.a;
+
+          const effectiveAmps =
+            nextSensorsReady && sensorOk ? rawAmps : null;
+
+          const effectiveWatts =
+            nextSensorsReady && sensorOk
+              ? incomingPort?.w !== undefined && incomingPort.w !== null
+                ? Math.round(incomingPort.w)
+                : !Array.isArray(event.ports) &&
+                    portIdx === 0 &&
+                    event.watts !== undefined &&
+                    event.watts !== null
+                  ? Math.round(event.watts)
+                  : calculatePortPowerWatts(effectiveAmps, nextVoltage)
+              : null;
+
+          const dailyKwh = accumulatePortDailyEnergySync({
+            portIndex: portIdx,
+            reportedKwh: incomingPort?.kwh,
+            powerWatts: effectiveWatts,
+          });
+
+          const exceededPortLimit =
+            nextSensorsReady &&
+            sensorOk &&
+            effectiveAmps !== null &&
+            (effectiveAmps > maxA || effectiveAmps > 10.0);
+
+          const isTripped =
+            incomingPort?.tripped === true ||
+            exceededPortLimit ||
+            prevPort.tripped;
+
+          if (isTripped && !prevPort.tripped && newlyTrippedPortIndex === null) {
+            newlyTrippedPortIndex = portIdx;
+            newlyTrippedPortLimit = maxA;
+            newlyTrippedPortAmps = effectiveAmps;
+          }
+
+          return {
+            i: portIdx,
+            a: effectiveAmps,
+            w: effectiveWatts,
+            kwh: dailyKwh,
+            maxA,
+            tripped: isTripped,
+            tripAmps: isTripped
+              ? (effectiveAmps ?? prevPort.tripAmps ?? maxA)
+              : null,
+            sensorOk,
+          };
+        }) as [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry];
+
+        const hasAuthoritativeOutletReport =
+          Object.keys(event.outletStates).length > 0 ||
+          isOverTempNow ||
+          newlyTrippedPortIndex !== null;
+        const releasedPendingIds = hasAuthoritativeOutletReport
+          ? curr.pendingOutletIds.filter((id) => {
+              if (isOverTempNow) return false;
+              const ch = Number(id.replace('outlet-', '')) - 1;
+              if (ch >= 0 && ch <= 3 && nextPorts[ch as 0 | 1 | 2 | 3].tripped) {
+                return false;
+              }
+              if (event.origin === 'telemetry_sync') {
+                return true;
+              }
+              return event.outletStates[id] === undefined;
+            })
+          : curr.pendingOutletIds;
+
         const updatedOutlets = curr.outlets.map((o) => {
+          const portIdx = (o.channelNumber - 1) as 0 | 1 | 2 | 3;
+          const portState = nextPorts[portIdx];
+
+          // Requirement 4: When temperature exceeds 65°C, ALL 4 sockets are turned OFF immediately
+          if (isOverTempNow) {
+            clearOptimisticOutletGuard(o.id);
+            if (o.isOn) {
+              changedOutlet = o;
+              changedNewState = false;
+            }
+            return {
+              ...o,
+              isOn: false,
+              commandStatus: 'idle' as CommandStatus,
+              lastError: THERMAL_CUTOUT_WARNING_AR,
+              lastChangedAt: o.isOn ? event.timestamp : o.lastChangedAt,
+            };
+          }
+
+          // Requirement 1: If a single port exceeds its configured limit, ONLY that port is locked/turned OFF
+          if (portState.tripped) {
+            clearOptimisticOutletGuard(o.id);
+            const tripWarning = formatOvercurrentTripWarning(portState.maxA);
+            if (o.isOn) {
+              changedOutlet = o;
+              changedNewState = false;
+            }
+            return {
+              ...o,
+              isOn: false,
+              commandStatus: 'error' as CommandStatus,
+              lastError: tripWarning,
+              lastChangedAt: o.isOn ? event.timestamp : o.lastChangedAt,
+            };
+          }
+
           const incoming = event.outletStates[o.id];
-          if (incoming !== undefined && incoming !== o.isOn) {
-            changedOutlet = o;
-            changedNewState = incoming;
+          // Guard optimistic toggles during the 2500ms in-flight window so stale periodic telemetry never reverts an optimistic flip
+          // A fresh optimistic `RELAY:i` guard also shields the exact slot from stale/retained
+          // `<deviceIds[i]>/report/powerState` frames (non-telemetry origins) that disagree with the target.
+          const hasFreshOptimisticConflict =
+            incoming !== undefined && shouldGuardOptimisticOutlet(o.id, incoming);
+          const isPendingInFlight =
+            (event.origin === 'telemetry_sync' &&
+              (hasFreshOptimisticConflict ||
+                curr.pendingOutletIds.includes(o.id) ||
+                o.commandStatus === 'pending')) ||
+            (event.origin !== 'remote_command' && hasFreshOptimisticConflict);
+          if (incoming !== undefined && !isPendingInFlight) {
+            if (incoming !== o.isOn) {
+              changedOutlet = o;
+              changedNewState = incoming;
+            }
             return {
               ...o,
               isOn: incoming,
               commandStatus: 'idle' as CommandStatus,
               lastError: null,
-              lastChangedAt: event.timestamp,
+              lastChangedAt:
+                incoming !== o.isOn ? event.timestamp : o.lastChangedAt,
             };
           }
           return o;
         });
 
+        const anyPortTripped = nextPorts.some((p) => p.tripped);
+        const nextThermalCut = isOverTempNow || curr.thermalCooldownSec > 0;
+        const resolvedAlert: HardwareSafetyAlert = nextThermalCut
+          ? 'OVERHEAT'
+          : anyPortTripped
+            ? 'OVERCURRENT'
+            : event.alert && event.alert !== 'OK'
+              ? event.alert
+              : 'OK';
+
+        const nextAmps =
+          event.amps !== undefined && event.amps !== null
+            ? event.amps
+            : nextPorts[0].a !== null
+              ? nextPorts[0].a
+              : curr.telemetry.amps;
+        const nextWatts =
+          event.watts !== undefined && event.watts !== null
+            ? event.watts
+            : nextPorts[0].w !== null
+              ? nextPorts[0].w
+              : curr.telemetry.watts;
+
+        const nextTelemetry: HardwareTelemetrySnapshot = {
+          sensorsReady: nextSensorsReady,
+          sensorFault: nextSensorFault,
+          temp: nextTemp,
+          tempExt: nextTempExt,
+          tempEsp: nextTempEsp,
+          tempDanger: nextTempDanger,
+          thermalCut: nextThermalCut,
+          thermalCooldownSec: isOverTempNow
+            ? Math.max(3, event.thermalCooldownSec ?? 3)
+            : curr.thermalCooldownSec,
+          lastTrip:
+            event.lastTrip ??
+            (isOverTempNow
+              ? 'THERMAL_65C'
+              : newlyTrippedPortIndex !== null
+                ? `OVERCURRENT_P${newlyTrippedPortIndex + 1}`
+                : curr.telemetry.lastTrip),
+          uptime: event.uptime ?? curr.telemetry.uptime,
+          online: true,
+          ports: nextPorts,
+          amps: nextAmps,
+          watts: nextWatts,
+          voltage: nextVoltage,
+          overcurrentCut: anyPortTripped,
+          alert: resolvedAlert,
+          updatedAt: event.timestamp,
+        };
+
+        const prevThermalCut = curr.thermalCut;
+        const nextDeviceInfo: DeviceInfo = {
+          ...curr.deviceInfo,
+          networkName:
+            event.networkName && event.networkName.trim().length > 0
+              ? event.networkName.trim()
+              : curr.deviceInfo.networkName,
+          ipAddress:
+            event.ipAddress && event.ipAddress.trim().length > 0
+              ? event.ipAddress.trim()
+              : curr.deviceInfo.ipAddress,
+          firmwareVersion:
+            event.firmwareVersion && event.firmwareVersion.trim().length > 0
+              ? event.firmwareVersion.trim()
+              : curr.deviceInfo.firmwareVersion,
+          signalStrength:
+            event.signalStrength ?? curr.deviceInfo.signalStrength,
+        };
+
+        const mqttConnected = deviceRepository.isMqttConnected();
+        const espOnline = deviceRepository.isEspOnline();
+        const recoveredOnline = mqttConnected && (espOnline || event.online !== false);
+        const hwOfflineReason = recoveredOnline
+          ? null
+          : deviceRepository.getHardwareOfflineReason();
+        const errCode = curr.lastPresentedError?.diagnostic?.code;
+        const isStaleOfflineNotice =
+          recoveredOnline &&
+          curr.notice?.tone === 'error' &&
+          (errCode === 'ESP32_OFFLINE' ||
+            errCode === 'OFFLINE' ||
+            errCode === 'MQTT_DISCONNECTED' ||
+            (curr.lastPresentedError?.subsystem === 'MQTT' &&
+              (curr.notice?.message ?? '').includes('المشترك غير متصل')));
+
         set({
-          connectivity: 'online',
+          mqttConnected,
+          espOnline: recoveredOnline ? true : espOnline,
+          lastEspHeartbeatMs: deviceRepository.getLastEspHeartbeatMs(),
+          hardwareOfflineReason: hwOfflineReason,
+          connectivity: recoveredOnline ? 'online' : curr.connectivity,
+          connectionLifecycle: recoveredOnline
+            ? 'connected'
+            : curr.connectionLifecycle,
+          connectionDetail: recoveredOnline ? null : curr.connectionDetail,
+          lastPresentedError: recoveredOnline ? null : curr.lastPresentedError,
+          notice: isStaleOfflineNotice ? null : curr.notice,
           lastSyncedAt: event.timestamp,
+          hasLiveHardwareTruth:
+            curr.hasLiveHardwareTruth || hasAuthoritativeOutletReport,
+          hardwareSyncedAt: hasAuthoritativeOutletReport
+            ? event.timestamp
+            : curr.hardwareSyncedAt,
+          pendingOutletIds: releasedPendingIds,
+          masterCommandStatus:
+            releasedPendingIds.length === 0 &&
+            curr.masterCommandStatus === 'pending'
+              ? 'idle'
+              : curr.masterCommandStatus,
+          deviceInfo: nextDeviceInfo,
           outlets: updatedOutlets,
+          telemetry: nextTelemetry,
+          ports: nextPorts,
+          portLimits: nextPortLimits,
+          sensorsReady: nextSensorsReady,
+          sensorFault: nextSensorFault,
+          thermalCut: nextThermalCut,
+          currentAmps: nextTelemetry.amps,
+          powerWatts: nextTelemetry.watts,
+          temperatureC: nextTelemetry.temp,
+          voltage: nextTelemetry.voltage,
+          overcurrentCut: anyPortTripped,
+          safetyAlert: resolvedAlert,
         });
+        if (hasAuthoritativeOutletReport) {
+          flushDevicePersistenceIfLive(get());
+        }
+
+        if (isOverTempNow) {
+          startThermalCooldownCountdown(
+            Math.max(3, event.thermalCooldownSec ?? 3)
+          );
+          if (!prevThermalCut) {
+            pushPresentedError({
+              subsystem: 'Protection',
+              userTitle: 'فصل حراري طارئ (> 65°C)',
+              userMessage: THERMAL_CUTOUT_WARNING_AR,
+              rawError: `Over-temperature cutout triggered at ${nextTemp ?? 65}°C`,
+              code: 'THERMAL_CUT_65C',
+              topic: event.topic,
+              payload: event.rawPayload,
+              lastTrip: nextTelemetry.lastTrip,
+              timestamp: event.timestamp,
+            });
+            useActivityStore.getState().recordEvent({
+              source: 'hardware',
+              type: 'command_failed',
+              outcome: 'failure',
+              title: 'فصل حراري طارئ (> 65°C)',
+              description: THERMAL_CUTOUT_WARNING_AR,
+              timestamp: event.timestamp,
+            });
+          }
+        } else if (newlyTrippedPortIndex !== null) {
+          const tripChannel = (newlyTrippedPortIndex + 1) as 1 | 2 | 3 | 4;
+          const tripMsg = formatOvercurrentTripWarning(newlyTrippedPortLimit);
+          pushPresentedError({
+            subsystem: 'Protection',
+            userTitle: `فصل المقبس ${tripChannel} لتجاوز التيار`,
+            userMessage: tripMsg,
+            rawError: `Port ${newlyTrippedPortIndex} overcurrent trip (${newlyTrippedPortAmps ?? newlyTrippedPortLimit}A > ${newlyTrippedPortLimit}A)`,
+            code: `OVERCURRENT_PORT_${newlyTrippedPortIndex}`,
+            topic: event.topic,
+            payload: event.rawPayload,
+            lastTrip: nextTelemetry.lastTrip,
+            timestamp: event.timestamp,
+          });
+          useActivityStore.getState().recordEvent({
+            source: 'hardware',
+            type: 'command_failed',
+            outcome: 'failure',
+            title: `فصل المقبس ${tripChannel} لتجاوز التيار`,
+            description: tripMsg,
+            outletId: `outlet-${tripChannel}`,
+            channelNumber: tripChannel,
+            timestamp: event.timestamp,
+          });
+        }
 
         if (changedOutlet && changedNewState !== undefined) {
           const isPhysical = event.origin === 'physical_button';
-          const displayName = localizeDefaultLabel(changedOutlet.name);
+          const displayName = getOutletDisplayName(changedOutlet);
           const chCode = formatChannelCode(changedOutlet.channelNumber);
 
           useActivityStore.getState().recordEvent({
@@ -253,30 +1142,55 @@ export const useDeviceStore = create<DeviceState>()(
         if (lifecycle === 'connected' && !curr.manualDemoOverride) {
           const activeCfg = deviceRepository.getActiveConnectionConfig();
           const nextTransportMode = activeCfg
-            ? activeCfg.protocol === 'smartnest'
-              ? 'hardware-smartnest'
-              : activeCfg.protocol === 'mqtt-wss'
-                ? 'hardware-mqtt-wss'
-                : 'hardware-bridge'
+            ? mapProtocolToTransportMode(activeCfg.protocol)
             : curr.deviceInfo.transportMode;
 
           const wasAutoFallback = curr.autoFallbackActive || curr.isDemoMode;
+          const wasNotConnected =
+            curr.connectionLifecycle !== 'connected' ||
+            curr.connectivity !== 'online' ||
+            wasAutoFallback;
+          const mqttConnected = deviceRepository.isMqttConnected();
+          const espOnline = deviceRepository.isEspOnline();
+          const liveRepoStates = deviceRepository.getLastKnownChannelStates();
           setDeviceTransport('hardware');
-          set((state) => ({
-            isDemoMode: false,
-            transportEnvironment: 'hardware',
-            autoFallbackActive: false,
-            isProbingHardware: false,
-            connectionLifecycle: 'connected',
-            connectionDetail: null,
-            connectivity: 'online',
-            deviceInfo: {
-              ...state.deviceInfo,
-              id: activeCfg?.deviceId || state.deviceInfo.id,
-              transportMode: nextTransportMode,
-              signalStrength: 'Excellent',
-            },
-          }));
+          set((state) => {
+            const nextOutlets = wasAutoFallback
+              ? restoreRealHardwareOutlets(
+                  state.outlets,
+                  state.savedHardwareOutletsBackup,
+                  liveRepoStates
+                )
+              : state.outlets;
+            return {
+              isDemoMode: false,
+              transportEnvironment: 'hardware',
+              autoFallbackActive: false,
+              isProbingHardware: false,
+              connectionLifecycle: 'connected',
+              connectionDetail: null,
+              mqttConnected,
+              espOnline,
+              lastEspHeartbeatMs: deviceRepository.getLastEspHeartbeatMs(),
+              connectivity: mqttConnected && espOnline ? 'online' : 'syncing',
+              pairedDeviceId: activeCfg?.deviceId || state.pairedDeviceId,
+              connectionMode: activeCfg?.protocol || state.connectionMode,
+              outlets: nextOutlets,
+              savedHardwareOutletsBackup: wasAutoFallback
+                ? null
+                : state.savedHardwareOutletsBackup,
+              deviceInfo: {
+                ...state.deviceInfo,
+                id: activeCfg?.deviceId || state.deviceInfo.id,
+                transportMode: nextTransportMode,
+                signalStrength:
+                  mqttConnected && espOnline ? 'Excellent' : 'Offline',
+              },
+            };
+          });
+          if (wasAutoFallback) {
+            savedLiveSnapshotBeforeDemo = null;
+          }
 
           if (wasAutoFallback) {
             pushNotice(
@@ -291,6 +1205,8 @@ export const useDeviceStore = create<DeviceState>()(
               title: translate('dashboard:activity.events.hwConnectedTitle'),
               description: translate('dashboard:activity.events.hwConnectedDesc'),
             });
+          }
+          if (wasNotConnected) {
             void get().syncDevice({ silent: true });
           }
           return;
@@ -304,22 +1220,47 @@ export const useDeviceStore = create<DeviceState>()(
           return;
         }
 
+        const mqttConnected = deviceRepository.isMqttConnected();
+        const espOnline = deviceRepository.isEspOnline();
         const nextConnectivity: ConnectivityState =
-          lifecycle === 'connected'
+          lifecycle === 'connected' && mqttConnected && espOnline
             ? 'online'
-            : lifecycle === 'connecting' || lifecycle === 'reconnecting'
+            : lifecycle === 'connecting' ||
+                lifecycle === 'reconnecting' ||
+                (lifecycle === 'connected' && !espOnline)
               ? 'syncing'
               : 'offline';
 
         const prevConnectivity = curr.connectivity;
+        const hwOfflineReason =
+          lifecycle === 'connected' && espOnline
+            ? null
+            : deviceRepository.getHardwareOfflineReason() ?? detail ?? null;
         set((state) => ({
           connectionLifecycle: lifecycle,
-          connectionDetail: detail ?? null,
-          connectivity: nextConnectivity,
+          connectionDetail:
+            lifecycle === 'connected' && espOnline
+              ? null
+              : detail ?? hwOfflineReason ?? null,
+          hardwareOfflineReason:
+            lifecycle === 'connected' && espOnline ? null : hwOfflineReason,
+          lastPresentedError:
+            lifecycle === 'connected' && espOnline
+              ? null
+              : state.lastPresentedError,
+          mqttConnected,
+          espOnline,
+          lastEspHeartbeatMs: deviceRepository.getLastEspHeartbeatMs(),
+          connectivity:
+            lifecycle === 'disconnected' ||
+            lifecycle === 'error' ||
+            lifecycle === 'unconfigured'
+              ? 'offline'
+              : nextConnectivity,
           deviceInfo: {
             ...state.deviceInfo,
             signalStrength:
-              lifecycle === 'connected' ? 'Excellent' : 'Offline',
+              lifecycle === 'connected' && espOnline ? 'Excellent' : 'Offline',
           },
         }));
 
@@ -354,11 +1295,38 @@ export const useDeviceStore = create<DeviceState>()(
         transportEnvironment: 'hardware',
         isDemoMode: false,
         manualDemoOverride: false,
-        autoFallbackEnabled: true,
+        autoFallbackEnabled: false,
         autoFallbackActive: false,
         isProbingHardware: false,
         connectionLifecycle: 'connecting',
         connectionDetail: null,
+        pairedDeviceId: null,
+        smartnestOutletDeviceIds: { ...SMARTNEST_DEFAULT_OUTLET_IDS },
+        connectionMode: 'smartnest',
+        mqttConnected: false,
+        espOnline: false,
+        lastEspHeartbeatMs: null,
+        hardwareOfflineReason: null,
+        telemetry: {
+          ...INITIAL_TELEMETRY,
+          ports: createInitialPortsTelemetry(DEFAULT_PORT_LIMITS),
+        },
+        ports: createInitialPortsTelemetry(DEFAULT_PORT_LIMITS),
+        portLimits: [...DEFAULT_PORT_LIMITS],
+        sensorsReady: false,
+        sensorFault: false,
+        thermalCut: false,
+        thermalCooldownSec: 0,
+        currentAmps: null,
+        powerWatts: null,
+        temperatureC: null,
+        voltage: DEFAULT_LINE_VOLTAGE,
+        overcurrentCut: false,
+        safetyAlert: 'OK',
+        lastPresentedError: null,
+        hasLiveHardwareTruth: false,
+        hardwareSyncedAt: null,
+        savedHardwareOutletsBackup: null,
 
         masterCommandStatus: 'idle',
         masterError: null,
@@ -369,6 +1337,7 @@ export const useDeviceStore = create<DeviceState>()(
         notice: null,
 
         showNotice: pushNotice,
+        presentErrorNotice: pushPresentedError,
         dismissNotice: () => set({ notice: null }),
 
         clearOutletError: (outletId) =>
@@ -390,17 +1359,22 @@ export const useDeviceStore = create<DeviceState>()(
 
         setManualDemoOverride: (locked) => {
           if (locked) {
+            const curr = get();
+            const backup = captureHardwareBackup(curr);
             setDeviceTransport('mock');
             deviceRepository.disconnectHardware(
               translate('common:notices.demoModeActiveTitle')
             );
-            const simOffline = get().simulation.offlineMode;
+            const simOffline = curr.simulation.offlineMode;
             set((state) => ({
               isDemoMode: true,
               transportEnvironment: 'mock',
               manualDemoOverride: true,
               autoFallbackActive: false,
               isProbingHardware: false,
+              savedHardwareOutletsBackup: backup,
+              hasLiveHardwareTruth: false,
+              hardwareSyncedAt: null,
               connectivity: simOffline ? 'offline' : 'online',
               connectionDetail: null,
               deviceInfo: {
@@ -409,8 +1383,19 @@ export const useDeviceStore = create<DeviceState>()(
                 signalStrength: simOffline ? 'Offline' : 'Excellent',
               },
             }));
+            void flushPersistentStorage('smartpower-device-v1');
           } else {
-            set({ manualDemoOverride: false });
+            const liveRepoStates = deviceRepository.getLastKnownChannelStates();
+            set((state) => ({
+              manualDemoOverride: false,
+              outlets: restoreRealHardwareOutlets(
+                state.outlets,
+                state.savedHardwareOutletsBackup,
+                liveRepoStates
+              ),
+              savedHardwareOutletsBackup: null,
+            }));
+            savedLiveSnapshotBeforeDemo = null;
             void get().initializeConnection();
           }
         },
@@ -418,14 +1403,27 @@ export const useDeviceStore = create<DeviceState>()(
         initializeConnection: async (options) => {
           if (bootProbeInFlight) return;
           const curr = get();
+          const devModeEnabled = Boolean(
+            usePreferencesStore.getState().developerMode
+          );
 
-          if (curr.manualDemoOverride) {
+          if (
+            (curr.manualDemoOverride ||
+              curr.isDemoMode ||
+              curr.transportEnvironment === 'mock') &&
+            devModeEnabled
+          ) {
             setDeviceTransport('mock');
+            deviceRepository.disconnectHardware(
+              translate('common:notices.demoModeActiveTitle')
+            );
             const simOffline = curr.simulation.offlineMode;
             set((state) => ({
               isDemoMode: true,
               transportEnvironment: 'mock',
-              autoFallbackActive: false,
+              autoFallbackActive: curr.manualDemoOverride
+                ? false
+                : curr.autoFallbackActive,
               isProbingHardware: false,
               connectivity: simOffline ? 'offline' : 'online',
               deviceInfo: {
@@ -435,6 +1433,25 @@ export const useDeviceStore = create<DeviceState>()(
               },
             }));
             return;
+          }
+
+          if (!devModeEnabled && (curr.manualDemoOverride || curr.isDemoMode)) {
+            const liveRepoStates = deviceRepository.getLastKnownChannelStates();
+            setDeviceTransport('hardware');
+            set((state) => ({
+              isDemoMode: false,
+              transportEnvironment: 'hardware',
+              manualDemoOverride: false,
+              autoFallbackEnabled: false,
+              autoFallbackActive: false,
+              outlets: restoreRealHardwareOutlets(
+                state.outlets,
+                state.savedHardwareOutletsBackup,
+                liveRepoStates
+              ),
+              savedHardwareOutletsBackup: null,
+            }));
+            savedLiveSnapshotBeforeDemo = null;
           }
 
           if (
@@ -454,9 +1471,14 @@ export const useDeviceStore = create<DeviceState>()(
           bootProbeInFlight = true;
           try {
             const storedConfig = await credentialStorage.getConnectionConfig();
+            const creds = await credentialStorage.getCredentials();
             const bootConfig = resolveBootHardwareConfig(
               storedConfig,
-              options?.platformOS ?? Platform.OS
+              options?.platformOS ?? Platform.OS,
+              creds,
+              {
+                allowLocalBridgeProbe: Boolean(options?.allowLocalBridgeProbe),
+              }
             );
             if (options?.probeTimeoutMs !== undefined) {
               bootConfig.connectTimeoutMs = options.probeTimeoutMs;
@@ -464,7 +1486,57 @@ export const useDeviceStore = create<DeviceState>()(
             if (options?.reconnectBaseDelayMs !== undefined) {
               bootConfig.reconnectBaseDelayMs = options.reconnectBaseDelayMs;
             }
-            const creds = await credentialStorage.getCredentials();
+
+            // Never attempt a network socket when no paired hardware or valid endpoint exists
+            if (!bootConfig.endpointUrl.trim()) {
+              deviceRepository.disconnectHardware(
+                translate('common:errors.hwUnconfigured')
+              );
+              const latestUnpaired = get();
+              const canFallbackUnpaired =
+                latestUnpaired.autoFallbackEnabled &&
+                Boolean(usePreferencesStore.getState().developerMode);
+
+              if (canFallbackUnpaired) {
+                const backup = captureHardwareBackup(latestUnpaired);
+                setDeviceTransport('mock');
+                const simOffline = latestUnpaired.simulation.offlineMode;
+                set((state) => ({
+                  isDemoMode: true,
+                  transportEnvironment: 'mock',
+                  autoFallbackActive: true,
+                  isProbingHardware: false,
+                  savedHardwareOutletsBackup: backup,
+                  hasLiveHardwareTruth: false,
+                  hardwareSyncedAt: null,
+                  connectionLifecycle: 'unconfigured',
+                  connectionDetail: null,
+                  connectivity: simOffline ? 'offline' : 'online',
+                  deviceInfo: {
+                    ...state.deviceInfo,
+                    transportMode: 'local-mock',
+                    signalStrength: simOffline ? 'Offline' : 'Excellent',
+                  },
+                }));
+              } else {
+                setDeviceTransport('hardware');
+                set((state) => ({
+                  isDemoMode: false,
+                  transportEnvironment: 'hardware',
+                  autoFallbackActive: false,
+                  isProbingHardware: false,
+                  connectivity: 'offline',
+                  connectionLifecycle: 'unconfigured',
+                  connectionDetail: translate('common:errors.hwUnconfigured'),
+                  deviceInfo: {
+                    ...state.deviceInfo,
+                    transportMode: 'production-unconfigured',
+                    signalStrength: 'Offline',
+                  },
+                }));
+              }
+              return;
+            }
 
             setDeviceTransport('hardware');
             set((state) => ({
@@ -478,12 +1550,7 @@ export const useDeviceStore = create<DeviceState>()(
               deviceInfo: {
                 ...state.deviceInfo,
                 id: bootConfig.deviceId || state.deviceInfo.id,
-                transportMode:
-                  bootConfig.protocol === 'smartnest'
-                    ? 'hardware-smartnest'
-                    : bootConfig.protocol === 'mqtt-wss'
-                      ? 'hardware-mqtt-wss'
-                      : 'hardware-bridge',
+                transportMode: mapProtocolToTransportMode(bootConfig.protocol),
               },
             }));
 
@@ -516,14 +1583,25 @@ export const useDeviceStore = create<DeviceState>()(
               return;
             }
 
-            if (latest.autoFallbackEnabled) {
+            const canFallbackToDemo =
+              latest.autoFallbackEnabled &&
+              Boolean(usePreferencesStore.getState().developerMode);
+
+            if (canFallbackToDemo) {
+              const backup = captureHardwareBackup(latest);
               setDeviceTransport('mock');
+              deviceRepository.disconnectHardware(
+                translate('common:notices.demoModeActiveTitle')
+              );
               const simOffline = latest.simulation.offlineMode;
               set((state) => ({
                 isDemoMode: true,
                 transportEnvironment: 'mock',
                 autoFallbackActive: true,
                 isProbingHardware: false,
+                savedHardwareOutletsBackup: backup,
+                hasLiveHardwareTruth: false,
+                hardwareSyncedAt: null,
                 connectivity: simOffline ? 'offline' : 'online',
                 deviceInfo: {
                   ...state.deviceInfo,
@@ -549,24 +1627,68 @@ export const useDeviceStore = create<DeviceState>()(
                 },
               }));
             }
+          } catch {
+            const latest = get();
+            const canFallbackToDemo =
+              latest.autoFallbackEnabled &&
+              Boolean(usePreferencesStore.getState().developerMode);
+
+            if (canFallbackToDemo) {
+              const backup = captureHardwareBackup(latest);
+              setDeviceTransport('mock');
+              deviceRepository.disconnectHardware(
+                translate('common:notices.demoModeActiveTitle')
+              );
+              const simOffline = latest.simulation.offlineMode;
+              set((state) => ({
+                isDemoMode: true,
+                transportEnvironment: 'mock',
+                autoFallbackActive: true,
+                isProbingHardware: false,
+                savedHardwareOutletsBackup: backup,
+                hasLiveHardwareTruth: false,
+                hardwareSyncedAt: null,
+                connectivity: simOffline ? 'offline' : 'online',
+                deviceInfo: {
+                  ...state.deviceInfo,
+                  transportMode: 'local-mock',
+                  signalStrength: simOffline ? 'Offline' : 'Excellent',
+                },
+              }));
+            } else {
+              set((state) => ({
+                isProbingHardware: false,
+                connectivity: 'offline',
+                connectionLifecycle: 'error',
+                deviceInfo: {
+                  ...state.deviceInfo,
+                  signalStrength: 'Offline',
+                },
+              }));
+            }
           } finally {
             bootProbeInFlight = false;
           }
         },
 
         setTransportEnvironment: async (env) => {
-          setDeviceTransport(env);
           if (env === 'mock') {
+            const curr = get();
+            const backup = captureHardwareBackup(curr);
+            setDeviceTransport('mock');
             deviceRepository.disconnectHardware(
               translate('common:notices.demoModeActiveTitle')
             );
-            const simOffline = get().simulation.offlineMode;
+            const simOffline = curr.simulation.offlineMode;
             set((state) => ({
               isDemoMode: true,
               transportEnvironment: 'mock',
               manualDemoOverride: true,
               autoFallbackActive: false,
               isProbingHardware: false,
+              savedHardwareOutletsBackup: backup,
+              hasLiveHardwareTruth: false,
+              hardwareSyncedAt: null,
               connectivity: simOffline ? 'offline' : 'online',
               connectionDetail: null,
               deviceInfo: {
@@ -575,18 +1697,55 @@ export const useDeviceStore = create<DeviceState>()(
                 signalStrength: simOffline ? 'Offline' : 'Excellent',
               },
             }));
+            void flushPersistentStorage('smartpower-device-v1');
+            return;
+          }
+
+          setDeviceTransport(env);
+
+          // If already connected to live hardware, preserve active session without resetting status
+          if (
+            get().transportEnvironment === 'hardware' &&
+            !get().isDemoMode &&
+            deviceRepository.getConnectionLifecycle() === 'connected'
+          ) {
+            set((state) => ({
+              isDemoMode: false,
+              transportEnvironment: 'hardware',
+              manualDemoOverride: false,
+              autoFallbackActive: false,
+              isProbingHardware: false,
+              connectivity: 'online',
+              connectionLifecycle: 'connected',
+              connectionDetail: null,
+              deviceInfo: {
+                ...state.deviceInfo,
+                signalStrength: 'Excellent',
+              },
+            }));
             return;
           }
 
           // Hardware mode selected explicitly — clear manual Demo lock
           const hasEndpoint = await credentialStorage.hasConfiguredEndpoint();
           const cfg = await credentialStorage.getConnectionConfig();
+          const liveRepoStates = deviceRepository.getLastKnownChannelStates();
           set((state) => ({
             isDemoMode: false,
             transportEnvironment: 'hardware',
             manualDemoOverride: false,
             autoFallbackActive: false,
             isProbingHardware: false,
+            outlets:
+              state.isDemoMode || state.transportEnvironment === 'mock'
+                ? restoreRealHardwareOutlets(
+                    state.outlets,
+                    state.savedHardwareOutletsBackup,
+                    liveRepoStates
+                  )
+                : state.outlets,
+            savedHardwareOutletsBackup: null,
+            hasLiveHardwareTruth: Object.keys(liveRepoStates).length > 0,
             connectivity: hasEndpoint ? 'syncing' : 'offline',
             connectionLifecycle: hasEndpoint ? 'connecting' : 'unconfigured',
             connectionDetail: hasEndpoint
@@ -596,14 +1755,12 @@ export const useDeviceStore = create<DeviceState>()(
               ...state.deviceInfo,
               transportMode: !hasEndpoint
                 ? 'production-unconfigured'
-                : cfg.protocol === 'smartnest'
-                  ? 'hardware-smartnest'
-                  : cfg.protocol === 'mqtt-wss'
-                    ? 'hardware-mqtt-wss'
-                    : 'hardware-bridge',
+                : mapProtocolToTransportMode(cfg.protocol),
               signalStrength: 'Offline',
             },
           }));
+          savedLiveSnapshotBeforeDemo = null;
+          void flushPersistentStorage('smartpower-device-v1');
 
           if (!hasEndpoint) {
             pushNotice(
@@ -634,77 +1791,392 @@ export const useDeviceStore = create<DeviceState>()(
         },
 
         connectHardware: async (config, credentials, rememberCredentials) => {
+          const liveRepoStates = deviceRepository.getLastKnownChannelStates();
+          const isSmartnest = config.protocol === 'smartnest';
+          const normalizedMap = normalizeSmartnestOutletMap(
+            config.smartnestOutletDeviceIds
+          );
+          const effectiveSmartnestMap: SmartnestOutletMap =
+            isSmartnest &&
+            config.smartnestOutletDeviceIds === undefined &&
+            !Object.values(normalizedMap).some((id) => id.length > 0) &&
+            config.deviceId?.trim() &&
+            !isElectroNovaStripSerial(config.deviceId)
+              ? { ...normalizedMap, '1': config.deviceId.trim() }
+              : normalizedMap;
+          const dynamicPrimary = isSmartnest
+            ? getPrimarySmartnestDeviceId(effectiveSmartnestMap)
+            : null;
+          const resolvedConfig: HardwareConnectionConfig = isSmartnest
+            ? {
+                ...config,
+                deviceId: dynamicPrimary ?? '',
+                topicPrefix: `smartpower/${dynamicPrimary || 'sp-strip-s4-01'}`,
+                smartnestOutletDeviceIds: effectiveSmartnestMap,
+              }
+            : config;
+          const resolvedPairedId = isSmartnest
+            ? dynamicPrimary
+            : config.deviceId || get().pairedDeviceId;
+
           setDeviceTransport('hardware');
-          set((state) => ({
-            isDemoMode: false,
-            transportEnvironment: 'hardware',
-            manualDemoOverride: false,
-            autoFallbackActive: false,
-            isProbingHardware: false,
-            connectivity: 'syncing',
-            connectionLifecycle: 'connecting',
-            connectionDetail: translate('common:status.connecting'),
-            deviceInfo: {
-              ...state.deviceInfo,
-              id: config.deviceId || state.deviceInfo.id,
-              transportMode:
-                config.protocol === 'smartnest'
-                  ? 'hardware-smartnest'
-                  : config.protocol === 'mqtt-wss'
-                    ? 'hardware-mqtt-wss'
-                    : 'hardware-bridge',
-            },
-          }));
+          set((state) => {
+            const baseOutlets =
+              state.isDemoMode || state.transportEnvironment === 'mock'
+                ? restoreRealHardwareOutlets(
+                    state.outlets,
+                    state.savedHardwareOutletsBackup,
+                    liveRepoStates
+                  )
+                : state.outlets;
+            const cleanedOutlets =
+              isSmartnest && !dynamicPrimary
+                ? baseOutlets.map((o) => ({
+                    ...o,
+                    isOn: false,
+                    commandStatus: 'idle' as CommandStatus,
+                    lastError: null,
+                  }))
+                : baseOutlets;
+            return {
+              isDemoMode: false,
+              transportEnvironment: 'hardware',
+              manualDemoOverride: false,
+              autoFallbackActive: false,
+              isProbingHardware: false,
+              outlets: cleanedOutlets,
+              savedHardwareOutletsBackup: null,
+              connectivity: 'syncing',
+              connectionLifecycle: 'connecting',
+              connectionDetail: translate('common:status.connecting'),
+              pairedDeviceId: resolvedPairedId,
+              smartnestOutletDeviceIds: isSmartnest
+                ? effectiveSmartnestMap
+                : state.smartnestOutletDeviceIds,
+              connectionMode: resolvedConfig.protocol,
+              deviceInfo: {
+                ...state.deviceInfo,
+                id: resolvedPairedId || DEFAULT_DEVICE_INFO.id,
+                transportMode: mapProtocolToTransportMode(
+                  resolvedConfig.protocol
+                ),
+              },
+            };
+          });
 
           const result = await deviceRepository.connectWithConfig(
-            config,
+            resolvedConfig,
             credentials,
             rememberCredentials
           );
 
           if (result.ok) {
+            const mqttConnected = deviceRepository.isMqttConnected();
+            const espOnline = deviceRepository.isEspOnline();
             set((state) => ({
               isDemoMode: false,
               transportEnvironment: 'hardware',
               manualDemoOverride: false,
               autoFallbackActive: false,
-              connectivity: 'online',
+              mqttConnected,
+              espOnline,
+              lastEspHeartbeatMs: deviceRepository.getLastEspHeartbeatMs(),
+              connectivity: mqttConnected && espOnline ? 'online' : 'syncing',
               connectionLifecycle: 'connected',
               connectionDetail: null,
+              pairedDeviceId: resolvedPairedId,
+              smartnestOutletDeviceIds: isSmartnest
+                ? effectiveSmartnestMap
+                : state.smartnestOutletDeviceIds,
+              connectionMode: resolvedConfig.protocol,
               deviceInfo: {
                 ...state.deviceInfo,
-                signalStrength: 'Excellent',
+                id: resolvedPairedId || DEFAULT_DEVICE_INFO.id,
+                signalStrength: espOnline ? 'Excellent' : 'Offline',
               },
             }));
             pushNotice(
               'success',
               translate('common:notices.hwConnectedTitle'),
               translate('common:notices.hwConnectedMsg', {
-                deviceId: config.deviceId,
+                deviceId: resolvedPairedId || resolvedConfig.deviceId,
               })
             );
             void get().syncDevice({ silent: true });
           } else {
+            const presented = pushPresentedError({
+              subsystem: 'MQTT',
+              userTitle: translate('common:notices.hwConnectFailedTitle'),
+              userMessage:
+                result.errorMessage ?? translate('common:errors.hwDisconnected'),
+              rawError: result.errorMessage,
+              code: result.errorCode,
+            });
             set((state) => ({
+              mqttConnected: false,
+              espOnline: false,
               connectivity: 'offline',
               connectionLifecycle:
                 result.errorCode === 'UNCONFIGURED' ? 'unconfigured' : 'error',
-              connectionDetail:
-                result.errorMessage ??
-                translate('common:notices.hwConnectFailedTitle'),
+              connectionDetail: presented.userMessage,
               deviceInfo: {
                 ...state.deviceInfo,
                 signalStrength: 'Offline',
               },
             }));
-            pushNotice(
-              'error',
-              translate('common:notices.hwConnectFailedTitle'),
-              result.errorMessage ?? translate('common:errors.hwDisconnected')
-            );
           }
 
           return result;
+        },
+
+        pairSmartnestDevice: async ({
+          deviceId,
+          name,
+          firmwareVersion,
+          endpointUrl,
+          smartnestOutletDeviceIds,
+        }) => {
+          const cleanId = deviceId.trim();
+          const existingConfig = await credentialStorage.getConnectionConfig();
+          const storedCreds = await credentialStorage.getCredentials();
+          const smartnestConfig = buildSmartnestConnectionConfig({
+            deviceId: cleanId,
+            smartnestOutletDeviceIds:
+              smartnestOutletDeviceIds ?? existingConfig.smartnestOutletDeviceIds,
+            endpointUrlOverride:
+              endpointUrl?.trim() ||
+              (existingConfig.protocol === 'smartnest'
+                ? existingConfig.endpointUrl.trim()
+                : ''),
+          });
+          const dynamicPrimary = getPrimarySmartnestDeviceId(
+            smartnestConfig.smartnestOutletDeviceIds
+          );
+
+          set((state) => ({
+            pairedDeviceId: dynamicPrimary,
+            smartnestOutletDeviceIds: normalizeSmartnestOutletMap(
+              smartnestConfig.smartnestOutletDeviceIds
+            ),
+            connectionMode: 'smartnest',
+            deviceInfo: {
+              ...state.deviceInfo,
+              id: dynamicPrimary || DEFAULT_DEVICE_INFO.id,
+              name: name?.trim() || state.deviceInfo.name,
+              firmwareVersion:
+                firmwareVersion?.trim() || state.deviceInfo.firmwareVersion,
+              transportMode: 'hardware-smartnest',
+            },
+          }));
+
+          await credentialStorage.saveConnectionConfig(smartnestConfig);
+          const hasStoredSecret = Boolean(
+            storedCreds.username?.trim() && storedCreds.passwordOrToken?.trim()
+          );
+          return get().connectHardware(
+            smartnestConfig,
+            storedCreds,
+            hasStoredSecret
+          );
+        },
+
+        updateSmartnestSlotIds: async (
+          outletMap,
+          credentials,
+          rememberCredentials
+        ) => {
+          const normalizedMap = normalizeSmartnestOutletMap(outletMap);
+          const idsTuple = smartnestOutletMapToArray(normalizedMap);
+          const nextPrimary = getPrimarySmartnestDeviceId(idsTuple);
+          const existingConfig = await credentialStorage.getConnectionConfig();
+          const storedCreds =
+            credentials ?? (await credentialStorage.getCredentials());
+          const hasStoredSecret =
+            rememberCredentials ??
+            Boolean(
+              storedCreds.username?.trim() &&
+                storedCreds.passwordOrToken?.trim()
+            );
+
+          // If currently connected over Smartnest MQTT, publish SET_DEVICES:<id0>,<id1>,<id2>,<id3>
+          // to the active primaryDeviceId/directive/status BEFORE reconnecting so ESP32 updates its NVS.
+          if (
+            nextPrimary &&
+            deviceRepository.isMqttConnected() &&
+            deviceRepository.getActiveConnectionConfig()?.protocol === 'smartnest'
+          ) {
+            await deviceRepository
+              .publishSmartnestSetDevices(idsTuple)
+              .catch(() => {});
+          }
+
+          const nextConfig: HardwareConnectionConfig = {
+            ...existingConfig,
+            protocol: 'smartnest',
+            endpointUrl:
+              existingConfig.protocol === 'smartnest' &&
+              existingConfig.endpointUrl.trim()
+                ? existingConfig.endpointUrl.trim()
+                : buildSmartnestConnectionConfig({
+                    deviceId: nextPrimary ?? '',
+                    smartnestOutletDeviceIds: normalizedMap,
+                  }).endpointUrl,
+            deviceId: nextPrimary ?? '',
+            topicPrefix: `smartpower/${nextPrimary || 'sp-strip-s4-01'}`,
+            smartnestOutletDeviceIds: normalizedMap,
+          };
+
+          set((state) => ({
+            pairedDeviceId: nextPrimary,
+            smartnestOutletDeviceIds: normalizedMap,
+            connectionMode: 'smartnest',
+            outlets: !nextPrimary
+              ? state.outlets.map((o) => ({
+                  ...o,
+                  isOn: false,
+                  commandStatus: 'idle' as CommandStatus,
+                  lastError: null,
+                }))
+              : state.outlets,
+            deviceInfo: {
+              ...state.deviceInfo,
+              id: nextPrimary || DEFAULT_DEVICE_INFO.id,
+              transportMode: 'hardware-smartnest',
+            },
+          }));
+
+          await credentialStorage.saveConnectionConfig(nextConfig);
+          flushDevicePersistenceIfLive(get());
+
+          if (!nextPrimary) {
+            deviceRepository.disconnectHardware(
+              translate('common:errors.smartnestOutletRequired')
+            );
+            set((state) => ({
+              mqttConnected: false,
+              espOnline: false,
+              connectivity: 'offline',
+              connectionLifecycle: 'unconfigured',
+              connectionDetail: translate(
+                'common:errors.smartnestOutletRequired'
+              ),
+              deviceInfo: {
+                ...state.deviceInfo,
+                id: DEFAULT_DEVICE_INFO.id,
+                signalStrength: 'Offline',
+              },
+            }));
+            return {
+              ok: false,
+              errorCode: 'UNCONFIGURED',
+              errorMessage: translate('common:errors.smartnestOutletRequired'),
+              timestamp: new Date().toISOString(),
+            };
+          }
+
+          return get().connectHardware(nextConfig, storedCreds, hasStoredSecret);
+        },
+
+        getVisibleLiveOutlets: () => {
+          const state = get();
+          return getVisibleOutletsForHome({
+            outlets: state.outlets,
+            isDemoMode: state.isDemoMode,
+            transportEnvironment: state.transportEnvironment,
+            connectionMode: state.connectionMode,
+            smartnestOutletDeviceIds: state.smartnestOutletDeviceIds,
+          });
+        },
+
+        pairElectronovaCloudDevice: async ({
+          deviceId,
+          name,
+          firmwareVersion,
+          endpointUrl,
+        }) => {
+          const cleanId = deviceId.trim();
+          const cloudConfig = buildElectronovaCloudConnectionConfig(
+            cleanId,
+            endpointUrl
+          );
+          if (name?.trim() || firmwareVersion?.trim()) {
+            set((state) => ({
+              pairedDeviceId: cleanId,
+              connectionMode: 'electronova_cloud',
+              deviceInfo: {
+                ...state.deviceInfo,
+                id: cleanId,
+                name: name?.trim() || state.deviceInfo.name,
+                firmwareVersion:
+                  firmwareVersion?.trim() || state.deviceInfo.firmwareVersion,
+                transportMode: 'hardware-electronova-cloud',
+              },
+            }));
+          }
+          // Broker credentials come from app-level .env and are NEVER persisted to storage
+          await credentialStorage.saveConnectionConfig({
+            ...cloudConfig,
+            endpointUrl: endpointUrl?.trim() || '',
+          });
+          return get().connectHardware(cloudConfig, undefined, false);
+        },
+
+        clearPairedDevice: async () => {
+          deviceRepository.disconnectHardware(
+            translate('common:notices.hwDisconnectedTitle')
+          );
+          const devModeEnabled = usePreferencesStore.getState().developerMode;
+          if (devModeEnabled && get().manualDemoOverride) {
+            setDeviceTransport('mock');
+            set((state) => ({
+              pairedDeviceId: null,
+              connectionMode: 'demo',
+              isDemoMode: true,
+              transportEnvironment: 'mock',
+              manualDemoOverride: true,
+              autoFallbackActive: false,
+              connectionLifecycle: 'unconfigured',
+              connectionDetail: null,
+              connectivity: 'online',
+              telemetry: { ...INITIAL_TELEMETRY },
+              currentAmps: null,
+              powerWatts: null,
+              temperatureC: null,
+              voltage: 220,
+              overcurrentCut: false,
+              safetyAlert: 'OK',
+              deviceInfo: {
+                ...state.deviceInfo,
+                transportMode: 'local-mock',
+              },
+            }));
+            return;
+          }
+
+          setDeviceTransport('hardware');
+          set((state) => ({
+            pairedDeviceId: null,
+            connectionMode: 'smartnest',
+            isDemoMode: false,
+            transportEnvironment: 'hardware',
+            manualDemoOverride: false,
+            autoFallbackActive: false,
+            connectionLifecycle: 'unconfigured',
+            connectionDetail: translate('common:errors.hwUnconfigured'),
+            connectivity: 'offline',
+            telemetry: { ...INITIAL_TELEMETRY },
+            currentAmps: null,
+            powerWatts: null,
+            temperatureC: null,
+            voltage: 220,
+            overcurrentCut: false,
+            safetyAlert: 'OK',
+            deviceInfo: {
+              ...state.deviceInfo,
+              signalStrength: 'Offline',
+              transportMode: 'production-unconfigured',
+            },
+          }));
         },
 
         disconnectHardware: () => {
@@ -752,12 +2224,200 @@ export const useDeviceStore = create<DeviceState>()(
             explicitTarget !== undefined ? explicitTarget : !outlet.isOn;
           const service = getDeviceService();
           const source = service.mode === 'mock' ? 'demo' : 'hardware';
+          const portIdx = (outlet.channelNumber - 1) as 0 | 1 | 2 | 3;
+
+          if (service.mode === 'hardware') {
+            // In Smartnest mode, all 4 relays remain controllable as long as at least 1 primary Device ID exists
+            // Every toggle publishes deterministic `RELAY:<channel-1>:<ON|OFF>` to <primaryId>/directive/status
+            // (relay index comes from the physical outlet channel, never from Device ID order).
+            const activeCfg = deviceRepository.getActiveConnectionConfig();
+            const isSmartnestMode =
+              activeCfg?.protocol === 'smartnest' ||
+              (!activeCfg && state.connectionMode === 'smartnest');
+            if (isSmartnestMode) {
+              const slotMap = normalizeSmartnestOutletMap(
+                activeCfg?.smartnestOutletDeviceIds ??
+                  state.smartnestOutletDeviceIds
+              );
+              const candidateCfgId = activeCfg?.deviceId ?? state.pairedDeviceId ?? '';
+              const primaryAnchor =
+                getPrimarySmartnestDeviceId(slotMap) ||
+                (!isElectroNovaStripSerial(candidateCfgId)
+                  ? candidateCfgId.trim()
+                  : '');
+              if (!primaryAnchor) {
+                const reqPrompt = translate(
+                  'common:errors.smartnestOutletRequired'
+                );
+                pushNotice(
+                  'warning',
+                  translate('common:errors.smartnestBindDialogTitle'),
+                  reqPrompt
+                );
+                return {
+                  ok: false,
+                  errorCode: 'UNCONFIGURED',
+                  errorMessage: reqPrompt,
+                  timestamp: new Date().toISOString(),
+                };
+              }
+            }
+
+            // Check watchdog (probing at 35s, hard timeout at 55s) and allow commands with recent/unconfirmed activity through + probe status
+            const readiness = deviceRepository.evaluateCommandReadiness();
+
+            if (!readiness.allowed) {
+              const offlinePresented = pushPresentedError({
+                subsystem: 'MQTT',
+                userTitle: 'المشترك غير متصل حالياً',
+                userMessage: 'المشترك غير متصل حالياً',
+                rawError: !readiness.mqttConnected
+                  ? 'MQTT broker transport is not connected'
+                  : 'ESP32 is offline or has not sent a live heartbeat within 55s',
+                code: !readiness.mqttConnected
+                  ? 'MQTT_DISCONNECTED'
+                  : 'ESP32_OFFLINE',
+              });
+              set((curr) => ({
+                mqttConnected: readiness.mqttConnected,
+                espOnline: readiness.espOnline,
+                hardwareOfflineReason: readiness.hardwareOfflineReason,
+                connectivity: 'offline',
+                deviceInfo: {
+                  ...curr.deviceInfo,
+                  signalStrength: 'Offline',
+                },
+              }));
+              return {
+                ok: false,
+                errorCode: 'OFFLINE',
+                errorMessage: offlinePresented.userMessage,
+                timestamp: new Date().toISOString(),
+              };
+            }
+
+            if (readiness.shouldProbeStatus) {
+              void deviceRepository.publishStatusCheck().catch(() => {});
+            }
+
+            // Requirement 4: Enforce 65°C Over-Temperature Protection & 3-Second Mandatory Cooldown
+            const activeTemp =
+              state.temperatureC ??
+              state.telemetry.temp ??
+              state.telemetry.tempExt;
+            const isThermalLocked =
+              state.thermalCut ||
+              state.thermalCooldownSec > 0 ||
+              (activeTemp !== null && activeTemp > 65.0);
+
+            if (isThermalLocked) {
+              const thermalPresented = pushPresentedError({
+                subsystem: 'Protection',
+                userTitle: 'فصل حراري طارئ (> 65°C)',
+                userMessage: THERMAL_CUTOUT_WARNING_AR,
+                rawError: `Thermal lockout active (temp=${activeTemp ?? 65}°C, cooldown=${state.thermalCooldownSec}s)`,
+                code: 'THERMAL_CUT_65C',
+                lastTrip: state.telemetry.lastTrip,
+              });
+              return {
+                ok: false,
+                errorCode: 'HARDWARE_REJECTED',
+                errorMessage: thermalPresented.userMessage,
+                timestamp: new Date().toISOString(),
+              };
+            }
+
+            // Requirement 1: Enforce Per-Port Overcurrent Trip Lock
+            const portState = state.ports[portIdx];
+            if (portState?.tripped) {
+              const tripMsg = formatOvercurrentTripWarning(portState.maxA);
+              const tripPresented = pushPresentedError({
+                subsystem: 'Protection',
+                userTitle: `المقبس ${outlet.channelNumber} مقفل للحماية`,
+                userMessage: tripMsg,
+                rawError: `Port ${portIdx} is locked due to overcurrent trip (limit=${portState.maxA}A)`,
+                code: `OVERCURRENT_PORT_${portIdx}`,
+                lastTrip: state.telemetry.lastTrip,
+              });
+              return {
+                ok: false,
+                errorCode: 'HARDWARE_REJECTED',
+                errorMessage: tripPresented.userMessage,
+                timestamp: new Date().toISOString(),
+              };
+            }
+          }
+
           const simulationSnapshot = { ...state.simulation };
-          const displayName = localizeDefaultLabel(outlet.name);
+          const displayName = getOutletDisplayName(outlet);
           const chCode = formatChannelCode(outlet.channelNumber);
 
-          // Optimistic UI update: flip isOn immediately for zero-lag visual responsiveness,
-          // while maintaining pendingOutletIds concurrency lock and rolling back on failure.
+          // Synchronous fast-path in Demo Mode ONLY when no latency or failure simulation is active
+          const useMockWhileProbing =
+            state.isProbingHardware &&
+            state.autoFallbackEnabled &&
+            !state.pairedDeviceId &&
+            deviceRepository.getConnectionLifecycle() !== 'connected';
+          const isInstantMock =
+            (service.mode === 'mock' || useMockWhileProbing) &&
+            simulationSnapshot.latencyMs <= 0 &&
+            !simulationSnapshot.offlineMode &&
+            !simulationSnapshot.failNextCommand &&
+            !simulationSnapshot.alwaysFailCommands;
+
+          if (isInstantMock) {
+            const timestamp = new Date().toISOString();
+            set((curr) => ({
+              connectivity: 'online',
+              lastSyncedAt: timestamp,
+              masterError: null,
+              outlets: curr.outlets.map((o) =>
+                o.id === outletId
+                  ? {
+                      ...o,
+                      isOn: targetState,
+                      commandStatus: 'idle',
+                      lastError: null,
+                      lastChangedAt: timestamp,
+                    }
+                  : o
+              ),
+            }));
+
+            setTimeout(() => {
+              useActivityStore.getState().recordEvent({
+                source: 'demo',
+                type: targetState ? 'outlet_on' : 'outlet_off',
+                outcome: 'success',
+                title: translate(
+                  targetState
+                    ? 'dashboard:activity.events.outletTurnedOnTitle'
+                    : 'dashboard:activity.events.outletTurnedOffTitle',
+                  { name: displayName }
+                ),
+                description: translate(
+                  targetState
+                    ? 'dashboard:activity.events.outletEnergizedDesc'
+                    : 'dashboard:activity.events.outletStandbyDesc',
+                  { channel: chCode }
+                ),
+                outletId: outlet.id,
+                channelNumber: outlet.channelNumber,
+                timestamp,
+              });
+            }, 0);
+
+            return {
+              ok: true,
+              data: { outletId, isOn: targetState },
+              timestamp,
+            };
+          }
+
+          // Optimistic UI: immediately flip outlet.isOn synchronously on tap (0ms perceived latency)
+          // and guard for 2500ms against stale telemetry while dispatching MQTT in the background.
+          const optimisticTimestamp = new Date().toISOString();
+          setOptimisticOutletGuard(outletId, targetState);
           set((curr) => ({
             pendingOutletIds: [...curr.pendingOutletIds, outletId],
             masterError: null,
@@ -768,6 +2428,7 @@ export const useDeviceStore = create<DeviceState>()(
                     isOn: targetState,
                     commandStatus: 'pending',
                     lastError: null,
+                    lastChangedAt: optimisticTimestamp,
                   }
                 : o
             ),
@@ -783,7 +2444,14 @@ export const useDeviceStore = create<DeviceState>()(
           );
 
           if (result.ok && result.data) {
-            const appliedState = result.data.isOn;
+            clearOptimisticOutletGuard(outletId);
+            const latestState = get();
+            const forcedOffByProtection =
+              latestState.thermalCut ||
+              Boolean(latestState.ports[portIdx]?.tripped);
+            const appliedState = forcedOffByProtection
+              ? false
+              : result.data.isOn;
             set((curr) => ({
               connectivity: 'online',
               lastSyncedAt: result.timestamp,
@@ -802,26 +2470,29 @@ export const useDeviceStore = create<DeviceState>()(
                   : o
               ),
             }));
+            flushDevicePersistenceIfLive(get());
 
-            useActivityStore.getState().recordEvent({
-              source,
-              type: appliedState ? 'outlet_on' : 'outlet_off',
-              outcome: 'success',
-              title: translate(
-                appliedState
-                  ? 'dashboard:activity.events.outletTurnedOnTitle'
-                  : 'dashboard:activity.events.outletTurnedOffTitle',
-                { name: displayName }
-              ),
-              description: translate(
-                appliedState
-                  ? 'dashboard:activity.events.outletEnergizedDesc'
-                  : 'dashboard:activity.events.outletStandbyDesc',
-                { channel: chCode }
-              ),
-              outletId: outlet.id,
-              channelNumber: outlet.channelNumber,
-              timestamp: result.timestamp,
+            queueMicrotask(() => {
+              useActivityStore.getState().recordEvent({
+                source,
+                type: appliedState ? 'outlet_on' : 'outlet_off',
+                outcome: 'success',
+                title: translate(
+                  appliedState
+                    ? 'dashboard:activity.events.outletTurnedOnTitle'
+                    : 'dashboard:activity.events.outletTurnedOffTitle',
+                  { name: displayName }
+                ),
+                description: translate(
+                  appliedState
+                    ? 'dashboard:activity.events.outletEnergizedDesc'
+                    : 'dashboard:activity.events.outletStandbyDesc',
+                  { channel: chCode }
+                ),
+                outletId: outlet.id,
+                channelNumber: outlet.channelNumber,
+                timestamp: result.timestamp,
+              });
             });
 
             scheduleOutletStatusReset(outletId, () => {
@@ -837,10 +2508,93 @@ export const useDeviceStore = create<DeviceState>()(
             return result;
           }
 
-          // Command failed: roll back optimistic isOn to previousIsOn and surface error cleanly
-          const errorMsg =
-            result.errorMessage ??
-            translate('common:errors.outletCommandFailed');
+          // Non-destructive ACK grace expiration while MQTT stays connected & hardware is healthy:
+          // Keep optimistic state intact, avoid error banner/toast, trigger background STATUS reconciliation,
+          // and log a non-intrusive diagnostic entry in DEV · MQTT logs only.
+          clearOptimisticOutletGuard(outletId);
+          const latestBeforeSettle = get();
+          const isHardwareFaulted =
+            latestBeforeSettle.thermalCut ||
+            Boolean(latestBeforeSettle.ports[portIdx]?.tripped);
+          const isNonDestructiveAckTimeout =
+            !result.ok &&
+            result.errorCode === 'TIMEOUT' &&
+            service.mode === 'hardware' &&
+            deviceRepository.isMqttConnected() &&
+            !isHardwareFaulted;
+
+          if (isNonDestructiveAckTimeout) {
+            deviceConnectionService.logDiagnostic(
+              'CONN',
+              `ACK grace window elapsed (${outlet.id}, CH${outlet.channelNumber} -> ${targetState ? 'ON' : 'OFF'}) while MQTT connected — keeping optimistic state and probing STATUS`
+            );
+            void deviceRepository
+              .publishStatusCheck({ force: true })
+              .catch(() => {});
+            set((curr) => ({
+              lastSyncedAt: result.timestamp,
+              pendingOutletIds: curr.pendingOutletIds.filter(
+                (id) => id !== outletId
+              ),
+              outlets: curr.outlets.map((o) =>
+                o.id === outletId
+                  ? {
+                      ...o,
+                      isOn: targetState,
+                      commandStatus: 'idle',
+                      lastError: null,
+                      lastChangedAt: result.timestamp,
+                    }
+                  : o
+              ),
+            }));
+            flushDevicePersistenceIfLive(get());
+
+            queueMicrotask(() => {
+              useActivityStore.getState().recordEvent({
+                source,
+                type: targetState ? 'outlet_on' : 'outlet_off',
+                outcome: 'success',
+                title: translate(
+                  targetState
+                    ? 'dashboard:activity.events.outletTurnedOnTitle'
+                    : 'dashboard:activity.events.outletTurnedOffTitle',
+                  { name: displayName }
+                ),
+                description: translate(
+                  targetState
+                    ? 'dashboard:activity.events.outletEnergizedDesc'
+                    : 'dashboard:activity.events.outletStandbyDesc',
+                  { channel: chCode }
+                ),
+                outletId: outlet.id,
+                channelNumber: outlet.channelNumber,
+                timestamp: result.timestamp,
+              });
+            });
+
+            return {
+              ok: true,
+              data: { outletId, isOn: targetState },
+              timestamp: result.timestamp,
+            };
+          }
+
+          // Real failure (mqtt publish failed/threw, transport disconnected, hardware NACK/trip, or Demo simulation):
+          // Roll back outlet.isOn and surface user error notice.
+          const presented = pushPresentedError({
+            subsystem: 'MQTT',
+            userTitle: translate('dashboard:activity.events.outletFailedTitle', {
+              name: displayName,
+            }),
+            userMessage:
+              result.errorMessage ??
+              translate('common:errors.outletCommandFailed'),
+            rawError: result.errorMessage,
+            code: result.errorCode,
+          });
+          const errorMsg = presented.userMessage;
+
           set((curr) => ({
             connectivity:
               result.errorCode === 'OFFLINE' ||
@@ -875,14 +2629,6 @@ export const useDeviceStore = create<DeviceState>()(
             timestamp: result.timestamp,
           });
 
-          pushNotice(
-            'error',
-            translate('dashboard:activity.events.outletFailedTitle', {
-              name: displayName,
-            }),
-            errorMsg
-          );
-
           return result;
         },
 
@@ -905,8 +2651,80 @@ export const useDeviceStore = create<DeviceState>()(
             };
           }
 
+          const service = getDeviceService();
+          const source = service.mode === 'mock' ? 'demo' : 'hardware';
+
+          if (service.mode === 'hardware') {
+            const readiness = deviceRepository.evaluateCommandReadiness();
+
+            if (!readiness.allowed) {
+              const offlinePresented = pushPresentedError({
+                subsystem: 'MQTT',
+                userTitle: 'المشترك غير متصل حالياً',
+                userMessage: 'المشترك غير متصل حالياً',
+                rawError: !readiness.mqttConnected
+                  ? 'MQTT broker transport is not connected'
+                  : 'ESP32 is offline or has not sent a live heartbeat within 55s',
+                code: !readiness.mqttConnected
+                  ? 'MQTT_DISCONNECTED'
+                  : 'ESP32_OFFLINE',
+              });
+              set((curr) => ({
+                mqttConnected: readiness.mqttConnected,
+                espOnline: readiness.espOnline,
+                hardwareOfflineReason: readiness.hardwareOfflineReason,
+                connectivity: 'offline',
+                deviceInfo: {
+                  ...curr.deviceInfo,
+                  signalStrength: 'Offline',
+                },
+              }));
+              return {
+                ok: false,
+                errorCode: 'OFFLINE',
+                errorMessage: offlinePresented.userMessage,
+                timestamp: new Date().toISOString(),
+              };
+            }
+
+            if (readiness.shouldProbeStatus) {
+              void deviceRepository.publishStatusCheck().catch(() => {});
+            }
+
+            const activeTemp =
+              state.temperatureC ??
+              state.telemetry.temp ??
+              state.telemetry.tempExt;
+            const isThermalLocked =
+              state.thermalCut ||
+              state.thermalCooldownSec > 0 ||
+              (activeTemp !== null && activeTemp > 65.0);
+
+            if (isThermalLocked) {
+              const thermalPresented = pushPresentedError({
+                subsystem: 'Protection',
+                userTitle: 'فصل حراري طارئ (> 65°C)',
+                userMessage: THERMAL_CUTOUT_WARNING_AR,
+                rawError: `Thermal lockout active (temp=${activeTemp ?? 65}°C, cooldown=${state.thermalCooldownSec}s)`,
+                code: 'THERMAL_CUT_65C',
+                lastTrip: state.telemetry.lastTrip,
+              });
+              return {
+                ok: false,
+                errorCode: 'HARDWARE_REJECTED',
+                errorMessage: thermalPresented.userMessage,
+                timestamp: new Date().toISOString(),
+              };
+            }
+          }
+
+          const visibleLiveOutlets = get().getVisibleLiveOutlets();
+          const visibleIdsSet = new Set(visibleLiveOutlets.map((o) => o.id));
           const overrideProtected = options?.overrideProtected ?? false;
           const eligibleOutlets = state.outlets.filter((o) => {
+            if (!visibleIdsSet.has(o.id)) {
+              return false;
+            }
             if (
               !targetState &&
               o.settings.protectedFromMasterOff &&
@@ -914,11 +2732,36 @@ export const useDeviceStore = create<DeviceState>()(
             ) {
               return false;
             }
+            // Requirement 1: Never auto-turn ON a port that is currently tripped due to overcurrent
+            const portIdx = (o.channelNumber - 1) as 0 | 1 | 2 | 3;
+            if (targetState && state.ports[portIdx]?.tripped) {
+              return false;
+            }
             return true;
           });
+
+          if (targetState && eligibleOutlets.length === 0) {
+            const tripPresented = pushPresentedError({
+              subsystem: 'Protection',
+              userTitle: 'المقابس مقفلة لحماية التيار',
+              userMessage:
+                'يرجى فك قفل المقبس المفصول أولاً بعد التحقق من الحمل الكهربائي.',
+              rawError: 'All eligible ports are currently in tripped state',
+              code: 'ALL_PORTS_TRIPPED',
+              lastTrip: state.telemetry.lastTrip,
+            });
+            return {
+              ok: false,
+              errorCode: 'HARDWARE_REJECTED',
+              errorMessage: tripPresented.userMessage,
+              timestamp: new Date().toISOString(),
+            };
+          }
+
           const eligibleIds = eligibleOutlets.map((o) => o.id);
           const skippedProtected = state.outlets.filter(
             (o) =>
+              visibleIdsSet.has(o.id) &&
               !targetState &&
               o.settings.protectedFromMasterOff &&
               !overrideProtected
@@ -927,11 +2770,14 @@ export const useDeviceStore = create<DeviceState>()(
           const previousOutletStates = new Map<string, boolean>(
             state.outlets.map((o) => [o.id, o.isOn])
           );
-          const service = getDeviceService();
-          const source = service.mode === 'mock' ? 'demo' : 'hardware';
           const simulationSnapshot = { ...state.simulation };
+          const optimisticMasterTs = new Date().toISOString();
 
-          // Optimistic UI update for Master Power sweep
+          for (const id of eligibleIds) {
+            setOptimisticOutletGuard(id, targetState);
+          }
+
+          // Optimistic UI: flip all eligible visible sockets immediately on tap
           set((curr) => ({
             masterCommandStatus: 'pending',
             masterError: null,
@@ -943,6 +2789,7 @@ export const useDeviceStore = create<DeviceState>()(
                     isOn: targetState,
                     commandStatus: 'pending',
                     lastError: null,
+                    lastChangedAt: optimisticMasterTs,
                   }
                 : o
             ),
@@ -956,6 +2803,10 @@ export const useDeviceStore = create<DeviceState>()(
             eligibleIds,
             simulationSnapshot
           );
+
+          for (const id of eligibleIds) {
+            clearOptimisticOutletGuard(id);
+          }
 
           if (result.ok && result.data) {
             const updatedIds = result.data.updatedOutletIds;
@@ -979,6 +2830,7 @@ export const useDeviceStore = create<DeviceState>()(
                   : o
               ),
             }));
+            flushDevicePersistenceIfLive(get());
 
             const protectedNote =
               skippedProtected.length > 0
@@ -1027,9 +2879,59 @@ export const useDeviceStore = create<DeviceState>()(
             return result;
           }
 
-          const errorMsg =
-            result.errorMessage ??
-            translate('common:errors.masterCommandFailed');
+          const latestMasterBeforeSettle = get();
+          const isMasterHardwareFaulted = latestMasterBeforeSettle.thermalCut;
+          const isMasterNonDestructiveTimeout =
+            !result.ok &&
+            result.errorCode === 'TIMEOUT' &&
+            service.mode === 'hardware' &&
+            deviceRepository.isMqttConnected() &&
+            !isMasterHardwareFaulted;
+
+          if (isMasterNonDestructiveTimeout) {
+            deviceConnectionService.logDiagnostic(
+              'CONN',
+              `Master ACK grace window elapsed (${targetState ? 'ON' : 'OFF'}, ${eligibleIds.length} outlets) while MQTT connected — keeping optimistic states and probing STATUS`
+            );
+            void deviceRepository
+              .publishStatusCheck({ force: true })
+              .catch(() => {});
+            set((curr) => ({
+              lastSyncedAt: result.timestamp,
+              masterCommandStatus: 'idle',
+              masterError: null,
+              pendingOutletIds: [],
+              outlets: curr.outlets.map((o) =>
+                eligibleIds.includes(o.id)
+                  ? {
+                      ...o,
+                      isOn: targetState,
+                      commandStatus: 'idle',
+                      lastError: null,
+                      lastChangedAt: result.timestamp,
+                    }
+                  : o
+              ),
+            }));
+            flushDevicePersistenceIfLive(get());
+            return {
+              ok: true,
+              data: { updatedOutletIds: eligibleIds, isOn: targetState },
+              timestamp: result.timestamp,
+            };
+          }
+
+          const presented = pushPresentedError({
+            subsystem: 'MQTT',
+            userTitle: translate('dashboard:activity.events.masterFailedTitle'),
+            userMessage:
+              result.errorMessage ??
+              translate('common:errors.masterCommandFailed'),
+            rawError: result.errorMessage,
+            code: result.errorCode,
+          });
+          const errorMsg = presented.userMessage;
+
           set((curr) => ({
             connectivity:
               result.errorCode === 'OFFLINE' ||
@@ -1059,18 +2961,155 @@ export const useDeviceStore = create<DeviceState>()(
             timestamp: result.timestamp,
           });
 
-          pushNotice(
-            'error',
-            translate('dashboard:activity.events.masterFailedTitle'),
-            errorMsg
-          );
-
           return result;
         },
 
+        setPortCurrentLimit: async (portIndex, maxAmps) => {
+          const curr = get();
+          const nextLimits: [number, number, number, number] = [
+            ...curr.portLimits,
+          ];
+          nextLimits[portIndex] = clampPortLimitAmps(maxAmps);
+          return get().setAllPortCurrentLimits(nextLimits);
+        },
+
+        setAllPortCurrentLimits: async (limits) => {
+          const timestamp = new Date().toISOString();
+          const normalized = normalizePortLimitsTuple(limits);
+
+          set((state) => {
+            const nextPorts = state.ports.map((p, idx) => ({
+              ...p,
+              maxA: normalized[idx as 0 | 1 | 2 | 3],
+            })) as [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry];
+            return {
+              portLimits: normalized,
+              ports: nextPorts,
+              telemetry: {
+                ...state.telemetry,
+                ports: nextPorts,
+              },
+            };
+          });
+
+          void savePersistedPortLimits(normalized).catch(() => {});
+
+          const curr = get();
+          if (
+            curr.transportEnvironment === 'hardware' &&
+            !curr.isDemoMode &&
+            deviceRepository.isMqttConnected()
+          ) {
+            const pubRes = await deviceRepository.publishPortLimits(normalized);
+            if (!pubRes.ok) {
+              pushPresentedError({
+                subsystem: 'MQTT',
+                userTitle: 'تعذر إرسال حدود التيار للمشترك',
+                userMessage:
+                  pubRes.errorMessage ?? 'تم حفظ الحد محلياً وسيُرسل عند الاتصال.',
+                rawError: pubRes.errorMessage,
+                code: pubRes.errorCode,
+              });
+              return {
+                ok: false,
+                errorCode: pubRes.errorCode,
+                errorMessage: pubRes.errorMessage,
+                timestamp: pubRes.timestamp,
+              };
+            }
+          }
+
+          pushNotice(
+            'success',
+            'تم تحديث حدود تيار المقابس',
+            `الحدود الحالية: ${normalized.map((n) => `${n.toFixed(1)}A`).join(' · ')}`
+          );
+
+          return {
+            ok: true,
+            data: { limits: normalized },
+            timestamp,
+          };
+        },
+
+        unlockTrippedPort: async (portIndex, options) => {
+          const timestamp = new Date().toISOString();
+          const outletId = `outlet-${portIndex + 1}`;
+
+          set((state) => {
+            const nextPorts = state.ports.map((p, idx) =>
+              idx === portIndex
+                ? { ...p, tripped: false, tripAmps: null }
+                : p
+            ) as [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry];
+            const stillTripped = nextPorts.some((p) => p.tripped);
+            const nextAlert: HardwareSafetyAlert = state.thermalCut
+              ? 'OVERHEAT'
+              : stillTripped
+                ? 'OVERCURRENT'
+                : 'OK';
+
+            return {
+              ports: nextPorts,
+              overcurrentCut: stillTripped,
+              safetyAlert: nextAlert,
+              telemetry: {
+                ...state.telemetry,
+                ports: nextPorts,
+                overcurrentCut: stillTripped,
+                alert: nextAlert,
+              },
+              outlets: state.outlets.map((o) =>
+                o.id === outletId
+                  ? { ...o, commandStatus: 'idle', lastError: null }
+                  : o
+              ),
+            };
+          });
+
+          const curr = get();
+          if (
+            curr.transportEnvironment === 'hardware' &&
+            !curr.isDemoMode &&
+            deviceRepository.isMqttConnected()
+          ) {
+            const unlockRes = await deviceRepository.publishUnlockPort(portIndex);
+            if (!unlockRes.ok) {
+              pushPresentedError({
+                subsystem: 'Protection',
+                userTitle: 'تعذر إرسال أمر فك قفل المقبس',
+                userMessage:
+                  unlockRes.errorMessage ?? 'المشترك غير متصل حالياً.',
+                rawError: unlockRes.errorMessage,
+                code: unlockRes.errorCode,
+              });
+              return unlockRes;
+            }
+          }
+
+          if (options?.turnOnAfterUnlock) {
+            const toggleRes = await get().toggleOutlet(outletId, true);
+            return {
+              ok: toggleRes.ok,
+              errorCode: toggleRes.errorCode,
+              errorMessage: toggleRes.errorMessage,
+              timestamp: toggleRes.timestamp,
+            };
+          }
+
+          pushNotice(
+            'info',
+            `تم فك قفل المقبس ${portIndex + 1}`,
+            'يمكنك الآن إعادة تشغيل المقبس بأمان بعد التحقق من الحمل.'
+          );
+
+          return { ok: true, timestamp };
+        },
+
         syncDevice: async (options) => {
+          const isSilent = Boolean(options?.silent);
           const state = get();
-          if (state.isSyncing) {
+          if (state.isSyncing || (isSilent && silentSyncInFlight)) {
             return {
               ok: false,
               errorCode: 'CONFLICT',
@@ -1083,94 +3122,135 @@ export const useDeviceStore = create<DeviceState>()(
           const source = service.mode === 'mock' ? 'demo' : 'hardware';
           const simulationSnapshot = { ...state.simulation };
 
-          set((curr) => ({
-            isSyncing: true,
-            connectivity: options?.silent
-              ? curr.connectivity
-              : curr.transportEnvironment === 'mock' &&
-                  curr.simulation.offlineMode
-                ? 'offline'
-                : 'syncing',
-            simulation: simulationSnapshot.failNextCommand
-              ? { ...curr.simulation, failNextCommand: false }
-              : curr.simulation,
-          }));
-
-          const currentStates: Record<string, boolean> = {};
-          for (const outlet of state.outlets) {
-            currentStates[outlet.id] = outlet.isOn;
+          if (isSilent) {
+            silentSyncInFlight = true;
+          } else {
+            set((curr) => ({
+              isSyncing: true,
+              connectivity:
+                curr.transportEnvironment === 'mock' &&
+                curr.simulation.offlineMode
+                  ? 'offline'
+                  : 'syncing',
+              simulation: simulationSnapshot.failNextCommand
+                ? { ...curr.simulation, failNextCommand: false }
+                : curr.simulation,
+            }));
           }
 
-          const result = await service.syncDeviceState(
-            currentStates,
-            simulationSnapshot
-          );
+          try {
+            const currentStates: Record<string, boolean> = {};
+            for (const outlet of state.outlets) {
+              currentStates[outlet.id] = outlet.isOn;
+            }
 
-          if (result.ok && result.data) {
-            const infoResult = await service.getDeviceInfo(
-              get().deviceInfo,
-              simulationSnapshot
+            const result = await service.syncDeviceState(
+              currentStates,
+              simulationSnapshot,
+              { manual: !isSilent }
             );
 
+            if (result.ok && result.data) {
+              const infoResult = await service.getDeviceInfo(
+                get().deviceInfo,
+                simulationSnapshot
+              );
+              const liveRepoStates =
+                service.mode === 'hardware'
+                  ? deviceRepository.getLastKnownChannelStates()
+                  : {};
+              const hasAnyRepoState = Object.keys(liveRepoStates).length > 0;
+
+              set((curr) => ({
+                isSyncing: isSilent ? curr.isSyncing : false,
+                connectivity: 'online',
+                lastSyncedAt: result.data!.syncedAt,
+                hasLiveHardwareTruth:
+                  curr.hasLiveHardwareTruth || hasAnyRepoState,
+                hardwareSyncedAt: hasAnyRepoState
+                  ? (deviceRepository.getLastHardwareSyncedAt() ??
+                    result.data!.syncedAt)
+                  : curr.hardwareSyncedAt,
+                masterError: null,
+                deviceInfo: infoResult.data ?? curr.deviceInfo,
+                outlets: curr.outlets.map((o) => {
+                  const isPendingInFlight =
+                    curr.pendingOutletIds.includes(o.id) ||
+                    o.commandStatus === 'pending';
+                  if (isPendingInFlight) {
+                    return o;
+                  }
+                  const liveChVal = liveRepoStates[o.channelNumber];
+                  const nextIsOn =
+                    service.mode === 'hardware'
+                      ? liveChVal !== undefined
+                        ? liveChVal
+                        : curr.hasLiveHardwareTruth
+                          ? o.isOn
+                          : (result.data!.outletStates[o.id] ?? o.isOn)
+                      : (result.data!.outletStates[o.id] ?? o.isOn);
+                  return {
+                    ...o,
+                    isOn: nextIsOn,
+                    lastError: null,
+                    commandStatus:
+                      o.commandStatus === 'error' ? 'idle' : o.commandStatus,
+                  };
+                }),
+              }));
+              flushDevicePersistenceIfLive(get());
+
+              if (!isSilent) {
+                useActivityStore.getState().recordEvent({
+                  source,
+                  type: 'sync',
+                  outcome: 'success',
+                  title: translate('dashboard:activity.events.syncSuccessTitle'),
+                  description: translate(
+                    'dashboard:activity.events.syncSuccessDesc'
+                  ),
+                  timestamp: result.timestamp,
+                });
+              }
+              return result;
+            }
+
+            const errorMsg =
+              result.errorMessage ?? translate('common:errors.syncFailed');
             set((curr) => ({
-              isSyncing: false,
-              connectivity: 'online',
-              lastSyncedAt: result.data!.syncedAt,
-              masterError: null,
-              deviceInfo: infoResult.data ?? curr.deviceInfo,
-              outlets: curr.outlets.map((o) => ({
-                ...o,
-                isOn: result.data!.outletStates[o.id] ?? o.isOn,
-                lastError: null,
-                commandStatus:
-                  o.commandStatus === 'error' ? 'idle' : o.commandStatus,
-              })),
+              isSyncing: isSilent ? curr.isSyncing : false,
+              connectivity:
+                result.errorCode === 'OFFLINE' ||
+                result.errorCode === 'UNCONFIGURED'
+                  ? 'offline'
+                  : curr.transportEnvironment === 'hardware' &&
+                      curr.connectionLifecycle !== 'connected'
+                    ? 'offline'
+                    : 'online',
             }));
 
-            useActivityStore.getState().recordEvent({
-              source,
-              type: 'sync',
-              outcome: 'success',
-              title: translate('dashboard:activity.events.syncSuccessTitle'),
-              description: translate(
-                'dashboard:activity.events.syncSuccessDesc'
-              ),
-              timestamp: result.timestamp,
-            });
+            if (!isSilent) {
+              useActivityStore.getState().recordEvent({
+                source,
+                type: 'command_failed',
+                outcome: 'failure',
+                title: translate('dashboard:activity.events.syncFailedTitle'),
+                description: errorMsg,
+                timestamp: result.timestamp,
+              });
+
+              pushNotice(
+                'error',
+                translate('common:notices.syncFailedTitle'),
+                errorMsg
+              );
+            }
             return result;
+          } finally {
+            if (isSilent) {
+              silentSyncInFlight = false;
+            }
           }
-
-          const errorMsg =
-            result.errorMessage ?? translate('common:errors.syncFailed');
-          set((curr) => ({
-            isSyncing: false,
-            connectivity:
-              result.errorCode === 'OFFLINE' ||
-              result.errorCode === 'UNCONFIGURED'
-                ? 'offline'
-                : curr.transportEnvironment === 'hardware' &&
-                    curr.connectionLifecycle !== 'connected'
-                  ? 'offline'
-                  : 'online',
-          }));
-
-          if (!options?.silent) {
-            useActivityStore.getState().recordEvent({
-              source,
-              type: 'command_failed',
-              outcome: 'failure',
-              title: translate('dashboard:activity.events.syncFailedTitle'),
-              description: errorMsg,
-              timestamp: result.timestamp,
-            });
-
-            pushNotice(
-              'error',
-              translate('common:notices.syncFailedTitle'),
-              errorMsg
-            );
-          }
-          return result;
         },
 
         renameOutlet: (outletId, name) => {
@@ -1180,7 +3260,9 @@ export const useDeviceStore = create<DeviceState>()(
           const prev = get().outlets.find((o) => o.id === outletId);
           set((state) => ({
             outlets: state.outlets.map((o) =>
-              o.id === outletId ? { ...o, name: trimmed } : o
+              o.id === outletId
+                ? { ...o, name: trimmed, isConfigured: true }
+                : o
             ),
           }));
 
@@ -1197,7 +3279,7 @@ export const useDeviceStore = create<DeviceState>()(
                 channel: chCode,
               }),
               description: translate('dashboard:activity.events.renamedDesc', {
-                oldName: localizeDefaultLabel(prev.name),
+                oldName: getOutletDisplayName(prev),
                 newName: trimmed,
               }),
               outletId,
@@ -1309,10 +3391,16 @@ export const useDeviceStore = create<DeviceState>()(
           })),
 
         resetDeviceDemoData: () => {
+          const preservedHardwareBackup = captureHardwareBackup(get());
+          if (thermalCooldownInterval) {
+            clearInterval(thermalCooldownInterval);
+            thermalCooldownInterval = null;
+          }
           setDeviceTransport('mock');
           deviceRepository.disconnectHardware(
             translate('common:notices.demoResetTitle')
           );
+          const freshPorts = createInitialPortsTelemetry(DEFAULT_PORT_LIMITS);
           set({
             deviceInfo: {
               ...DEFAULT_DEVICE_INFO,
@@ -1320,6 +3408,7 @@ export const useDeviceStore = create<DeviceState>()(
               room: translate('common:defaults.roomName'),
             },
             outlets: createInitialOutlets(),
+            savedHardwareOutletsBackup: preservedHardwareBackup,
             connectivity: 'online',
             isDemoMode: true,
             transportEnvironment: 'mock',
@@ -1328,6 +3417,27 @@ export const useDeviceStore = create<DeviceState>()(
             isProbingHardware: false,
             connectionLifecycle: 'unconfigured',
             connectionDetail: null,
+            pairedDeviceId: null,
+            connectionMode: 'demo',
+            mqttConnected: false,
+            espOnline: false,
+            lastEspHeartbeatMs: null,
+            telemetry: { ...INITIAL_TELEMETRY, ports: freshPorts },
+            ports: freshPorts,
+            portLimits: [...DEFAULT_PORT_LIMITS],
+            sensorsReady: false,
+            sensorFault: false,
+            thermalCut: false,
+            thermalCooldownSec: 0,
+            currentAmps: null,
+            powerWatts: null,
+            temperatureC: null,
+            voltage: DEFAULT_LINE_VOLTAGE,
+            overcurrentCut: false,
+            safetyAlert: 'OK',
+            lastPresentedError: null,
+            hasLiveHardwareTruth: false,
+            hardwareSyncedAt: null,
             lastSyncedAt: new Date().toISOString(),
             masterCommandStatus: 'idle',
             masterError: null,
@@ -1343,34 +3453,258 @@ export const useDeviceStore = create<DeviceState>()(
           );
         },
 
+        exitDeveloperSimulationMode: async () => {
+          const curr = get();
+          const snapshot = savedLiveSnapshotBeforeDemo;
+          savedLiveSnapshotBeforeDemo = null;
+
+          const restoredPairedId =
+            snapshot?.pairedDeviceId !== undefined
+              ? snapshot.pairedDeviceId
+              : curr.pairedDeviceId && !isElectroNovaStripSerial(curr.pairedDeviceId)
+                ? curr.pairedDeviceId
+                : curr.pairedDeviceId === 'EN-ESP32-S4-8A4F'
+                  ? null
+                  : curr.pairedDeviceId;
+
+          const restoredConnectionMode =
+            snapshot?.connectionMode && snapshot.connectionMode !== 'demo'
+              ? snapshot.connectionMode
+              : curr.connectionMode === 'demo'
+                ? 'smartnest'
+                : curr.connectionMode;
+
+          const liveRepoStates = deviceRepository.getLastKnownChannelStates();
+          const restoredOutlets = restoreRealHardwareOutlets(
+            curr.outlets,
+            curr.savedHardwareOutletsBackup ?? snapshot?.outlets ?? null,
+            liveRepoStates
+          );
+
+          const baseDeviceInfo = snapshot?.deviceInfo ?? curr.deviceInfo;
+          const cleanDeviceInfo: DeviceInfo = {
+            ...baseDeviceInfo,
+            id:
+              baseDeviceInfo.id === 'EN-ESP32-S4-8A4F'
+                ? DEFAULT_DEVICE_INFO.id
+                : baseDeviceInfo.id,
+            firmwareVersion: /\(mock\)/i.test(baseDeviceInfo.firmwareVersion)
+              ? DEFAULT_DEVICE_INFO.firmwareVersion
+              : baseDeviceInfo.firmwareVersion,
+            networkName:
+              baseDeviceInfo.networkName === 'Studio-5G-Local' ||
+              baseDeviceInfo.networkName === 'Studio-2.4G'
+                ? ''
+                : baseDeviceInfo.networkName,
+            ipAddress:
+              baseDeviceInfo.ipAddress === '192.168.1.42'
+                ? ''
+                : baseDeviceInfo.ipAddress,
+            transportMode:
+              baseDeviceInfo.transportMode === 'local-mock'
+                ? mapProtocolToTransportMode(restoredConnectionMode)
+                : baseDeviceInfo.transportMode,
+          };
+
+          const alreadyConnectedLive =
+            deviceRepository.getConnectionLifecycle() === 'connected';
+          setDeviceTransport('hardware');
+
+          set({
+            deviceInfo: {
+              ...cleanDeviceInfo,
+              signalStrength: alreadyConnectedLive ? 'Excellent' : 'Offline',
+            },
+            outlets: restoredOutlets,
+            savedHardwareOutletsBackup: null,
+            isDemoMode: false,
+            transportEnvironment: 'hardware',
+            manualDemoOverride: false,
+            autoFallbackEnabled: false,
+            autoFallbackActive: false,
+            isProbingHardware: false,
+            pairedDeviceId: restoredPairedId,
+            connectionMode: restoredConnectionMode,
+            connectionLifecycle: alreadyConnectedLive
+              ? 'connected'
+              : 'unconfigured',
+            connectionDetail: alreadyConnectedLive
+              ? null
+              : translate('common:errors.hwUnconfigured'),
+            connectivity: alreadyConnectedLive ? 'online' : 'offline',
+            simulation: { ...DEFAULT_SIMULATION_CONFIG },
+            masterCommandStatus: 'idle',
+            masterError: null,
+            pendingOutletIds: [],
+          });
+          void flushPersistentStorage('smartpower-device-v1');
+
+          if (!alreadyConnectedLive) {
+            const hasEndpoint = await credentialStorage.hasConfiguredEndpoint();
+            if (hasEndpoint) {
+              void get().initializeConnection();
+            }
+          }
+        },
+
         applyAccountDeviceSnapshot: (snapshot, options) => {
+          const curr = get();
           if (options?.disconnectHardware !== false) {
             deviceRepository.disconnectHardware('account_switch');
           }
-          setDeviceTransport(snapshot.manualDemoOverride ? 'mock' : 'hardware');
+
+          const devModeEnabled = Boolean(
+            usePreferencesStore.getState().developerMode
+          );
+
+          const liveRepoStates = deviceRepository.getLastKnownChannelStates();
+          const hasLiveRepoStates = Object.keys(liveRepoStates).length > 0;
+          const hasLiveHardwareConnection =
+            options?.disconnectHardware === false &&
+            !curr.isDemoMode &&
+            (curr.hasLiveHardwareTruth ||
+              hasLiveRepoStates ||
+              curr.connectionLifecycle === 'connected' ||
+              deviceRepository.getConnectionLifecycle() === 'connected');
+
+          const preserveActiveTransport =
+            options?.disconnectHardware === false &&
+            (hasLiveHardwareConnection ||
+              (devModeEnabled && curr.autoFallbackActive) ||
+              (devModeEnabled && curr.isDemoMode) ||
+              curr.connectionLifecycle === 'connected' ||
+              curr.isProbingHardware);
+
+          const nextManualOverride =
+            !devModeEnabled || hasLiveHardwareConnection
+              ? false
+              : Boolean(snapshot.manualDemoOverride);
+          const nextIsDemoMode =
+            !devModeEnabled || hasLiveHardwareConnection
+              ? false
+              : nextManualOverride
+                ? true
+                : preserveActiveTransport
+                  ? curr.isDemoMode
+                  : false;
+          const nextTransportEnv: TransportEnvironment = nextIsDemoMode
+            ? 'mock'
+            : 'hardware';
+          const nextAutoFallbackActive =
+            devModeEnabled &&
+            !hasLiveHardwareConnection &&
+            !nextManualOverride &&
+            preserveActiveTransport
+              ? curr.autoFallbackActive
+              : false;
+          const nextConnectionLifecycle = hasLiveHardwareConnection
+            ? 'connected'
+            : options?.disconnectHardware === false
+              ? curr.connectionLifecycle
+              : 'disconnected';
+          const nextConnectivity: ConnectivityState = hasLiveHardwareConnection
+            ? 'online'
+            : nextIsDemoMode
+              ? snapshot.simulation?.offlineMode
+                ? 'offline'
+                : 'online'
+              : options?.disconnectHardware === false
+                ? curr.connectivity
+                : 'offline';
+
+          if (nextIsDemoMode) {
+            deviceRepository.disconnectHardware(
+              translate('common:notices.demoModeActiveTitle')
+            );
+          }
+          setDeviceTransport(nextTransportEnv);
           set({
-            deviceInfo: { ...snapshot.deviceInfo },
-            outlets: snapshot.outlets.map((o) => ({
-              ...o,
-              settings: { ...o.settings },
-              commandStatus: 'idle',
-              lastError: null,
-            })),
-            manualDemoOverride: Boolean(snapshot.manualDemoOverride),
-            autoFallbackEnabled: Boolean(snapshot.autoFallbackEnabled),
+            deviceInfo: {
+              ...snapshot.deviceInfo,
+              transportMode: hasLiveHardwareConnection
+                ? curr.deviceInfo.transportMode
+                : nextIsDemoMode
+                  ? 'local-mock'
+                  : snapshot.deviceInfo.transportMode,
+              signalStrength: hasLiveHardwareConnection
+                ? 'Excellent'
+                : snapshot.deviceInfo.signalStrength,
+            },
+            outlets: snapshot.outlets.map((o) => {
+              const liveOutlet = hasLiveHardwareConnection
+                ? curr.outlets.find((co) => co.id === o.id)
+                : undefined;
+              const repoState = hasLiveHardwareConnection
+                ? liveRepoStates[o.channelNumber]
+                : undefined;
+              return {
+                ...o,
+                isOn:
+                  repoState !== undefined
+                    ? repoState
+                    : liveOutlet
+                      ? liveOutlet.isOn
+                      : o.isOn,
+                settings: { ...o.settings },
+                commandStatus: 'idle',
+                lastError: null,
+              };
+            }),
+            hasLiveHardwareTruth:
+              options?.disconnectHardware === false
+                ? curr.hasLiveHardwareTruth || hasLiveRepoStates
+                : false,
+            hardwareSyncedAt:
+              options?.disconnectHardware === false
+                ? curr.hardwareSyncedAt
+                : null,
+            manualDemoOverride: nextManualOverride,
+            autoFallbackEnabled: devModeEnabled
+              ? Boolean(snapshot.autoFallbackEnabled)
+              : false,
+            pairedDeviceId: snapshot.pairedDeviceId ?? null,
+            connectionMode:
+              !devModeEnabled && snapshot.connectionMode === 'demo'
+                ? 'smartnest'
+                : (snapshot.connectionMode ??
+                  (nextManualOverride ? 'demo' : 'smartnest')),
+            telemetry:
+              options?.disconnectHardware === false
+                ? curr.telemetry
+                : { ...INITIAL_TELEMETRY },
+            currentAmps:
+              options?.disconnectHardware === false ? curr.currentAmps : null,
+            powerWatts:
+              options?.disconnectHardware === false ? curr.powerWatts : null,
+            temperatureC:
+              options?.disconnectHardware === false ? curr.temperatureC : null,
+            voltage:
+              options?.disconnectHardware === false ? curr.voltage : 220,
+            overcurrentCut:
+              options?.disconnectHardware === false
+                ? curr.overcurrentCut
+                : false,
+            safetyAlert:
+              options?.disconnectHardware === false ? curr.safetyAlert : 'OK',
             simulation: {
               ...DEFAULT_SIMULATION_CONFIG,
               ...snapshot.simulation,
+              latencyMs: 0,
               failNextCommand: false,
             },
-            isDemoMode: Boolean(snapshot.manualDemoOverride),
-            transportEnvironment: snapshot.manualDemoOverride
-              ? 'mock'
-              : 'hardware',
-            autoFallbackActive: false,
-            isProbingHardware: false,
-            connectionLifecycle: 'disconnected',
-            connectionDetail: null,
+            isDemoMode: nextIsDemoMode,
+            transportEnvironment: nextTransportEnv,
+            autoFallbackActive: nextAutoFallbackActive,
+            isProbingHardware:
+              options?.disconnectHardware === false
+                ? curr.isProbingHardware
+                : false,
+            connectionLifecycle: nextConnectionLifecycle,
+            connectionDetail:
+              options?.disconnectHardware === false
+                ? curr.connectionDetail
+                : null,
+            connectivity: nextConnectivity,
             lastSyncedAt: options?.syncTimestamp ?? new Date().toISOString(),
             masterCommandStatus: 'idle',
             masterError: null,
@@ -1382,18 +3716,26 @@ export const useDeviceStore = create<DeviceState>()(
     },
     {
       name: 'smartpower-device-v1',
-      version: 3,
+      version: 5,
       storage: createJSONStorage(() => persistentStorage),
-      migrate: (persistedState: unknown) => {
+      migrate: (persistedState: unknown, version: number) => {
         const prev = (persistedState ?? {}) as Partial<DeviceState>;
+        const devModeActive = Boolean(
+          usePreferencesStore.getState().developerMode
+        );
         const sanitizedOutlets = Array.isArray(prev.outlets)
           ? prev.outlets.map((o) => {
               const cleaned = (o.name ?? '').replace(/\s{2,}/g, ' ').trim();
+              const isConfigured =
+                o.isConfigured === false ? false : cleaned.length > 0;
               return {
                 ...o,
-                name: /^coffee\s+machein$/i.test(cleaned)
-                  ? 'Coffee Machine'
-                  : cleaned || o.name,
+                isConfigured,
+                name: isConfigured
+                  ? /^coffee\s+machein$/i.test(cleaned)
+                    ? 'Coffee Machine'
+                    : cleaned
+                  : '',
               };
             })
           : prev.outlets;
@@ -1402,18 +3744,41 @@ export const useDeviceStore = create<DeviceState>()(
               ...prev.deviceInfo,
               name: (prev.deviceInfo.name ?? '').replace(/\s{2,}/g, ' ').trim(),
               room: (prev.deviceInfo.room ?? '').replace(/\s{2,}/g, ' ').trim(),
+              firmwareVersion:
+                !devModeActive &&
+                /\(mock\)/i.test(prev.deviceInfo.firmwareVersion ?? '')
+                  ? DEFAULT_DEVICE_INFO.firmwareVersion
+                  : prev.deviceInfo.firmwareVersion,
+              transportMode:
+                !devModeActive && prev.deviceInfo.transportMode === 'local-mock'
+                  ? ('hardware-smartnest' as const)
+                  : prev.deviceInfo.transportMode,
             }
           : prev.deviceInfo;
+
+        const keepDemoFlags = version >= 5 && devModeActive;
         return {
           ...prev,
           deviceInfo: sanitizedDeviceInfo,
           outlets: sanitizedOutlets,
-          manualDemoOverride: prev.manualDemoOverride ?? false,
-          autoFallbackEnabled: prev.autoFallbackEnabled ?? true,
+          isDemoMode: keepDemoFlags ? Boolean(prev.isDemoMode) : false,
+          transportEnvironment: keepDemoFlags
+            ? (prev.transportEnvironment ?? 'hardware')
+            : ('hardware' as const),
+          manualDemoOverride: keepDemoFlags
+            ? (prev.manualDemoOverride ?? false)
+            : false,
+          autoFallbackEnabled: keepDemoFlags
+            ? (prev.autoFallbackEnabled ?? false)
+            : false,
+          connectionMode:
+            !keepDemoFlags && prev.connectionMode === 'demo'
+              ? ('smartnest' as const)
+              : (prev.connectionMode ?? 'smartnest'),
           simulation: {
             ...DEFAULT_SIMULATION_CONFIG,
-            ...(prev.simulation ?? {}),
-            latencyMs: 45,
+            ...(keepDemoFlags ? (prev.simulation ?? {}) : {}),
+            latencyMs: 0,
           },
         };
       },
@@ -1427,9 +3792,22 @@ export const useDeviceStore = create<DeviceState>()(
           commandStatus: 'idle' as CommandStatus,
           lastError: null,
         })),
+        savedHardwareOutletsBackup: state.savedHardwareOutletsBackup
+          ? cloneOutletsSnapshot(state.savedHardwareOutletsBackup)
+          : null,
         lastSyncedAt: state.lastSyncedAt,
         manualDemoOverride: state.manualDemoOverride,
         autoFallbackEnabled: state.autoFallbackEnabled,
+        pairedDeviceId: state.pairedDeviceId,
+        smartnestOutletDeviceIds: state.smartnestOutletDeviceIds,
+        connectionMode: state.connectionMode,
+        telemetry: state.telemetry,
+        currentAmps: state.currentAmps,
+        powerWatts: state.powerWatts,
+        temperatureC: state.temperatureC,
+        voltage: state.voltage,
+        overcurrentCut: state.overcurrentCut,
+        safetyAlert: state.safetyAlert,
         simulation: {
           ...state.simulation,
           failNextCommand: false,
@@ -1437,6 +3815,45 @@ export const useDeviceStore = create<DeviceState>()(
       }),
       onRehydrateStorage: () => (state) => {
         state?.setHasHydrated(true);
+      },
+      merge: (persistedState, currentState) => {
+        const persisted = (persistedState ?? {}) as Partial<DeviceState>;
+        const liveRepoStates = deviceRepository.getLastKnownChannelStates();
+        const hasLiveTruth =
+          currentState.hasLiveHardwareTruth ||
+          deviceRepository.hasReceivedLiveHardwareState() ||
+          Object.keys(liveRepoStates).length > 0;
+
+        if (!hasLiveTruth || !Array.isArray(persisted.outlets)) {
+          return {
+            ...currentState,
+            ...persisted,
+          };
+        }
+
+        const mergedOutlets = persisted.outlets.map((po) => {
+          const liveCurr = currentState.outlets.find((co) => co.id === po.id);
+          const repoVal = liveRepoStates[po.channelNumber];
+          return {
+            ...po,
+            isOn:
+              repoVal !== undefined
+                ? repoVal
+                : liveCurr
+                  ? liveCurr.isOn
+                  : po.isOn,
+          };
+        });
+
+        return {
+          ...currentState,
+          ...persisted,
+          outlets: mergedOutlets,
+          hasLiveHardwareTruth: true,
+          hardwareSyncedAt:
+            currentState.hardwareSyncedAt ??
+            deviceRepository.getLastHardwareSyncedAt(),
+        };
       },
     }
   )

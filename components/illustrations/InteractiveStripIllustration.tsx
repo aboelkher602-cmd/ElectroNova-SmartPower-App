@@ -1,19 +1,6 @@
-import React, { memo } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
-import Animated, {
-  useAnimatedStyle,
-  useSharedValue,
-  withTiming,
-} from 'react-native-reanimated';
-import Svg, {
-  Circle,
-  Defs,
-  LinearGradient,
-  Path,
-  RadialGradient,
-  Rect,
-  Stop,
-} from 'react-native-svg';
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
@@ -24,13 +11,18 @@ import type {
   CommandStatus,
   ConnectivityState,
 } from '../../types';
-import { formatChannelCode, localizeDefaultLabel } from '../../utils/format';
-import { Typography } from '../ui/Typography';
+import {
+  getOutletDisplayName,
+  isOutletConfigured,
+  localizeDefaultLabel,
+} from '../../utils/format';
 import { DeviceIcon3D } from './DeviceIcon3D';
+import { Typography } from '../ui/Typography';
 
 export interface StripSocketItem {
   id: string;
   channelNumber: 1 | 2 | 3 | 4;
+  isConfigured?: boolean;
   name: string;
   icon: ApplianceIconId;
   accentColor: AccentColorId;
@@ -45,7 +37,135 @@ export interface InteractiveStripIllustrationProps {
   onPressSocket?: (socket: StripSocketItem) => void;
 }
 
-const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
+const StaticChassisBackdrop = memo(function StaticChassisBackdrop({
+  isDark,
+}: {
+  isDark: boolean;
+}) {
+  return (
+    <>
+      <View style={styles.chassisBackdrop} pointerEvents="none">
+        <Svg
+          width="100%"
+          height="100%"
+          viewBox="0 0 360 160"
+          preserveAspectRatio="none"
+        >
+          <Defs>
+            <LinearGradient id="chassisBodyGrad" x1="0" y1="0" x2="0" y2="1">
+              <Stop offset="0%" stopColor={isDark ? '#0B1018' : '#F4F7FC'} />
+              <Stop offset="50%" stopColor={isDark ? '#0F1622' : '#EBF0F8'} />
+              <Stop offset="100%" stopColor={isDark ? '#0A0E15' : '#E2E9F4'} />
+            </LinearGradient>
+          </Defs>
+          <Rect
+            x="0"
+            y="0"
+            width="360"
+            height="160"
+            fill="url(#chassisBodyGrad)"
+          />
+        </Svg>
+      </View>
+
+      <View
+        style={[
+          styles.topBevel,
+          {
+            backgroundColor: isDark
+              ? 'rgba(255,255,255,0.09)'
+              : 'rgba(255,255,255,0.85)',
+          },
+        ]}
+        pointerEvents="none"
+      />
+    </>
+  );
+});
+
+const BusNodeUnit = memo(function BusNodeUnit({
+  active,
+  color,
+  isDark,
+  leftHalfActive,
+  rightHalfActive,
+  leftOpacity,
+  rightOpacity,
+  borderDefault,
+  borderSubtle,
+  ledOff,
+}: {
+  active: boolean;
+  color: string;
+  isDark: boolean;
+  leftHalfActive: boolean;
+  rightHalfActive: boolean;
+  leftOpacity: number;
+  rightOpacity: number;
+  borderDefault: string;
+  borderSubtle: string;
+  ledOff: string;
+}) {
+  const inactiveRail = isDark ? '#222834' : '#C9D3E3';
+
+  return (
+    <View style={styles.busNodeCol}>
+      <View style={styles.busSegmentRow}>
+        <View
+          style={[
+            styles.busSegmentHalf,
+            {
+              backgroundColor: leftHalfActive ? color : inactiveRail,
+              opacity: leftOpacity,
+            },
+          ]}
+        />
+        <View
+          style={[
+            styles.busSegmentHalf,
+            {
+              backgroundColor: rightHalfActive ? color : inactiveRail,
+              opacity: rightOpacity,
+            },
+          ]}
+        />
+      </View>
+
+      <View
+        style={[
+          styles.busNodeOuter,
+          {
+            backgroundColor: active
+              ? isDark
+                ? 'rgba(255,255,255,0.08)'
+                : 'rgba(255,255,255,0.75)'
+              : isDark
+                ? '#141820'
+                : '#DDE5F0',
+            borderColor: active ? color : borderDefault,
+          },
+        ]}
+      >
+        <View
+          style={[
+            styles.busNodeCore,
+            { backgroundColor: active ? color : ledOff },
+          ]}
+        />
+      </View>
+
+      <View
+        style={[
+          styles.busDropStem,
+          {
+            backgroundColor: active ? color : borderSubtle,
+            opacity: active ? 0.85 : 0.4,
+          },
+        ]}
+      />
+    </View>
+  );
+});
 
 export const InteractiveStripIllustration = memo(
   function InteractiveStripIllustration({
@@ -58,10 +178,69 @@ export const InteractiveStripIllustration = memo(
     const { t, isRTL, rowDirection } = useTranslation();
     const reduceMotion = useReducedMotion();
 
+    const socketsRef = useRef(sockets);
+    const onPressSocketRef = useRef(onPressSocket);
+    const [optimisticStates, setOptimisticStates] = useState<
+      Record<string, boolean>
+    >({});
+    const optimisticTimersRef = useRef<
+      Record<string, ReturnType<typeof setTimeout>>
+    >({});
+
+    useEffect(() => {
+      socketsRef.current = sockets;
+      onPressSocketRef.current = onPressSocket;
+    }, [sockets, onPressSocket]);
+
+    useEffect(() => {
+      const timers = optimisticTimersRef.current;
+      return () => {
+        for (const tId of Object.values(timers)) {
+          clearTimeout(tId);
+        }
+      };
+    }, []);
+
+    const handlePressById = useCallback((socketId: string) => {
+      const fn = onPressSocketRef.current;
+      if (!fn) return;
+      const match = socketsRef.current.find((s) => s.id === socketId);
+      if (match) {
+        const nextOptimistic = !match.isOn;
+        setOptimisticStates((prev) => ({
+          ...prev,
+          [socketId]: nextOptimistic,
+        }));
+        if (optimisticTimersRef.current[socketId]) {
+          clearTimeout(optimisticTimersRef.current[socketId]);
+        }
+        optimisticTimersRef.current[socketId] = setTimeout(() => {
+          delete optimisticTimersRef.current[socketId];
+          setOptimisticStates((prev) => {
+            if (!(socketId in prev)) return prev;
+            const next = { ...prev };
+            delete next[socketId];
+            return next;
+          });
+        }, 180);
+        fn(match);
+      }
+    }, []);
+
+    const resolveEffectiveIsOn = (socket: StripSocketItem): boolean => {
+      if (socket.commandStatus === 'error') {
+        return socket.isOn;
+      }
+      const opt = optimisticStates[socket.id];
+      if (opt !== undefined && socket.commandStatus !== 'pending') {
+        return opt;
+      }
+      return socket.isOn;
+    };
+
+    const interactive = Boolean(onPressSocket);
     const isOffline = connectivity === 'offline';
-    const activeCount = isOffline
-      ? 0
-      : sockets.filter((s) => s.isOn).length;
+    const activeCount = sockets.filter((s) => resolveEffectiveIsOn(s)).length;
     const anyActive = activeCount > 0;
 
     return (
@@ -69,78 +248,16 @@ export const InteractiveStripIllustration = memo(
         style={[
           styles.chassisOuter,
           {
-            backgroundColor: theme.isDark ? '#0B0D12' : '#E6ECF5',
-            borderColor: anyActive
-              ? theme.colors.borderStrong
+            backgroundColor: theme.isDark ? '#0B1018' : '#E6ECF5',
+            borderColor: theme.isDark
+              ? 'rgba(255,255,255,0.08)'
               : theme.colors.borderDefault,
             borderRadius: theme.radii.lg,
           },
         ]}
         accessibilityLabel={t('dashboard:header.interactiveStripLabel')}
       >
-        {/* Brushed Obsidian Aluminum Chassis Backdrop & Top Metallic Bevel */}
-        <View style={styles.chassisBackdrop} pointerEvents="none">
-          <Svg
-            width="100%"
-            height="100%"
-            viewBox="0 0 360 160"
-            preserveAspectRatio="none"
-          >
-            <Defs>
-              <LinearGradient id="chassisBodyGrad" x1="0" y1="0" x2="0" y2="1">
-                <Stop
-                  offset="0%"
-                  stopColor={theme.isDark ? '#171B24' : '#F4F7FC'}
-                />
-                <Stop
-                  offset="45%"
-                  stopColor={theme.isDark ? '#10131A' : '#EBF0F8'}
-                />
-                <Stop
-                  offset="100%"
-                  stopColor={theme.isDark ? '#090B0F' : '#DFE6F2'}
-                />
-              </LinearGradient>
-              <LinearGradient id="chassisAmbient" x1="0" y1="0" x2="1" y2="1">
-                <Stop
-                  offset="0%"
-                  stopColor={anyActive ? theme.colors.accent : '#181B22'}
-                  stopOpacity={
-                    anyActive ? (theme.isDark ? '0.18' : '0.09') : '0'
-                  }
-                />
-                <Stop offset="100%" stopColor="#06070A" stopOpacity="0" />
-              </LinearGradient>
-            </Defs>
-            <Rect
-              x="0"
-              y="0"
-              width="360"
-              height="160"
-              fill="url(#chassisBodyGrad)"
-            />
-            <Rect
-              x="0"
-              y="0"
-              width="360"
-              height="160"
-              fill="url(#chassisAmbient)"
-            />
-          </Svg>
-        </View>
-
-        {/* Crisp Top Metallic Bevel Highlight */}
-        <View
-          style={[
-            styles.topBevel,
-            {
-              backgroundColor: theme.isDark
-                ? 'rgba(255,255,255,0.13)'
-                : 'rgba(255,255,255,0.85)',
-            },
-          ]}
-          pointerEvents="none"
-        />
+        <StaticChassisBackdrop isDark={theme.isDark} />
 
         {/* Corner Machined Screw / Hardware Detail & Side Power Inlet */}
         <View
@@ -151,9 +268,10 @@ export const InteractiveStripIllustration = memo(
             style={[
               styles.inletCollar,
               {
-                flexDirection: rowDirection,
-                backgroundColor: theme.isDark ? '#1A1F29' : '#D5DFEE',
-                borderColor: theme.colors.borderSubtle,
+                backgroundColor: theme.isDark ? '#121926' : '#D5DFEE',
+                borderColor: theme.isDark
+                  ? 'rgba(255,255,255,0.08)'
+                  : theme.colors.borderSubtle,
               },
             ]}
           >
@@ -169,13 +287,15 @@ export const InteractiveStripIllustration = memo(
                 },
               ]}
             />
-            <Typography
-              variant="mono"
-              tone="tertiary"
-              style={styles.inletLabel}
+            <Text
+              allowFontScaling={false}
+              style={[
+                styles.inletLabel,
+                { color: theme.colors.textTertiary },
+              ]}
             >
               PWR BUS · 4CH
-            </Typography>
+            </Text>
           </View>
           <View style={styles.screwDots}>
             <View
@@ -191,96 +311,64 @@ export const InteractiveStripIllustration = memo(
         <View style={styles.busTrack}>
           <View style={[styles.busNodesRow, { flexDirection: rowDirection }]}>
             {sockets.map((socket, index) => {
-              const active = !isOffline && socket.isOn;
+              const active = resolveEffectiveIsOn(socket);
               const col = resolveAccentColor(socket.accentColor, theme.mode).color;
               const isStartEdge = index === 0;
               const isEndEdge = index === sockets.length - 1;
               const leftHalfActive = isRTL ? !isEndEdge && active : !isStartEdge && active;
               const rightHalfActive = isRTL ? !isStartEdge && active : !isEndEdge && active;
+              const leftOpacity =
+                isStartEdge && !isRTL
+                  ? 0
+                  : isEndEdge && isRTL
+                    ? 0
+                    : active
+                      ? 0.85
+                      : 0.55;
+              const rightOpacity =
+                isEndEdge && !isRTL
+                  ? 0
+                  : isStartEdge && isRTL
+                    ? 0
+                    : active
+                      ? 0.85
+                      : 0.55;
 
               return (
-                <View key={socket.id} style={styles.busNodeCol}>
-                  {/* Per-channel horizontal bus segments */}
-                  <View style={styles.busSegmentRow}>
-                    <View
-                      style={[
-                        styles.busSegmentHalf,
-                        {
-                          backgroundColor: leftHalfActive
-                            ? col
-                            : theme.isDark
-                              ? '#222834'
-                              : '#C9D3E3',
-                          opacity: isStartEdge && !isRTL ? 0 : isEndEdge && isRTL ? 0 : active ? 0.85 : 0.55,
-                        },
-                      ]}
-                    />
-                    <View
-                      style={[
-                        styles.busSegmentHalf,
-                        {
-                          backgroundColor: rightHalfActive
-                            ? col
-                            : theme.isDark
-                              ? '#222834'
-                              : '#C9D3E3',
-                          opacity: isEndEdge && !isRTL ? 0 : isStartEdge && isRTL ? 0 : active ? 0.85 : 0.55,
-                        },
-                      ]}
-                    />
-                  </View>
-
-                  {/* Glowing Junction Node */}
-                  <View
-                    style={[
-                      styles.busNodeOuter,
-                      {
-                        backgroundColor: active
-                          ? theme.isDark
-                            ? 'rgba(255,255,255,0.08)'
-                            : 'rgba(255,255,255,0.75)'
-                          : theme.isDark
-                            ? '#141820'
-                            : '#DDE5F0',
-                        borderColor: active ? col : theme.colors.borderDefault,
-                      },
-                    ]}
-                  >
-                    <View
-                      style={[
-                        styles.busNodeCore,
-                        {
-                          backgroundColor: active ? col : theme.colors.ledOff,
-                        },
-                      ]}
-                    />
-                  </View>
-
-                  {/* Drop stem feeding into socket well */}
-                  <View
-                    style={[
-                      styles.busDropStem,
-                      {
-                        backgroundColor: active ? col : theme.colors.borderSubtle,
-                        opacity: active ? 0.85 : 0.4,
-                      },
-                    ]}
-                  />
-                </View>
+                <BusNodeUnit
+                  key={socket.id}
+                  active={active}
+                  color={col}
+                  isDark={theme.isDark}
+                  leftHalfActive={leftHalfActive}
+                  rightHalfActive={rightHalfActive}
+                  leftOpacity={leftOpacity}
+                  rightOpacity={rightOpacity}
+                  borderDefault={theme.colors.borderDefault}
+                  borderSubtle={theme.colors.borderSubtle}
+                  ledOff={theme.colors.ledOff}
+                />
               );
             })}
           </View>
         </View>
 
-        {/* Four Recessed Hardware Socket Wells */}
+        {/* Four Recessed Hardware Socket Wells (Memoized per-slot with primitive props) */}
         <View style={[styles.socketsRow, { flexDirection: rowDirection }]}>
           {sockets.map((socket) => (
             <SocketReceptacleUnit
               key={socket.id}
-              socket={socket}
-              isOffline={isOffline}
+              id={socket.id}
+              channelNumber={socket.channelNumber}
+              name={socket.name}
+              isConfigured={isOutletConfigured(socket)}
+              icon={socket.icon}
+              accentColor={socket.accentColor}
+              isOn={resolveEffectiveIsOn(socket)}
+              commandStatus={socket.commandStatus}
               reduceMotion={reduceMotion}
-              onPress={onPressSocket ? () => onPressSocket(socket) : undefined}
+              interactive={interactive}
+              onPressById={handlePressById}
             />
           ))}
         </View>
@@ -302,27 +390,39 @@ export const InteractiveStripIllustration = memo(
   }
 );
 
-const SocketReceptacleUnit = memo(function SocketReceptacleUnit({
-  socket,
-  isOffline,
-  reduceMotion,
-  onPress,
-}: {
-  socket: StripSocketItem;
-  isOffline: boolean;
+interface SocketReceptacleUnitProps {
+  id: string;
+  channelNumber: 1 | 2 | 3 | 4;
+  name: string;
+  isConfigured: boolean;
+  icon: ApplianceIconId;
+  accentColor: AccentColorId;
+  isOn: boolean;
+  commandStatus?: CommandStatus;
   reduceMotion: boolean;
-  onPress?: () => void;
-}) {
+  interactive: boolean;
+  onPressById: (id: string) => void;
+}
+
+const SocketReceptacleUnit = memo(function SocketReceptacleUnit({
+  id,
+  channelNumber,
+  name,
+  isConfigured,
+  icon,
+  accentColor,
+  isOn,
+  commandStatus,
+  reduceMotion,
+  interactive,
+  onPressById,
+}: SocketReceptacleUnitProps) {
   const theme = useTheme();
-  const accent = resolveAccentColor(socket.accentColor, theme.mode);
-  const scale = useSharedValue(1);
+  const { t } = useTranslation();
+  const accent = resolveAccentColor(accentColor, theme.mode);
 
-  const isError = socket.commandStatus === 'error';
-  const isEnergized = !isOffline && socket.isOn;
-
-  const cardStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: scale.value }],
-  }));
+  const isError = commandStatus === 'error';
+  const isEnergized = isOn;
 
   const ringColor = isError
     ? theme.colors.statusError
@@ -336,34 +436,37 @@ const SocketReceptacleUnit = memo(function SocketReceptacleUnit({
       ? accent.color
       : theme.colors.ledOff;
 
-  const ledGlowId = `stripLedGlow_${socket.channelNumber}`;
+  const displayLabel = isConfigured
+    ? localizeDefaultLabel(name)
+    : t('common:defaults.addDeviceHint');
+  const accessibilityLabel = getOutletDisplayName({
+    channelNumber,
+    name,
+    isConfigured,
+  });
+
+  const handlePress = useCallback(() => {
+    if (!interactive) return;
+    onPressById(id);
+  }, [interactive, onPressById, id]);
 
   return (
-    <AnimatedPressable
-      onPress={onPress}
-      disabled={!onPress}
+    <Pressable
+      onPress={interactive ? handlePress : undefined}
+      disabled={!interactive}
+      unstable_pressDelay={0}
       accessibilityRole="switch"
-      accessibilityState={{ checked: socket.isOn }}
-      accessibilityLabel={`${formatChannelCode(socket.channelNumber)} ${localizeDefaultLabel(socket.name)}`}
-      onPressIn={() => {
-        if (onPress && !reduceMotion) {
-          scale.value = withTiming(0.93, { duration: 75 });
-        }
-      }}
-      onPressOut={() => {
-        if (!reduceMotion) {
-          scale.value = withTiming(1, { duration: 95 });
-        }
-      }}
-      style={[
+      accessibilityState={{ checked: isOn }}
+      accessibilityLabel={accessibilityLabel}
+      style={({ pressed }) => [
         styles.socketCard,
         {
           backgroundColor: isEnergized
             ? theme.isDark
-              ? '#161A23'
+              ? '#161B26'
               : '#FFFFFF'
             : theme.isDark
-              ? '#0E1117'
+              ? '#0E121A'
               : '#E9EEF6',
           borderColor: ringColor,
           borderTopColor: isEnergized
@@ -371,28 +474,19 @@ const SocketReceptacleUnit = memo(function SocketReceptacleUnit({
             : theme.isDark
               ? 'rgba(255,255,255,0.12)'
               : 'rgba(255,255,255,0.8)',
+          transform: [
+            { scale: pressed && interactive && !reduceMotion ? 0.96 : 1 },
+          ],
         },
-        cardStyle,
       ]}
     >
-      {/* LED Status Indicator Pill with Soft Radial Halo */}
+      {/* Lightweight Pure-Native LED Indicator Pill & Glow */}
       <View style={styles.ledStage}>
         {isEnergized || isError ? (
-          <View style={styles.ledHaloSvg} pointerEvents="none">
-            <Svg width="44" height="16" viewBox="0 0 44 16">
-              <Defs>
-                <RadialGradient id={ledGlowId} cx="50%" cy="50%" r="50%">
-                  <Stop
-                    offset="0%"
-                    stopColor={ledColor}
-                    stopOpacity="0.65"
-                  />
-                  <Stop offset="100%" stopColor={ledColor} stopOpacity="0" />
-                </RadialGradient>
-              </Defs>
-              <Rect x="0" y="0" width="44" height="16" fill={`url(#${ledGlowId})`} />
-            </Svg>
-          </View>
+          <View
+            pointerEvents="none"
+            style={[styles.ledHaloNative, { backgroundColor: ledColor }]}
+          />
         ) : null}
         <View
           style={[
@@ -404,7 +498,7 @@ const SocketReceptacleUnit = memo(function SocketReceptacleUnit({
         />
       </View>
 
-      {/* Recessed Socket Well with Subtle 3-Pin Etching & 3D Device Icon */}
+      {/* Recessed Socket Well + Memoized 3D Hardware Icon */}
       <View
         style={[
           styles.recessedWell,
@@ -414,7 +508,7 @@ const SocketReceptacleUnit = memo(function SocketReceptacleUnit({
                 ? '#0C0F15'
                 : '#F3F7FD'
               : theme.isDark
-                ? '#090B0F'
+                ? '#090C12'
                 : '#DFE6F2',
             borderColor: isEnergized
               ? accent.color
@@ -424,50 +518,12 @@ const SocketReceptacleUnit = memo(function SocketReceptacleUnit({
           },
         ]}
       >
-        {/* Subtle recessed socket blade slots in background */}
-        <View style={styles.socketPinOverlay} pointerEvents="none">
-          <Svg width="48" height="48" viewBox="0 0 48 48">
-            <Circle
-              cx="24"
-              cy="24"
-              r="20"
-              stroke={isEnergized ? accent.color : '#64748B'}
-              strokeOpacity={isEnergized ? 0.22 : 0.12}
-              strokeWidth="1"
-              fill="none"
-            />
-            <Rect
-              x="16"
-              y="17"
-              width="2.4"
-              height="6"
-              rx="1.2"
-              fill={isEnergized ? accent.color : '#64748B'}
-              opacity={isEnergized ? 0.14 : 0.08}
-            />
-            <Rect
-              x="29.6"
-              y="17"
-              width="2.4"
-              height="6"
-              rx="1.2"
-              fill={isEnergized ? accent.color : '#64748B'}
-              opacity={isEnergized ? 0.14 : 0.08}
-            />
-            <Path
-              d="M21.8 29.5 a2.2 2.2 0 0 1 4.4 0 v2.2 h-4.4 z"
-              fill={isEnergized ? accent.color : '#64748B'}
-              opacity={isEnergized ? 0.14 : 0.08}
-            />
-          </Svg>
-        </View>
-
         <DeviceIcon3D
-          name={socket.icon}
+          name={icon}
           size={30}
           isOn={isEnergized}
           accentColor={accent.color}
-          instanceId={`strip_${socket.channelNumber}`}
+          instanceId={`strip_${channelNumber}`}
         />
       </View>
 
@@ -475,20 +531,32 @@ const SocketReceptacleUnit = memo(function SocketReceptacleUnit({
         variant="mono"
         color={isEnergized ? accent.color : theme.colors.textTertiary}
         align="center"
+        numberOfLines={1}
+        adjustsFontSizeToFit
+        minimumFontScale={0.8}
+        allowFontScaling={false}
         style={styles.chCode}
       >
-        0{socket.channelNumber}
+        {`CH ${channelNumber}`}
       </Typography>
-      <Typography
-        variant="caption"
-        tone={isEnergized ? 'primary' : 'secondary'}
-        align="center"
+      <Text
+        allowFontScaling={false}
         numberOfLines={2}
-        style={styles.socketName}
+        style={[
+          styles.socketName,
+          {
+            color: isEnergized
+              ? theme.colors.textPrimary
+              : theme.colors.textSecondary,
+            ...(Platform.OS === 'android'
+              ? { fontWeight: '500' as const }
+              : { fontFamily: 'IBMPlexSansArabic_500Medium' }),
+          },
+        ]}
       >
-        {localizeDefaultLabel(socket.name)}
-      </Typography>
-    </AnimatedPressable>
+        {displayLabel}
+      </Text>
+    </Pressable>
   );
 });
 
@@ -522,10 +590,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 2,
   },
   inletCollar: {
+    flexShrink: 0,
+    flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
     borderRadius: 999,
     borderWidth: 1,
   },
@@ -535,9 +605,12 @@ const styles = StyleSheet.create({
     borderRadius: 3,
   },
   inletLabel: {
-    fontSize: 9,
-    lineHeight: 12,
-    letterSpacing: 0.6,
+    flexShrink: 0,
+    fontSize: 9.5,
+    lineHeight: 14,
+    letterSpacing: 0,
+    writingDirection: 'ltr',
+    paddingHorizontal: 2,
   },
   screwDots: {
     flexDirection: 'row',
@@ -616,12 +689,12 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     position: 'relative',
   },
-  ledHaloSvg: {
+  ledHaloNative: {
     position: 'absolute',
-    width: 44,
-    height: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
+    width: 34,
+    height: 10,
+    borderRadius: 999,
+    opacity: 0.26,
   },
   ledPill: {
     width: 22,
@@ -635,23 +708,20 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    position: 'relative',
-  },
-  socketPinOverlay: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   chCode: {
-    fontSize: 9.5,
+    width: '100%',
+    fontSize: 10,
+    lineHeight: 14,
+    letterSpacing: 0.2,
+    writingDirection: 'ltr',
+    textAlign: 'center',
   },
   socketName: {
     fontSize: 10.5,
+    lineHeight: 14,
     width: '100%',
+    textAlign: 'center',
   },
   hintFooter: {
     marginTop: 8,

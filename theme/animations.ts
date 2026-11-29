@@ -1,22 +1,22 @@
 export const animations = {
-  /** Crisp physical switch detent spring */
+  /** Crisp physical switch detent spring (snappy instant response) */
   springTactile: {
     damping: 18,
-    stiffness: 340,
-    mass: 0.75,
+    stiffness: 260,
+    mass: 0.6,
   },
   /** Smooth structural transition (sheets, state shifts) */
   springSmooth: {
-    damping: 24,
-    stiffness: 220,
-    mass: 0.9,
+    damping: 22,
+    stiffness: 240,
+    mass: 0.75,
   },
   /** Standard timing durations in milliseconds */
   duration: {
-    instant: 90,
-    fast: 160,
-    normal: 240,
-    slow: 380,
+    instant: 80,
+    fast: 140,
+    normal: 220,
+    slow: 340,
     pulse: 1200,
   },
   /** Tactile scale factors */

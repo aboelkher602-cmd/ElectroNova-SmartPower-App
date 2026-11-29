@@ -1,16 +1,23 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Check,
   Edit3,
+  LockOpen,
+  Minus,
+  Plus,
   Power,
   RotateCcw,
   Shield,
   Wifi,
+  Zap,
 } from 'lucide-react-native';
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
   StyleSheet,
   View,
@@ -20,9 +27,9 @@ import Animated, {
   useSharedValue,
   withSpring,
 } from 'react-native-reanimated';
+import Svg, { Circle, Defs, RadialGradient, Rect, Stop } from 'react-native-svg';
 import { ApplianceIcon } from '../../components/device/ApplianceIcon';
 import { OutletEditorSheet } from '../../components/device/OutletEditorSheet';
-import { OutletSocketIllustration } from '../../components/illustrations/OutletSocketIllustration';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
@@ -33,19 +40,34 @@ import { StatusBanner } from '../../components/ui/StatusBanner';
 import { Surface } from '../../components/ui/Surface';
 import { Switch } from '../../components/ui/Switch';
 import { Typography } from '../../components/ui/Typography';
-import { useDeviceController } from '../../hooks/useDeviceController';
+import { useHaptics } from '../../hooks/useHaptics';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
-import { useDeviceStore } from '../../store/useDeviceStore';
-import { resolveAccentColor } from '../../theme';
+import {
+  calculatePortPowerWatts,
+  clampPortLimitAmps,
+  PORT_MAX_LIMIT_AMPS,
+  PORT_MIN_LIMIT_AMPS,
+  resolvePortLoadBarStatus,
+} from '../../services/dailyEnergyService';
+import {
+  formatOvercurrentTripWarning,
+  THERMAL_CUTOUT_WARNING_AR,
+  useDeviceStore,
+} from '../../store/useDeviceStore';
+import { usePreferencesStore } from '../../store/usePreferencesStore';
 import type { OutletSettings } from '../../types';
 import {
   formatChannelCode,
   formatRelativeTime,
   formatTimeStamp,
+  getOutletDisplayName,
+  getOutletShortName,
+  isOutletConfigured,
   localizeDefaultLabel,
 } from '../../utils/format';
+import { safeTriggerAction } from '../../utils/safeNavigate';
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 
@@ -53,17 +75,92 @@ export default function OutletDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const theme = useTheme();
-  const { t, isRTL, rowDirection } = useTranslation();
+  const haptics = useHaptics();
+  const { t, isRTL, rowDirection, alignStart } = useTranslation();
   const reduceMotion = useReducedMotion();
-  const controller = useDeviceController();
+
+  const outlet = useDeviceStore(
+    useCallback((s) => s.outlets.find((o) => o.id === id), [id])
+  );
+  const portIndex = (((outlet?.channelNumber ?? 1) - 1) & 3) as 0 | 1 | 2 | 3;
+  const portTelemetry = useDeviceStore(
+    useCallback((s) => s.ports[portIndex], [portIndex])
+  );
+  const storePortLimit = useDeviceStore(
+    useCallback((s) => s.portLimits[portIndex], [portIndex])
+  );
+  const deviceName = useDeviceStore((s) => s.deviceInfo.name);
+  const deviceSerialNumber = useDeviceStore((s) => s.deviceInfo.serialNumber);
+  const deviceTransportMode = useDeviceStore((s) => s.deviceInfo.transportMode);
+  const connectivity = useDeviceStore((s) => s.connectivity);
+  const voltage = useDeviceStore((s) => s.voltage);
+  const telemetryVoltage = useDeviceStore((s) => s.telemetry.voltage);
+  const sensorsReady = useDeviceStore((s) => s.sensorsReady);
+  const sensorFault = useDeviceStore((s) => s.sensorFault);
+  const thermalCut = useDeviceStore((s) => s.thermalCut);
+  const thermalCooldownSec = useDeviceStore((s) => s.thermalCooldownSec);
+  const temperatureC = useDeviceStore((s) => s.temperatureC);
+  const toggleOutletAction = useDeviceStore((s) => s.toggleOutlet);
+  const setPortCurrentLimit = useDeviceStore((s) => s.setPortCurrentLimit);
+  const unlockTrippedPort = useDeviceStore((s) => s.unlockTrippedPort);
   const updateOutletSettings = useDeviceStore((s) => s.updateOutletSettings);
+
+  const confirmIndividualOff = usePreferencesStore(
+    (s) => s.confirmations.confirmIndividualOff
+  );
+  const developerMode = usePreferencesStore((s) => s.developerMode);
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [confirmOffOpen, setConfirmOffOpen] = useState(false);
+  const [secondarySectionsReady, setSecondarySectionsReady] = useState(false);
   const dialScale = useSharedValue(1);
 
-  const outlet = controller.outlets.find((o) => o.id === id);
   const BackArrowIcon = isRTL ? ArrowRight : ArrowLeft;
+  const portMaxAmps = portTelemetry?.maxA ?? storePortLimit ?? 10.0;
+
+  const [draftLimitOverride, setDraftLimitOverride] = useState<number | null>(
+    null
+  );
+  const draftLimitAmps = draftLimitOverride ?? portMaxAmps;
+  const [limitSavedSuccess, setLimitSavedSuccess] = useState(false);
+  const saveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const rafId = requestAnimationFrame(() => {
+      timerId = setTimeout(() => {
+        setSecondarySectionsReady(true);
+      }, 0);
+    });
+    return () => {
+      cancelAnimationFrame(rafId);
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+      if (saveDebounceRef.current) {
+        clearTimeout(saveDebounceRef.current);
+      }
+    };
+  }, []);
+
+  const executeToggleOutlet = useCallback(
+    async (outletId: string, explicitTarget?: boolean) => {
+      const targetOutlet = useDeviceStore
+        .getState()
+        .outlets.find((o) => o.id === outletId);
+      const nextState =
+        explicitTarget !== undefined
+          ? explicitTarget
+          : !(targetOutlet?.isOn ?? false);
+      void haptics.triggerToggle(nextState);
+      const result = await toggleOutletAction(outletId, nextState);
+      if (!result.ok && result.errorCode !== 'CONFLICT') {
+        void haptics.triggerError();
+      }
+      return result;
+    },
+    [haptics, toggleOutletAction]
+  );
 
   const dialAnimStyle = useAnimatedStyle(() => ({
     transform: [{ scale: dialScale.value }],
@@ -75,6 +172,7 @@ export default function OutletDetailScreen() {
         <View style={[styles.topBar, { flexDirection: rowDirection }]}>
           <Pressable
             onPress={() => router.back()}
+            unstable_pressDelay={0}
             style={[
               styles.navBtn,
               {
@@ -101,20 +199,95 @@ export default function OutletDetailScreen() {
     );
   }
 
-  const accent = resolveAccentColor(outlet.accentColor, theme.mode);
+  const configured = isOutletConfigured(outlet);
+  const portAmps = portTelemetry?.a ?? 0;
+  const displayVoltage = voltage ?? telemetryVoltage ?? 220;
+  const portWatts = calculatePortPowerWatts(
+    portAmps,
+    displayVoltage,
+    portTelemetry?.w
+  );
+  const portKwh = portTelemetry?.kwh ?? 0;
+  const isTripped = Boolean(portTelemetry?.tripped);
+  const hasPortSensorFault =
+    sensorFault || (portTelemetry ? !portTelemetry.sensorOk : false);
+  const canShowLivePortMetrics = sensorsReady && !hasPortSensorFault;
+  const loadBar = resolvePortLoadBarStatus(portAmps, draftLimitAmps);
+  const barFillPct =
+    canShowLivePortMetrics && portAmps > 0 ? loadBar.percentage : 0;
+
+  // Independent semantic load colors (Emerald safe <70%, Amber warn 70-89%, Rose overload >=90%)
+  const loadBarColor =
+    loadBar.tone === 'red' || isTripped
+      ? '#EF4444'
+      : loadBar.tone === 'amber'
+        ? '#F59E0B'
+        : '#10B981';
+
+  const isThermalActive =
+    thermalCut ||
+    thermalCooldownSec > 0 ||
+    (temperatureC !== null && temperatureC > 65.0);
+
   const isPending = outlet.commandStatus === 'pending';
   const isError = outlet.commandStatus === 'error';
-  const isOffline = controller.connectivity === 'offline';
-  const isEnergized = outlet.isOn && !isOffline;
-  const displayName = localizeDefaultLabel(outlet.name);
+  const isOffline = connectivity === 'offline';
+  const isEnergized = outlet.isOn && !isTripped;
+  const displayName = getOutletDisplayName(outlet);
+  const shortName = getOutletShortName(outlet);
 
   const handleActuate = () => {
-    if (controller.needsOutletOffConfirmation(outlet)) {
+    if (isTripped) {
+      void haptics.triggerLightImpact();
+      void unlockTrippedPort(portIndex);
+      return;
+    }
+    if (
+      outlet.isOn &&
+      (confirmIndividualOff || outlet.settings.confirmBeforeOff)
+    ) {
       setConfirmOffOpen(true);
       return;
     }
-    void controller.executeToggleOutlet(outlet.id);
+    void haptics.triggerLightImpact();
+    void executeToggleOutlet(outlet.id);
   };
+
+  const handleAdjustDraftLimit = (delta: number) => {
+    void haptics.triggerSelection();
+    setLimitSavedSuccess(false);
+    setDraftLimitOverride((prev) =>
+      clampPortLimitAmps((prev ?? portMaxAmps) + delta)
+    );
+  };
+
+  const handleSelectPresetLimit = (preset: number) => {
+    void haptics.triggerSelection();
+    setLimitSavedSuccess(false);
+    setDraftLimitOverride(clampPortLimitAmps(preset));
+  };
+
+  const handleSavePortLimit = () => {
+    if (saveDebounceRef.current) {
+      clearTimeout(saveDebounceRef.current);
+    }
+    const targetLimit = draftLimitAmps;
+    void haptics.triggerSuccess();
+    saveDebounceRef.current = setTimeout(() => {
+      void setPortCurrentLimit(portIndex, targetLimit);
+      setDraftLimitOverride(null);
+      setLimitSavedSuccess(true);
+    }, 140);
+  };
+
+  const hasUnsavedLimitChange = Math.abs(draftLimitAmps - portMaxAmps) >= 0.05;
+  const heroBacklightId = `detail3dGlow_${outlet.channelNumber}_${theme.accentId}`;
+  const activeHeroAccent = isTripped ? '#EF4444' : theme.accent;
+
+  const arcRadius = 64;
+  const arcCircumference = 2 * Math.PI * arcRadius;
+  const arcPct = canShowLivePortMetrics && portAmps > 0 ? loadBar.percentage : isEnergized ? 100 : 0;
+  const arcOffset = arcCircumference - (arcCircumference * arcPct) / 100;
 
   const restoreOptions: {
     value: OutletSettings['powerRestoreBehavior'];
@@ -136,10 +309,12 @@ export default function OutletDetailScreen() {
 
   return (
     <ScreenContainer>
-      {/* Navigation Bar */}
+      {/* Top Navigation Bar */}
       <View style={[styles.topBar, { flexDirection: rowDirection }]}>
         <Pressable
-          onPress={() => router.back()}
+          onPress={() => safeTriggerAction('nav:back', () => router.back(), 400)}
+          unstable_pressDelay={0}
+          hitSlop={8}
           accessibilityRole="button"
           accessibilityLabel={t('common:actions.back')}
           style={[
@@ -150,20 +325,35 @@ export default function OutletDetailScreen() {
             },
           ]}
         >
-          <BackArrowIcon size={18} color={theme.colors.textPrimary} />
+          <BackArrowIcon
+            size={18}
+            color={theme.colors.textPrimary}
+            strokeWidth={1.75}
+          />
         </Pressable>
 
         <View style={styles.topCenter}>
-          <Typography variant="mono" tone="secondary" align="center">
+          <Typography
+            variant="mono"
+            color={theme.accent}
+            align="center"
+          >
             {formatChannelCode(outlet.channelNumber)}
           </Typography>
-          <Typography variant="caption" tone="tertiary" align="center">
-            {localizeDefaultLabel(controller.deviceInfo.name)}
+          <Typography
+            variant="caption"
+            tone="tertiary"
+            numberOfLines={1}
+            align="center"
+          >
+            {localizeDefaultLabel(deviceName)}
           </Typography>
         </View>
 
         <Pressable
-          onPress={() => setEditorOpen(true)}
+          onPress={() => safeTriggerAction('modal:outletEditor', () => setEditorOpen(true))}
+          unstable_pressDelay={0}
+          hitSlop={8}
           accessibilityRole="button"
           accessibilityLabel={t('common:actions.edit')}
           style={[
@@ -174,7 +364,11 @@ export default function OutletDetailScreen() {
             },
           ]}
         >
-          <Edit3 size={16} color={theme.colors.textPrimary} />
+          <Edit3
+            size={16}
+            color={theme.colors.textPrimary}
+            strokeWidth={1.75}
+          />
         </Pressable>
       </View>
 
@@ -185,6 +379,64 @@ export default function OutletDetailScreen() {
           message={t('dashboard:outletDetails.offlineMsg')}
           style={styles.banner}
         />
+      ) : null}
+
+      {isThermalActive ? (
+        <StatusBanner
+          tone="error"
+          title="حماية الحرارة المرتفعة (\u2066> 65°C\u2069)"
+          message={
+            thermalCooldownSec > 0
+              ? `${THERMAL_CUTOUT_WARNING_AR} (فترة التبريد الإلزامية: ${thermalCooldownSec} ثوانٍ)`
+              : THERMAL_CUTOUT_WARNING_AR
+          }
+          style={styles.banner}
+        />
+      ) : null}
+
+      {/* Clear Trip-Recovery Card when Tripped */}
+      {isTripped ? (
+        <Surface
+          variant="default"
+          padding="md"
+          radius="lg"
+          style={[
+            styles.tripRecoveryCard,
+            {
+              borderColor: 'rgba(239, 68, 68, 0.55)',
+              backgroundColor: theme.colors.statusErrorMuted,
+            },
+          ]}
+        >
+          <View style={[styles.tripHeaderRow, { flexDirection: rowDirection }]}>
+            <AlertTriangle
+              size={18}
+              color={theme.colors.statusError}
+              strokeWidth={1.75}
+            />
+            <Typography
+              variant="subheadline"
+              color={theme.colors.statusError}
+              style={styles.flex1}
+            >
+              تم فصل المقبس لحماية التيار الزائد
+            </Typography>
+          </View>
+          <Typography variant="caption" color={theme.colors.textPrimary}>
+            {formatOvercurrentTripWarning(portMaxAmps)}
+          </Typography>
+          <Button
+            label="فك القفل وإعادة تفعيل المقبس"
+            variant="primary"
+            size="sm"
+            fullWidth
+            icon={<LockOpen size={14} color={theme.onAccent} strokeWidth={1.75} />}
+            onPress={() => {
+              void haptics.triggerLightImpact();
+              void unlockTrippedPort(portIndex);
+            }}
+          />
+        </Surface>
       ) : null}
 
       {isError && outlet.lastError ? (
@@ -198,82 +450,88 @@ export default function OutletDetailScreen() {
         />
       ) : null}
 
-      {/* Primary Machined Outlet Actuator Stage */}
+      {/* Flagship Smart-Plug 3D Appliance Showcase & Power Toggle Hero (100% reactive theme.accent) */}
       <Surface
         variant="default"
         padding="lg"
         radius="xl"
-        shadow
         style={[
           styles.heroCard,
           {
-            borderColor: isEnergized
-              ? accent.color
-              : theme.colors.borderDefault,
+            backgroundColor: theme.isDark
+              ? isEnergized
+                ? '#151923'
+                : '#121620'
+              : theme.colors.surface,
+            borderColor: isTripped
+              ? 'rgba(239, 68, 68, 0.55)'
+              : isEnergized
+                ? theme.accentBorder
+                : theme.colors.borderDefault,
+            borderTopColor: isTripped
+              ? 'rgba(239, 68, 68, 0.65)'
+              : isEnergized
+                ? theme.accentBorder
+                : theme.isDark
+                  ? 'rgba(255, 255, 255, 0.12)'
+                  : theme.colors.borderDefault,
           },
         ]}
       >
-        {/* Row 1: Status Badges & Appliance Icon */}
+        {/* Row 1: Status Badges */}
         <View style={[styles.heroTopRow, { flexDirection: rowDirection }]}>
           <View style={[styles.badgeRow, { flexDirection: rowDirection }]}>
             <Badge
               label={
-                isPending
-                  ? t('common:status.awaitingAck')
-                  : isOffline
-                    ? t('common:status.offline')
+                isTripped
+                  ? 'مفصول للحماية'
+                  : isPending
+                    ? t('common:status.awaitingAck')
                     : outlet.isOn
                       ? t('common:status.energized')
                       : t('common:status.standby')
               }
               tone={
-                isPending
-                  ? 'warning'
-                  : isOffline
-                    ? 'offline'
+                isTripped
+                  ? 'error'
+                  : isPending
+                    ? 'warning'
                     : outlet.isOn
                       ? 'online'
                       : 'neutral'
               }
               showDot
             />
-            <Badge
-              label={t(`common:categories.${outlet.category}`)}
-              tone="accent"
-            />
-          </View>
-
-          <View
-            style={[
-              styles.iconBadge,
-              {
-                backgroundColor: isEnergized
-                  ? accent.muted
-                  : theme.colors.surfaceRecessed,
-                borderColor: isEnergized
-                  ? accent.color
-                  : theme.colors.borderSubtle,
-              },
-            ]}
-          >
-            <ApplianceIcon
-              name={outlet.icon}
-              size={22}
-              color={isEnergized ? accent.color : theme.colors.textSecondary}
-            />
+            {configured ? (
+              <Badge
+                label={t(`common:categories.${outlet.category}`)}
+                tone="accent"
+              />
+            ) : (
+              <Pressable
+                unstable_pressDelay={0}
+                onPress={() => safeTriggerAction('modal:outletEditor', () => setEditorOpen(true))}
+              >
+                <Badge
+                  label={t('common:defaults.addDeviceHint')}
+                  tone="accent"
+                />
+              </Pressable>
+            )}
           </View>
         </View>
 
-        {/* Row 2: Full-Width Outlet Title (Wraps cleanly up to 2 lines) */}
-        <View style={styles.heroTitleBlock}>
+        {/* Row 2: Device Title & Last Transition */}
+        <View style={[styles.heroTitleBlock, { alignItems: alignStart }]}>
           <Typography
-            variant="display"
-            numberOfLines={2}
+            variant="sectionTitle"
+            numberOfLines={1}
+            align={isRTL ? 'right' : 'left'}
             style={styles.heroTitle}
           >
-            {displayName}
+            {configured ? shortName : displayName}
           </Typography>
-          <Typography variant="small" tone="secondary">
+          <Typography variant="caption" tone="secondary">
             {t('dashboard:outletDetails.lastTransition', {
               relative: formatRelativeTime(outlet.lastChangedAt),
               timestamp: formatTimeStamp(outlet.lastChangedAt),
@@ -281,279 +539,717 @@ export default function OutletDetailScreen() {
           </Typography>
         </View>
 
-        {/* Interactive Relay & 3-Pin Socket Circuit Schematic */}
-        <OutletSocketIllustration
-          channelNumber={outlet.channelNumber}
-          icon={outlet.icon}
-          accentColor={outlet.accentColor}
-          isOn={outlet.isOn}
-          isOffline={isOffline}
-          commandStatus={outlet.commandStatus}
-          onPressToggle={handleActuate}
-        />
+        {/* Centerpiece: 96px 3D Appliance Showcase with Reactive Radial Backlight + SVG Power Arc */}
+        <View style={styles.showcaseStage}>
+          <Pressable
+            unstable_pressDelay={0}
+            onPress={() => safeTriggerAction('modal:outletEditor', () => setEditorOpen(true))}
+            style={styles.hero3DContainer}
+          >
+            {isEnergized || isTripped ? (
+              <View style={styles.heroBacklight} pointerEvents="none">
+                <Svg
+                  width={164}
+                  height={164}
+                  viewBox="0 0 164 164"
+                  pointerEvents="none"
+                >
+                  <Defs>
+                    <RadialGradient
+                      id={heroBacklightId}
+                      cx="50%"
+                      cy="50%"
+                      r="50%"
+                    >
+                      <Stop
+                        offset="0%"
+                        stopColor={activeHeroAccent}
+                        stopOpacity="0.44"
+                      />
+                      <Stop
+                        offset="45%"
+                        stopColor={activeHeroAccent}
+                        stopOpacity="0.14"
+                      />
+                      <Stop
+                        offset="76%"
+                        stopColor={activeHeroAccent}
+                        stopOpacity="0"
+                      />
+                      <Stop
+                        offset="100%"
+                        stopColor={activeHeroAccent}
+                        stopOpacity="0"
+                      />
+                    </RadialGradient>
+                  </Defs>
+                  <Rect
+                    x="0"
+                    y="0"
+                    width="164"
+                    height="164"
+                    fill={`url(#${heroBacklightId})`}
+                  />
+                </Svg>
+              </View>
+            ) : null}
 
-        {/* Large Precision Rotary/Push Actuator */}
-        <View style={styles.dialStage}>
+            {/* Minimalist Reactive SVG Power Arc */}
+            <View style={styles.svgArcOverlay} pointerEvents="none">
+              <Svg
+                width={140}
+                height={140}
+                viewBox="0 0 140 140"
+                pointerEvents="none"
+              >
+                <Circle
+                  cx={70}
+                  cy={70}
+                  r={arcRadius}
+                  stroke={
+                    theme.isDark
+                      ? 'rgba(255, 255, 255, 0.05)'
+                      : theme.colors.borderSubtle
+                  }
+                  strokeWidth={2}
+                  fill="none"
+                />
+                {arcPct > 0 ? (
+                  <Circle
+                    cx={70}
+                    cy={70}
+                    r={arcRadius}
+                    stroke={activeHeroAccent}
+                    strokeOpacity={0.55}
+                    strokeWidth={2.5}
+                    strokeDasharray={`${arcCircumference} ${arcCircumference}`}
+                    strokeDashoffset={arcOffset}
+                    strokeLinecap="round"
+                    fill="none"
+                    rotation="-90"
+                    origin="70, 70"
+                  />
+                ) : null}
+              </Svg>
+            </View>
+
+            <View
+              style={
+                !isEnergized && !isTripped ? styles.dimmedHero3D : undefined
+              }
+            >
+              <ApplianceIcon
+                name={outlet.icon}
+                size={96}
+                isOn={isEnergized}
+                accentColor={activeHeroAccent}
+                instanceId={`detail3d_${outlet.channelNumber}_${theme.accentId}`}
+              />
+            </View>
+          </Pressable>
+
+          {/* Tactile Power Toggle Button driven by theme.accent */}
           <AnimatedPressable
             onPress={handleActuate}
-            disabled={isPending}
+            disabled={isPending || isThermalActive}
+            unstable_pressDelay={0}
             accessibilityRole="switch"
             accessibilityLabel={displayName}
             accessibilityState={{
               checked: outlet.isOn,
               busy: isPending,
+              disabled: isPending || isThermalActive,
             }}
             onPressIn={() => {
               if (!isPending && !reduceMotion) {
+                // eslint-disable-next-line react-hooks/immutability
                 dialScale.value = withSpring(
-                  0.95,
+                  0.94,
                   theme.animations.springTactile
                 );
               }
             }}
             onPressOut={() => {
               if (!reduceMotion) {
-                dialScale.value = withSpring(1, theme.animations.springTactile);
+                // eslint-disable-next-line react-hooks/immutability
+                dialScale.value = withSpring(
+                  1,
+                  theme.animations.springTactile
+                );
               }
             }}
             style={[
-              styles.dialOuterRing,
+              styles.heroPowerPill,
               {
-                backgroundColor: theme.colors.socketWell,
-                borderColor: isEnergized
-                  ? accent.color
-                  : theme.colors.borderStrong,
+                flexDirection: rowDirection,
+                backgroundColor: isPending
+                  ? theme.colors.statusPendingMuted
+                  : isTripped
+                    ? theme.colors.statusErrorMuted
+                    : isEnergized
+                      ? theme.accent
+                      : theme.colors.surfaceElevated,
+                borderColor: isPending
+                  ? theme.colors.statusPending
+                  : isTripped
+                    ? theme.colors.statusError
+                    : isEnergized
+                      ? theme.accentBorder
+                      : theme.colors.borderDefault,
+                opacity: isOffline && !isTripped ? 0.82 : 1,
               },
               dialAnimStyle,
             ]}
           >
-            <View
-              style={[
-                styles.dialInnerCap,
-                {
-                  backgroundColor: isPending
-                    ? theme.colors.statusPendingMuted
+            {isPending ? (
+              <ActivityIndicator
+                size="small"
+                color={theme.colors.statusPending}
+              />
+            ) : isTripped ? (
+              <LockOpen
+                size={18}
+                color={theme.colors.statusError}
+                strokeWidth={2}
+              />
+            ) : (
+              <Power
+                size={19}
+                color={isEnergized ? theme.onAccent : theme.colors.textPrimary}
+                strokeWidth={2.2}
+              />
+            )}
+            <Typography
+              variant="subheadline"
+              color={
+                isPending
+                  ? theme.colors.statusPending
+                  : isTripped
+                    ? theme.colors.statusError
                     : isEnergized
-                      ? accent.color
-                      : theme.colors.surfaceElevated,
-                  borderColor: isPending
-                    ? theme.colors.statusPending
-                    : isEnergized
-                      ? accent.color
-                      : theme.colors.borderDefault,
-                },
-              ]}
+                      ? theme.onAccent
+                      : theme.colors.textPrimary
+              }
+              allowFontScaling={false}
             >
-              {isPending ? (
-                <ActivityIndicator
-                  size="large"
-                  color={theme.colors.statusPending}
-                />
-              ) : (
-                <Power
-                  size={34}
-                  color={
-                    isEnergized ? accent.onAccent : theme.colors.textPrimary
-                  }
-                  strokeWidth={2.2}
-                />
-              )}
-              <Typography
-                variant="mono"
-                color={
-                  isPending
-                    ? theme.colors.statusPending
-                    : isEnergized
-                      ? accent.onAccent
-                      : theme.colors.textSecondary
-                }
-                align="center"
-                style={styles.dialLabel}
-              >
-                {isPending
-                  ? t('dashboard:outletDetails.waitAck')
-                  : isOffline
-                    ? t('common:status.disconnected')
-                    : outlet.isOn
-                      ? t('dashboard:outletDetails.powerOn')
-                      : t('dashboard:outletDetails.standby')}
-              </Typography>
-            </View>
+              {isPending
+                ? t('dashboard:outletDetails.waitAck')
+                : isTripped
+                  ? 'فك القفل'
+                  : outlet.isOn
+                    ? 'إيقاف التشغيل'
+                    : 'تشغيل المقبس'}
+            </Typography>
           </AnimatedPressable>
         </View>
 
-        <View style={styles.heroFooter}>
-          <Typography variant="caption" tone="tertiary" align="center">
-            {isPending
-              ? t('dashboard:outletDetails.waitingHardwareHint')
-              : isOffline
-                ? t('dashboard:outletDetails.offlineMsg')
-                : outlet.isOn
-                  ? t('dashboard:outletDetails.tapToStandbyHint')
-                  : t('dashboard:outletDetails.tapToEnergizeHint')}
-          </Typography>
-        </View>
-      </Surface>
-
-      {/* Channel Protection & Safety Policies */}
-      <SectionHeader
-        title={t('dashboard:outletDetails.safetySectionTitle')}
-        subtitle={t('dashboard:outletDetails.safetySectionSub')}
-      />
-
-      <Surface variant="default" padding="md" radius="lg" style={styles.card}>
-        <View style={[styles.settingRow, { flexDirection: rowDirection }]}>
-          <View style={styles.settingText}>
-            <Typography variant="subheadline">
-              {t('dashboard:outletDetails.confirmBeforeOffTitle')}
-            </Typography>
-            <Typography variant="caption" tone="secondary">
-              {t('dashboard:outletDetails.confirmBeforeOffDesc')}
-            </Typography>
-          </View>
-          <Switch
-            value={outlet.settings.confirmBeforeOff}
-            onValueChange={(val) =>
-              updateOutletSettings(outlet.id, { confirmBeforeOff: val })
-            }
-            accentColor={accent.color}
-            accessibilityLabel={t(
-              'dashboard:outletDetails.confirmBeforeOffTitle'
-            )}
-          />
-        </View>
-
+        {/* 3-Column Live Metric Cards inside Hero (التيار A, القدرة W, استهلاك اليوم kWh) */}
         <View
           style={[
-            styles.divider,
-            { backgroundColor: theme.colors.borderSubtle },
+            styles.metricsTriadRow,
+            { flexDirection: isRTL ? 'row-reverse' : 'row' },
           ]}
-        />
-
-        <View style={[styles.settingRow, { flexDirection: rowDirection }]}>
-          <View style={styles.settingText}>
-            <View
-              style={[styles.titleWithIcon, { flexDirection: rowDirection }]}
-            >
-              <Shield size={14} color={accent.color} />
-              <Typography variant="subheadline">
-                {t('dashboard:outletDetails.protectMasterOffTitle')}
-              </Typography>
-            </View>
-            <Typography variant="caption" tone="secondary">
-              {t('dashboard:outletDetails.protectMasterOffDesc')}
-            </Typography>
-          </View>
-          <Switch
-            value={outlet.settings.protectedFromMasterOff}
-            onValueChange={(val) =>
-              updateOutletSettings(outlet.id, { protectedFromMasterOff: val })
-            }
-            accentColor={accent.color}
-            accessibilityLabel={t(
-              'dashboard:outletDetails.protectMasterOffTitle'
-            )}
-          />
-        </View>
-
-        <View
-          style={[
-            styles.divider,
-            { backgroundColor: theme.colors.borderSubtle },
-          ]}
-        />
-
-        <View style={styles.restoreBlock}>
-          <View style={[styles.restoreHeader, { flexDirection: rowDirection }]}>
-            <RotateCcw size={14} color={theme.colors.textSecondary} />
-            <Typography variant="subheadline">
-              {t('dashboard:outletDetails.restorePolicyTitle')}
-            </Typography>
-            <Badge label={t('common:status.preview')} tone="neutral" />
-          </View>
-          <Typography
-            variant="caption"
-            tone="secondary"
-            style={styles.restoreDesc}
+        >
+          <View
+            style={[
+              styles.metricBox,
+              {
+                backgroundColor: theme.colors.surfaceRecessed,
+                borderColor: theme.colors.borderSubtle,
+                alignItems: alignStart,
+              },
+            ]}
           >
-            {t('dashboard:outletDetails.restorePolicyDesc')}
-          </Typography>
-          <SegmentedControl
-            options={restoreOptions}
-            value={outlet.settings.powerRestoreBehavior}
-            onChange={(val) =>
-              updateOutletSettings(outlet.id, { powerRestoreBehavior: val })
-            }
-          />
-        </View>
-      </Surface>
+            <Typography variant="caption" tone="secondary" numberOfLines={1}>
+              التيار (A)
+            </Typography>
+            <Typography
+              variant="monoLarge"
+              color={
+                canShowLivePortMetrics
+                  ? loadBar.tone === 'red' || isTripped
+                    ? theme.colors.statusError
+                    : theme.colors.textPrimary
+                  : theme.colors.textTertiary
+              }
+              numberOfLines={1}
+              style={styles.ltrMetricValue}
+            >
+              {canShowLivePortMetrics
+                ? `\u2066${portAmps.toFixed(2)} A\u2069`
+                : '\u2066-- A\u2069'}
+            </Typography>
+          </View>
 
-      {/* Connection & Hardware Diagnostics */}
-      <SectionHeader
-        title={t('dashboard:outletDetails.diagnosticsTitle')}
-        subtitle={t('dashboard:outletDetails.diagnosticsSub')}
-      />
+          <View
+            style={[
+              styles.metricBox,
+              {
+                backgroundColor: theme.colors.surfaceRecessed,
+                borderColor: theme.colors.borderSubtle,
+                alignItems: alignStart,
+              },
+            ]}
+          >
+            <Typography variant="caption" tone="secondary" numberOfLines={1}>
+              القدرة (W)
+            </Typography>
+            <Typography
+              variant="monoLarge"
+              color={
+                canShowLivePortMetrics
+                  ? theme.colors.textPrimary
+                  : theme.colors.textTertiary
+              }
+              numberOfLines={1}
+              style={styles.ltrMetricValue}
+            >
+              {canShowLivePortMetrics
+                ? `\u2066${portWatts} W\u2069`
+                : '\u2066-- W\u2069'}
+            </Typography>
+          </View>
 
-      <Surface variant="recessed" padding="md" radius="lg" style={styles.card}>
-        <View style={[styles.diagRow, { flexDirection: rowDirection }]}>
-          <Typography variant="caption" tone="secondary">
-            {t('dashboard:outletDetails.hwChannelIndex')}
-          </Typography>
-          <Typography variant="mono">
-            {t('common:channel.relayIndex', { number: outlet.channelNumber })}
-          </Typography>
-        </View>
-        <View style={[styles.diagRow, { flexDirection: rowDirection }]}>
-          <Typography variant="caption" tone="secondary">
-            {t('dashboard:outletDetails.parentSerial')}
-          </Typography>
-          <Typography variant="mono">
-            {controller.deviceInfo.serialNumber}
-          </Typography>
-        </View>
-        <View style={[styles.diagRow, { flexDirection: rowDirection }]}>
-          <Typography variant="caption" tone="secondary">
-            {t('dashboard:outletDetails.transportLink')}
-          </Typography>
-          <View style={[styles.inlineIcon, { flexDirection: rowDirection }]}>
-            <Wifi size={12} color={theme.colors.accent} />
-            <Typography variant="mono" tone="accent">
-              {controller.deviceInfo.transportMode}
+          <View
+            style={[
+              styles.metricBox,
+              {
+                backgroundColor: theme.colors.surfaceRecessed,
+                borderColor: theme.colors.borderSubtle,
+                alignItems: alignStart,
+              },
+            ]}
+          >
+            <Typography variant="caption" tone="secondary" numberOfLines={1}>
+              استهلاك اليوم
+            </Typography>
+            <Typography
+              variant="monoLarge"
+              color={theme.accent}
+              numberOfLines={1}
+              style={styles.ltrMetricValue}
+            >
+              {`\u2066${portKwh.toFixed(2)} kWh\u2069`}
             </Typography>
           </View>
         </View>
-        <View style={[styles.diagRow, { flexDirection: rowDirection }]}>
-          <Typography variant="caption" tone="secondary">
-            {t('dashboard:outletDetails.networkEndpoint')}
-          </Typography>
-          <Typography variant="mono">
-            {controller.deviceInfo.networkName} ({controller.deviceInfo.ipAddress})
-          </Typography>
+
+        {/* 3px Dynamic Load Bar — Strictly 0% filled when sensors are inactive */}
+        <View style={styles.loadBarBlock}>
+          <View
+            style={[
+              styles.portLoadBarTrack,
+              {
+                backgroundColor: theme.isDark
+                  ? 'rgba(255, 255, 255, 0.07)'
+                  : theme.colors.borderSubtle,
+              },
+            ]}
+          >
+            {barFillPct > 0 ? (
+              <View
+                style={[
+                  styles.portLoadBarFill,
+                  {
+                    width: `${barFillPct}%`,
+                    backgroundColor: loadBarColor,
+                  },
+                ]}
+              />
+            ) : null}
+          </View>
+          <View
+            style={[
+              styles.loadBarCaptionRow,
+              { flexDirection: rowDirection },
+            ]}
+          >
+            <Typography variant="caption" tone="tertiary">
+              {!sensorsReady
+                ? 'الحساسات غير مفعّلة بعد'
+                : hasPortSensorFault
+                  ? 'عطل بحساس التيار'
+                  : `نسبة الحمل: ${Math.round(loadBar.percentage)}%`}
+            </Typography>
+            <Typography
+              variant="mono"
+              tone="secondary"
+              style={styles.tabularSmall}
+            >
+              {`الحد: \u2066${portMaxAmps.toFixed(1)} A\u2069`}
+            </Typography>
+          </View>
         </View>
       </Surface>
 
-      <ConfirmDialog
-        visible={confirmOffOpen}
-        title={t('dashboard:confirmDialogs.outletOffTitle', {
-          name: displayName,
-        })}
-        message={t('dashboard:outletDetails.confirmOffSimple', {
-          channel: formatChannelCode(outlet.channelNumber),
-        })}
-        confirmLabel={t('common:actions.turnOff')}
-        destructive
-        onCancel={() => setConfirmOffOpen(false)}
-        onConfirm={() => {
-          setConfirmOffOpen(false);
-          void controller.executeToggleOutlet(outlet.id, false);
-        }}
-      />
+      {/* Secondary below-the-fold controls deferred until navigation transition completes */}
+      {secondarySectionsReady ? (
+        <>
+          {/* Interactive Per-Port Amp Limit Selector (0.5A – 10.0A) driven by theme.accent */}
+          <SectionHeader
+            title="حد الفصل الآمن لتيار المقبس"
+            subtitle="يفصل هذا المقبس تلقائياً عند تجاوز الحد المحدد (0.5 – 10.0 أمبير)"
+          />
 
-      <OutletEditorSheet
-        outlet={outlet}
-        visible={editorOpen}
-        onClose={() => setEditorOpen(false)}
-      />
+          <Surface variant="default" padding="md" radius="lg" style={styles.card}>
+            <View style={[styles.limitTopHeader, { flexDirection: rowDirection }]}>
+              <View
+                style={[
+                  styles.limitTitleWithIcon,
+                  { flexDirection: rowDirection },
+                ]}
+              >
+                <Zap
+                  size={16}
+                  color={theme.accent}
+                  strokeWidth={1.75}
+                />
+                <Typography variant="subheadline">
+                  حد التيار المسموح للمقبس
+                </Typography>
+              </View>
+              <View
+                style={[
+                  styles.limitValuePill,
+                  {
+                    backgroundColor: theme.colors.surfaceElevated,
+                    borderColor: hasUnsavedLimitChange
+                      ? theme.accent
+                      : theme.colors.borderDefault,
+                  },
+                ]}
+              >
+                <Typography
+                  variant="monoLarge"
+                  color={theme.accent}
+                  style={styles.tabularLimitHero}
+                >
+                  {`\u2066${draftLimitAmps.toFixed(1)} A\u2069`}
+                </Typography>
+              </View>
+            </View>
+
+            {/* Stepper & Visual Slider Track */}
+            <View style={[styles.stepperSliderRow, { flexDirection: rowDirection }]}>
+              <Pressable
+                onPress={() => handleAdjustDraftLimit(-0.5)}
+                disabled={draftLimitAmps <= PORT_MIN_LIMIT_AMPS}
+                unstable_pressDelay={0}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel="إنقاص حد التيار 0.5 أمبير"
+                style={[
+                  styles.stepperBtn,
+                  {
+                    backgroundColor: theme.colors.surfaceElevated,
+                    borderColor: theme.colors.borderDefault,
+                    opacity: draftLimitAmps <= PORT_MIN_LIMIT_AMPS ? 0.35 : 1,
+                  },
+                ]}
+              >
+                <Minus
+                  size={16}
+                  color={theme.colors.textPrimary}
+                  strokeWidth={1.75}
+                />
+              </Pressable>
+
+              <View style={styles.sliderTrackCol}>
+                <View
+                  style={[
+                    styles.sliderVisualTrack,
+                    { backgroundColor: theme.colors.surfaceRecessed },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.sliderVisualFill,
+                      {
+                        width: `${Math.min(100, Math.max(5, (draftLimitAmps / PORT_MAX_LIMIT_AMPS) * 100))}%`,
+                        backgroundColor: theme.accent,
+                      },
+                    ]}
+                  />
+                </View>
+                <View
+                  style={[
+                    styles.sliderBoundsRow,
+                    { flexDirection: rowDirection },
+                  ]}
+                >
+                  <Typography
+                    variant="caption"
+                    tone="tertiary"
+                    style={styles.tabularSmall}
+                  >
+                    {'\u20660.5 A\u2069'}
+                  </Typography>
+                  <Typography
+                    variant="caption"
+                    tone="tertiary"
+                    style={styles.tabularSmall}
+                  >
+                    {'\u206610.0 A\u2069'}
+                  </Typography>
+                </View>
+              </View>
+
+              <Pressable
+                onPress={() => handleAdjustDraftLimit(0.5)}
+                disabled={draftLimitAmps >= PORT_MAX_LIMIT_AMPS}
+                unstable_pressDelay={0}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel="زيادة حد التيار 0.5 أمبير"
+                style={[
+                  styles.stepperBtn,
+                  {
+                    backgroundColor: theme.colors.surfaceElevated,
+                    borderColor: theme.colors.borderDefault,
+                    opacity: draftLimitAmps >= PORT_MAX_LIMIT_AMPS ? 0.35 : 1,
+                  },
+                ]}
+              >
+                <Plus
+                  size={16}
+                  color={theme.colors.textPrimary}
+                  strokeWidth={1.75}
+                />
+              </Pressable>
+            </View>
+
+            {/* Quick Preset Chips (2A, 3A, 5A, 7.5A, 10A) driven by theme.accent */}
+            <View style={[styles.limitPresetRow, { flexDirection: rowDirection }]}>
+              {[2.0, 3.0, 5.0, 7.5, 10.0].map((preset) => {
+                const selected = Math.abs(draftLimitAmps - preset) < 0.05;
+                return (
+                  <Pressable
+                    key={preset}
+                    unstable_pressDelay={0}
+                    onPress={() => handleSelectPresetLimit(preset)}
+                    style={[
+                      styles.presetChip,
+                      {
+                        backgroundColor: selected
+                          ? theme.accent
+                          : theme.colors.surfaceElevated,
+                        borderColor: selected
+                          ? theme.accent
+                          : theme.colors.borderDefault,
+                      },
+                    ]}
+                  >
+                    <Typography
+                      variant="mono"
+                      color={selected ? theme.onAccent : theme.colors.textSecondary}
+                      allowFontScaling={false}
+                      style={styles.presetChipText}
+                    >
+                      {`\u2066${preset}A\u2069`}
+                    </Typography>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {/* Single Debounced "حفظ الحد" Button driven by theme.accent */}
+            <Button
+              label={
+                limitSavedSuccess && !hasUnsavedLimitChange
+                  ? 'تم حفظ الحد ✓'
+                  : 'حفظ الحد'
+              }
+              variant={hasUnsavedLimitChange ? 'primary' : 'secondary'}
+              size="md"
+              fullWidth
+              icon={
+                <Check
+                  size={15}
+                  color={
+                    hasUnsavedLimitChange ? theme.onAccent : theme.colors.textPrimary
+                  }
+                  strokeWidth={2}
+                />
+              }
+              onPress={handleSavePortLimit}
+            />
+          </Surface>
+
+          {/* Channel Protection & Safety Policies */}
+          <SectionHeader
+            title={t('dashboard:outletDetails.safetySectionTitle')}
+            subtitle={t('dashboard:outletDetails.safetySectionSub')}
+          />
+
+          <Surface variant="default" padding="md" radius="lg" style={styles.card}>
+            <View style={[styles.settingRow, { flexDirection: rowDirection }]}>
+              <View style={styles.settingText}>
+                <Typography variant="subheadline">
+                  {t('dashboard:outletDetails.confirmBeforeOffTitle')}
+                </Typography>
+                <Typography variant="caption" tone="secondary">
+                  {t('dashboard:outletDetails.confirmBeforeOffDesc')}
+                </Typography>
+              </View>
+              <Switch
+                value={outlet.settings.confirmBeforeOff}
+                onValueChange={(val) =>
+                  updateOutletSettings(outlet.id, { confirmBeforeOff: val })
+                }
+                accentColor={theme.accent}
+                accessibilityLabel={t(
+                  'dashboard:outletDetails.confirmBeforeOffTitle'
+                )}
+              />
+            </View>
+
+            <View
+              style={[
+                styles.divider,
+                { backgroundColor: theme.colors.borderSubtle },
+              ]}
+            />
+
+            <View style={[styles.settingRow, { flexDirection: rowDirection }]}>
+              <View style={styles.settingText}>
+                <View
+                  style={[styles.titleWithIcon, { flexDirection: rowDirection }]}
+                >
+                  <Shield
+                    size={14}
+                    color={theme.accent}
+                    strokeWidth={1.75}
+                  />
+                  <Typography variant="subheadline">
+                    {t('dashboard:outletDetails.protectMasterOffTitle')}
+                  </Typography>
+                </View>
+                <Typography variant="caption" tone="secondary">
+                  {t('dashboard:outletDetails.protectMasterOffDesc')}
+                </Typography>
+              </View>
+              <Switch
+                value={outlet.settings.protectedFromMasterOff}
+                onValueChange={(val) =>
+                  updateOutletSettings(outlet.id, { protectedFromMasterOff: val })
+                }
+                accentColor={theme.accent}
+                accessibilityLabel={t(
+                  'dashboard:outletDetails.protectMasterOffTitle'
+                )}
+              />
+            </View>
+
+            <View
+              style={[
+                styles.divider,
+                { backgroundColor: theme.colors.borderSubtle },
+              ]}
+            />
+
+            <View style={styles.restoreBlock}>
+              <View style={[styles.restoreHeader, { flexDirection: rowDirection }]}>
+                <RotateCcw
+                  size={14}
+                  color={theme.colors.textSecondary}
+                  strokeWidth={1.75}
+                />
+                <Typography variant="subheadline">
+                  {t('dashboard:outletDetails.restorePolicyTitle')}
+                </Typography>
+              </View>
+              <Typography
+                variant="caption"
+                tone="secondary"
+                style={styles.restoreDesc}
+              >
+                {t('dashboard:outletDetails.restorePolicyDesc')}
+              </Typography>
+              <SegmentedControl
+                options={restoreOptions}
+                value={outlet.settings.powerRestoreBehavior}
+                onChange={(val) =>
+                  updateOutletSettings(outlet.id, { powerRestoreBehavior: val })
+                }
+              />
+            </View>
+          </Surface>
+
+          {/* Connection & Hardware Diagnostics (shown in Developer Mode) */}
+          {developerMode ? (
+            <>
+              <SectionHeader
+                title={t('dashboard:outletDetails.diagnosticsTitle')}
+                subtitle={t('dashboard:outletDetails.diagnosticsSub')}
+              />
+
+              <Surface
+                variant="recessed"
+                padding="md"
+                radius="lg"
+                style={styles.card}
+              >
+                <View style={[styles.diagRow, { flexDirection: rowDirection }]}>
+                  <Typography variant="caption" tone="secondary">
+                    {t('dashboard:outletDetails.hwChannelIndex')}
+                  </Typography>
+                  <Typography variant="mono">
+                    {t('common:channel.relayIndex', {
+                      number: outlet.channelNumber,
+                    })}
+                  </Typography>
+                </View>
+                <View style={[styles.diagRow, { flexDirection: rowDirection }]}>
+                  <Typography variant="caption" tone="secondary">
+                    {t('dashboard:outletDetails.parentSerial')}
+                  </Typography>
+                  <Typography variant="mono">
+                    {deviceSerialNumber}
+                  </Typography>
+                </View>
+                <View style={[styles.diagRow, { flexDirection: rowDirection }]}>
+                  <Typography variant="caption" tone="secondary">
+                    {t('dashboard:outletDetails.transportLink')}
+                  </Typography>
+                  <View style={[styles.inlineIcon, { flexDirection: rowDirection }]}>
+                    <Wifi size={12} color={theme.accent} />
+                    <Typography variant="mono" color={theme.accent}>
+                      {deviceTransportMode}
+                    </Typography>
+                  </View>
+                </View>
+              </Surface>
+            </>
+          ) : null}
+        </>
+      ) : null}
+
+      {confirmOffOpen ? (
+        <ConfirmDialog
+          visible
+          title={t('dashboard:confirmDialogs.outletOffTitle', {
+            name: displayName,
+          })}
+          message={t('dashboard:outletDetails.confirmOffSimple', {
+            channel: formatChannelCode(outlet.channelNumber),
+          })}
+          confirmLabel={t('common:actions.turnOff')}
+          destructive
+          onCancel={() => setConfirmOffOpen(false)}
+          onConfirm={() => {
+            setConfirmOffOpen(false);
+            void executeToggleOutlet(outlet.id, false);
+          }}
+        />
+      ) : null}
+
+      {editorOpen ? (
+        <OutletEditorSheet
+          outlet={outlet}
+          visible
+          onClose={() => setEditorOpen(false)}
+        />
+      ) : null}
     </ScreenContainer>
   );
 }
@@ -562,7 +1258,7 @@ const styles = StyleSheet.create({
   topBar: {
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 18,
+    marginBottom: 14,
   },
   navBtn: {
     width: 40,
@@ -573,19 +1269,33 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   topCenter: {
+    flex: 1,
+    minWidth: 0,
     alignItems: 'center',
+    paddingHorizontal: 8,
   },
   banner: {
+    marginBottom: 14,
+  },
+  tripRecoveryCard: {
+    borderWidth: 1,
+    gap: 10,
     marginBottom: 16,
   },
+  tripHeaderRow: {
+    alignItems: 'center',
+    gap: 8,
+  },
   heroCard: {
-    marginBottom: 24,
+    marginBottom: 20,
+    overflow: 'hidden',
+    position: 'relative',
   },
   heroTopRow: {
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 12,
-    marginBottom: 12,
+    gap: 10,
+    marginBottom: 8,
   },
   badgeRow: {
     alignItems: 'center',
@@ -595,52 +1305,182 @@ const styles = StyleSheet.create({
   },
   heroTitleBlock: {
     width: '100%',
-    gap: 6,
-    marginBottom: 8,
+    gap: 3,
+    marginBottom: 6,
   },
   heroTitle: {
     width: '100%',
   },
-  iconBadge: {
-    width: 48,
-    height: 48,
-    borderRadius: 14,
+  showcaseStage: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 14,
+    gap: 16,
+  },
+  hero3DContainer: {
+    width: 140,
+    height: 140,
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  svgArcOverlay: {
+    position: 'absolute',
+    width: 140,
+    height: 140,
+    top: 0,
+    left: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  heroBacklight: {
+    position: 'absolute',
+    width: 164,
+    height: 164,
+    top: -12,
+    left: -12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  dimmedHero3D: {
+    opacity: 0.45,
+  },
+  heroPowerPill: {
+    minWidth: 176,
+    minHeight: 48,
+    paddingHorizontal: 22,
+    paddingVertical: 11,
+    borderRadius: 999,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 8,
   },
-  dialStage: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 18,
-  },
-  dialOuterRing: {
-    width: 146,
-    height: 146,
-    borderRadius: 73,
-    borderWidth: 2,
-    padding: 11,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  dialInnerCap: {
+  metricsTriadRow: {
     width: '100%',
-    height: '100%',
-    borderRadius: 62,
+    alignItems: 'stretch',
+    gap: 8,
+    marginTop: 6,
+  },
+  metricBox: {
+    flex: 1,
+    minWidth: 0,
+    borderRadius: 12,
     borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    gap: 4,
+  },
+  ltrMetricValue: {
+    fontSize: 14,
+    lineHeight: 20,
+    writingDirection: 'ltr',
+    fontVariant: ['tabular-nums'],
+  },
+  loadBarBlock: {
+    width: '100%',
+    marginTop: 12,
     gap: 6,
   },
-  dialLabel: {
-    fontSize: 10.5,
+  portLoadBarTrack: {
+    width: '100%',
+    height: 3,
+    borderRadius: 999,
+    overflow: 'hidden',
   },
-  heroFooter: {
-    paddingTop: 4,
+  portLoadBarFill: {
+    height: '100%',
+    borderRadius: 999,
+  },
+  loadBarCaptionRow: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  tabularSmall: {
+    fontVariant: ['tabular-nums'],
+    writingDirection: 'ltr',
   },
   card: {
-    marginBottom: 22,
+    marginBottom: 20,
     gap: 14,
+  },
+  limitTopHeader: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  limitTitleWithIcon: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: 'center',
+    gap: 8,
+  },
+  limitValuePill: {
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  tabularLimitHero: {
+    fontSize: 15,
+    writingDirection: 'ltr',
+    fontVariant: ['tabular-nums'],
+  },
+  stepperSliderRow: {
+    width: '100%',
+    alignItems: 'center',
+    gap: 10,
+  },
+  stepperBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 11,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sliderTrackCol: {
+    flex: 1,
+    gap: 5,
+  },
+  sliderVisualTrack: {
+    width: '100%',
+    height: 6,
+    borderRadius: 999,
+    overflow: 'hidden',
+  },
+  sliderVisualFill: {
+    height: '100%',
+    borderRadius: 999,
+  },
+  sliderBoundsRow: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  limitPresetRow: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+  },
+  presetChip: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: 9,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  presetChipText: {
+    fontSize: 12,
+    writingDirection: 'ltr',
+    fontVariant: ['tabular-nums'],
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '600' as const }
+      : { fontFamily: 'IBMPlexSansArabic_600SemiBold' }),
   },
   settingRow: {
     alignItems: 'center',
@@ -677,5 +1517,9 @@ const styles = StyleSheet.create({
   inlineIcon: {
     alignItems: 'center',
     gap: 6,
+  },
+  flex1: {
+    flex: 1,
+    minWidth: 0,
   },
 });

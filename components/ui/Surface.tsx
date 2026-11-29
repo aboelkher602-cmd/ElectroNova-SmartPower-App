@@ -47,6 +47,12 @@ export function Surface({
       variant === 'recessed'
         ? theme.colors.borderSubtle
         : theme.colors.borderDefault,
+    ...(bordered && theme.isDark && variant !== 'recessed'
+      ? {
+          borderTopWidth: 1,
+          borderTopColor: 'rgba(255, 255, 255, 0.12)',
+        }
+      : null),
   };
 
   return (

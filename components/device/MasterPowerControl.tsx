@@ -4,14 +4,15 @@ import { Pressable, StyleSheet, View } from 'react-native';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
-  withTiming,
+  withSpring,
 } from 'react-native-reanimated';
-import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 import type { DashboardSummary } from '../../features/dashboard/selectors';
+import { useHaptics } from '../../hooks/useHaptics';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
 import type { CommandStatus, ConnectivityState } from '../../types';
+import { BreathingDot } from '../ui/BreathingDot';
 import { Surface } from '../ui/Surface';
 import { Typography } from '../ui/Typography';
 
@@ -30,20 +31,19 @@ const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 export const MasterPowerControl = memo(function MasterPowerControl({
   summary,
   connectivity,
-  status,
   error,
   disabled = false,
   onPressToggle,
   onDismissError,
 }: MasterPowerControlProps) {
   const theme = useTheme();
-  const { t, isRTL, rowDirection, alignStart } = useTranslation();
+  const haptics = useHaptics();
+  const { t, isRTL, rowDirection } = useTranslation();
   const reduceMotion = useReducedMotion();
   const scale = useSharedValue(1);
 
   const isOffline = connectivity === 'offline';
   const anyActive = summary.activeCount > 0;
-  const isLiveActive = anyActive && !isOffline;
   const targetState = !anyActive;
   const isLocked = disabled;
 
@@ -51,184 +51,128 @@ export const MasterPowerControl = memo(function MasterPowerControl({
     transform: [{ scale: scale.value }],
   }));
 
-  const stateTitle = isOffline
-    ? t('dashboard:master.offlineTitle')
-    : summary.allOn
-      ? t('dashboard:master.allEnergized')
-      : anyActive
-        ? t('dashboard:master.partialActive', {
-            active: summary.activeCount,
-            total: summary.totalCount,
-          })
-        : t('dashboard:master.standby');
-
-  const subtitle = isOffline
-    ? t('dashboard:master.offlineSub')
-    : summary.protectedActiveCount > 0 && anyActive
-      ? t('dashboard:master.protectedSub', {
-          count: summary.protectedActiveCount,
+  const stateTitle = summary.allOn
+    ? t('dashboard:master.allEnergized')
+    : anyActive
+      ? t('dashboard:master.partialActive', {
+          active: summary.activeCount,
+          total: summary.totalCount,
         })
-      : anyActive
-        ? t('dashboard:master.tapToOffSub')
-        : t('dashboard:master.tapToOnSub');
-
-  const accentBg = isLiveActive
-    ? theme.colors.accent
-    : theme.colors.surfaceElevated;
-  const accentBorder = isLiveActive
-    ? theme.colors.accent
-    : theme.colors.borderStrong;
-  const iconColor = isLiveActive
-    ? theme.colors.onAccent
-    : theme.colors.textPrimary;
+      : t('dashboard:master.standby');
 
   return (
     <Surface
       variant="default"
-      padding="md"
+      padding="none"
       radius="lg"
-      shadow
       style={[
         styles.card,
         {
+          backgroundColor: theme.colors.surface,
           borderColor: error
             ? theme.colors.statusError
-            : anyActive && !isOffline
-              ? theme.colors.borderStrong
+            : anyActive
+              ? theme.accentBorder
               : theme.colors.borderDefault,
+          borderTopColor: error
+            ? theme.colors.statusError
+            : anyActive
+              ? theme.accentBorder
+              : theme.isDark
+                ? 'rgba(255, 255, 255, 0.12)'
+                : theme.colors.borderDefault,
         },
       ]}
     >
-      {/* Ambient Energy Gradient Wash on Active Master Bus */}
-      {anyActive && !isOffline ? (
-        <View style={styles.ambientGlow} pointerEvents="none">
-          <Svg
-            width="100%"
-            height="100%"
-            viewBox="0 0 360 100"
-            preserveAspectRatio="none"
-          >
-            <Defs>
-              <LinearGradient
-                id="masterBusWash"
-                x1={isRTL ? '0' : '1'}
-                y1="0"
-                x2={isRTL ? '1' : '0'}
-                y2="1"
-              >
-                <Stop
-                  offset="0%"
-                  stopColor={theme.colors.accent}
-                  stopOpacity={theme.isDark ? '0.20' : '0.09'}
-                />
-                <Stop
-                  offset="60%"
-                  stopColor={theme.colors.accent}
-                  stopOpacity={theme.isDark ? '0.05' : '0.02'}
-                />
-                <Stop
-                  offset="100%"
-                  stopColor={theme.colors.accent}
-                  stopOpacity="0"
-                />
-              </LinearGradient>
-            </Defs>
-            <Rect x="0" y="0" width="360" height="100" fill="url(#masterBusWash)" />
-          </Svg>
-        </View>
-      ) : null}
-
       <View style={[styles.mainRow, { flexDirection: rowDirection }]}>
-        <View style={[styles.left, { alignItems: alignStart }]}>
-          <View style={[styles.labelRow, { flexDirection: rowDirection }]}>
-            <Typography
-              variant="overline"
-              tone="secondary"
-              align={isRTL ? 'right' : 'left'}
-            >
-              {t('dashboard:master.overline')}
-            </Typography>
-            {!isOffline && summary.protectedActiveCount > 0 ? (
-              <View
-                style={[
-                  styles.protectedChip,
-                  {
-                    flexDirection: rowDirection,
-                    backgroundColor: theme.colors.surfaceRecessed,
-                    borderColor: theme.colors.borderSubtle,
-                  },
-                ]}
-              >
-                <Shield size={10} color={theme.colors.accent} />
-                <Typography
-                  variant="mono"
-                  tone="secondary"
-                  style={styles.chipText}
-                >
-                  {t('dashboard:master.protectedCount', {
-                    count: summary.protectedActiveCount,
-                  })}
-                </Typography>
-              </View>
-            ) : null}
-          </View>
+        {/* Start Side (Right in RTL): Reactive Accent Glowing Dot + Single-Line Status Text */}
+        <View style={[styles.titleGroup, { flexDirection: rowDirection }]}>
+          <BreathingDot
+            color={anyActive ? theme.accent : '#475569'}
+            active={anyActive && !isOffline}
+            size={8}
+          />
 
           <Typography
-            variant="headline"
+            variant="subheadline"
             align={isRTL ? 'right' : 'left'}
+            numberOfLines={1}
             style={styles.stateTitle}
           >
             {stateTitle}
           </Typography>
-          <Typography
-            variant="caption"
-            tone="secondary"
-            align={isRTL ? 'right' : 'left'}
-            style={styles.subtitle}
-          >
-            {subtitle}
-          </Typography>
+
+          {summary.protectedActiveCount > 0 ? (
+            <View
+              style={[
+                styles.protectedChip,
+                {
+                  flexDirection: rowDirection,
+                  backgroundColor: theme.colors.surfaceElevated,
+                  borderColor: theme.colors.borderSubtle,
+                },
+              ]}
+            >
+              <Shield
+                size={10}
+                color={theme.accent}
+                strokeWidth={1.75}
+              />
+              <Typography
+                variant="caption"
+                tone="secondary"
+                allowFontScaling={false}
+                style={styles.chipText}
+              >
+                {t('dashboard:master.protectedCount', {
+                  count: summary.protectedActiveCount,
+                })}
+              </Typography>
+            </View>
+          ) : null}
         </View>
 
+        {/* End Side (Left in RTL): Single Tactile Power Toggle Button driven by theme.accent */}
         <AnimatedPressable
-          onPress={() => onPressToggle(targetState)}
+          onPress={() => {
+            void haptics.triggerLightImpact();
+            onPressToggle(targetState);
+          }}
           disabled={isLocked}
+          unstable_pressDelay={0}
+          hitSlop={8}
           accessibilityRole="button"
           accessibilityLabel={stateTitle}
           accessibilityState={{ disabled: isLocked }}
           onPressIn={() => {
             if (!isLocked && !reduceMotion) {
-              scale.value = withTiming(0.92, { duration: 75 });
+              scale.value = withSpring(0.91, theme.animations.springTactile);
             }
           }}
           onPressOut={() => {
             if (!reduceMotion) {
-              scale.value = withTiming(1, { duration: 95 });
+              scale.value = withSpring(1, theme.animations.springTactile);
             }
           }}
           style={[
-            styles.actuatorOuter,
+            styles.actuatorBtn,
             {
-              backgroundColor: theme.colors.socketWell,
-              borderColor: isLiveActive
-                ? theme.colors.accent
-                : theme.colors.borderSubtle,
-              opacity: isOffline ? 0.55 : 1,
+              backgroundColor: anyActive
+                ? theme.accent
+                : theme.colors.surfaceElevated,
+              borderColor: anyActive
+                ? theme.accentBorder
+                : theme.colors.borderDefault,
+              opacity: isOffline ? 0.78 : 1,
             },
             animatedBtn,
           ]}
         >
-          <View
-            style={[
-              styles.actuatorInner,
-              {
-                backgroundColor: accentBg,
-                borderColor: accentBorder,
-              },
-            ]}
-          >
-            <Power size={22} color={iconColor} strokeWidth={2.4} />
-          </View>
+          <Power
+            size={17}
+            color={anyActive ? theme.onAccent : theme.colors.textSecondary}
+            strokeWidth={2.2}
+          />
         </AnimatedPressable>
       </View>
 
@@ -253,6 +197,7 @@ export const MasterPowerControl = memo(function MasterPowerControl({
           </Typography>
           <Pressable
             onPress={() => onPressToggle(targetState)}
+            unstable_pressDelay={0}
             hitSlop={6}
             style={[styles.retryBtn, { flexDirection: rowDirection }]}
           >
@@ -261,7 +206,11 @@ export const MasterPowerControl = memo(function MasterPowerControl({
               {t('common:actions.retry')}
             </Typography>
           </Pressable>
-          <Pressable onPress={onDismissError} hitSlop={6}>
+          <Pressable
+            onPress={onDismissError}
+            unstable_pressDelay={0}
+            hitSlop={6}
+          >
             <Typography variant="mono" tone="secondary">
               {t('common:actions.dismiss')}
             </Typography>
@@ -274,70 +223,56 @@ export const MasterPowerControl = memo(function MasterPowerControl({
 
 const styles = StyleSheet.create({
   card: {
-    marginBottom: 22,
+    marginBottom: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    minHeight: 54,
+    justifyContent: 'center',
     overflow: 'hidden',
     position: 'relative',
-  },
-  ambientGlow: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
   },
   mainRow: {
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 14,
+    gap: 10,
   },
-  left: {
+  titleGroup: {
     flex: 1,
-  },
-  labelRow: {
-    width: '100%',
+    minWidth: 0,
     alignItems: 'center',
-    gap: 8,
-    marginBottom: 4,
+    gap: 9,
+  },
+  stateTitle: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 14.5,
+    lineHeight: 20,
   },
   protectedChip: {
+    flexShrink: 0,
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 6,
+    paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: 6,
     borderWidth: 1,
   },
   chipText: {
-    fontSize: 9.5,
+    fontSize: 10,
+    lineHeight: 14,
   },
-  stateTitle: {
-    width: '100%',
-    marginBottom: 3,
-  },
-  subtitle: {
-    width: '100%',
-    lineHeight: 17,
-  },
-  actuatorOuter: {
-    width: 62,
-    height: 62,
-    borderRadius: 18,
-    borderWidth: 1,
-    padding: 5,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  actuatorInner: {
-    width: '100%',
-    height: '100%',
-    borderRadius: 13,
+  actuatorBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
   errorBar: {
-    marginTop: 12,
-    paddingVertical: 8,
+    marginTop: 8,
+    paddingVertical: 6,
     paddingHorizontal: 10,
     borderWidth: 1,
     alignItems: 'center',

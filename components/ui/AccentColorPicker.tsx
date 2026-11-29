@@ -75,6 +75,9 @@ export function AccentColorPicker({
                     : theme.colors.textSecondary
                 }
                 numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.8}
+                allowFontScaling={false}
                 style={styles.label}
               >
                 {localizedLabel}

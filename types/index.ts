@@ -61,6 +61,8 @@ export interface Outlet {
   channelNumber: 1 | 2 | 3 | 4;
   /** Display sort order (0..3) customizable by user */
   order: number;
+  /** Whether a device has been assigned/named on this outlet slot */
+  isConfigured?: boolean;
   name: string;
   category: ApplianceCategory;
   icon: ApplianceIconId;
@@ -88,6 +90,7 @@ export interface DeviceInfo {
   transportMode:
     | 'local-mock'
     | 'production-unconfigured'
+    | 'hardware-electronova-cloud'
     | 'hardware-mqtt-wss'
     | 'hardware-bridge'
     | 'hardware-smartnest';
@@ -96,9 +99,77 @@ export interface DeviceInfo {
 export type TransportEnvironment = 'mock' | 'hardware';
 
 export type HardwareProtocol =
+  | 'electronova_cloud'
   | 'mqtt-wss'
   | 'backend-bridge-wss'
   | 'smartnest';
+
+export type HardwareSafetyAlert =
+  | 'OK'
+  | 'OVERHEAT'
+  | 'OVERCURRENT'
+  | 'OVERLOAD';
+
+export type ErrorSubsystem =
+  | 'MQTT'
+  | 'Provisioning'
+  | 'WiFi'
+  | 'Supabase'
+  | 'Protection'
+  | 'Sensor';
+
+export interface DeveloperDiagnosticInfo {
+  subsystem: ErrorSubsystem;
+  rawError: string;
+  code?: string | number;
+  topic?: string;
+  payload?: string;
+  lastTrip?: string;
+  timestamp: string;
+  formattedText: string;
+}
+
+export interface PortTelemetry {
+  /** 0-based port index (0..3) corresponding to channelNumber 1..4 */
+  i: 0 | 1 | 2 | 3;
+  /** Live current in Amps from dedicated ACS712 sensor (null when sensor not ready/faulty) */
+  a: number | null;
+  /** Live power in Watts (a * voltage, or reported w) */
+  w: number | null;
+  /** Daily energy consumption in kWh (from ESP32 or local YYYY-MM-DD accumulator fallback) */
+  kwh: number;
+  /** Configured software overcurrent trip threshold (0.5 A .. 10.0 A, default 10.0 A) */
+  maxA: number;
+  /** True when this specific port tripped due to overcurrent and is locked OFF */
+  tripped: boolean;
+  /** Recorded current (A) at the moment of overcurrent trip */
+  tripAmps?: number | null;
+  /** True when this port's ACS712 current sensor is healthy */
+  sensorOk: boolean;
+}
+
+export interface HardwareTelemetrySnapshot {
+  deviceId?: string;
+  firmware?: string;
+  sensorsReady: boolean;
+  sensorFault: boolean;
+  temp: number | null;
+  tempExt: number | null;
+  tempEsp: number | null;
+  tempDanger: number;
+  thermalCut: boolean;
+  thermalCooldownSec: number;
+  lastTrip: string;
+  uptime: number | null;
+  online: boolean;
+  ports: [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry];
+  amps: number | null;
+  watts: number | null;
+  voltage: number;
+  overcurrentCut: boolean;
+  alert: HardwareSafetyAlert;
+  updatedAt: string | null;
+}
 
 export type SmartnestOutletMap = Record<'1' | '2' | '3' | '4', string>;
 
@@ -130,6 +201,10 @@ export interface HardwareConnectionConfig {
   autoReconnect: boolean;
   /** Optional base reconnect backoff delay in ms (default: 3000ms) */
   reconnectBaseDelayMs?: number;
+  /** Optional minimum spacing between outbound MQTT publishes in ms (default: 500ms for Smartnest rate-limit protection) */
+  publishSpacingMs?: number;
+  /** Optional ESP32 heartbeat watchdog timeout in ms (default: 35000ms) */
+  heartbeatWatchdogMs?: number;
 }
 
 export interface HardwareCredentials {
@@ -162,7 +237,30 @@ export interface HardwareInboundMessage {
   ipAddress?: string;
   networkName?: string;
   signalStrength?: 'Excellent' | 'Good' | 'Fair' | 'Offline';
+  temp?: number;
+  tempExt?: number;
+  tempEsp?: number;
+  tempDanger?: number;
+  thermalCut?: boolean;
+  thermalCooldownSec?: number;
+  sensorsReady?: boolean;
+  sensorFault?: boolean;
+  lastTrip?: string;
+  uptime?: number;
+  online?: boolean;
+  ports?: Partial<PortTelemetry>[];
+  amps?: number;
+  watts?: number;
+  voltage?: number;
+  overcurrentCut?: boolean;
+  alert?: HardwareSafetyAlert;
+  authFailed?: boolean;
+  returnCode?: number;
   errorMessage?: string;
+  topic?: string;
+  rawPayload?: string;
+  retained?: boolean;
+  isLiveHeartbeat?: boolean;
   timestamp: string;
 }
 
@@ -304,6 +402,8 @@ export interface AccountDeviceSettings {
   manualDemoOverride: boolean;
   autoFallbackEnabled: boolean;
   simulation: SimulationConfig;
+  pairedDeviceId?: string | null;
+  connectionMode?: HardwareProtocol | 'demo';
 }
 
 export interface AccountConnectionPreferences {
@@ -316,6 +416,8 @@ export interface AccountConnectionPreferences {
   commandTimeoutMs: number;
   autoReconnect: boolean;
   reconnectBaseDelayMs?: number;
+  pairedDeviceId?: string | null;
+  connectionMode?: HardwareProtocol | 'demo';
 }
 
 export interface AccountSmartNestSettings {
@@ -334,7 +436,8 @@ export interface AccountAppPreferences {
   profile: UserProfilePreferences;
   profileAvatar: ProfileAvatarId;
   dismissedReleaseVersion: string | null;
-  voiceFeedbackEnabled: boolean;
+  hasLocalOverride?: boolean;
+  updatedAt?: string | null;
 }
 
 export interface AccountProfile {

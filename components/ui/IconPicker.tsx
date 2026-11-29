@@ -50,8 +50,10 @@ export function IconPicker({ value, accentColor, onChange }: IconPickerProps) {
           >
             <ApplianceIcon
               name={option.id}
-              size={20}
-              color={selected ? activeColor : theme.colors.textSecondary}
+              size={30}
+              isOn={selected}
+              accentColor={activeColor}
+              instanceId={`picker_${option.id}`}
             />
             <Typography
               variant="caption"
@@ -62,6 +64,9 @@ export function IconPicker({ value, accentColor, onChange }: IconPickerProps) {
               }
               align="center"
               numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
+              allowFontScaling={false}
               style={styles.cellLabel}
             >
               {localizedLabel}
@@ -89,6 +94,7 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   cellLabel: {
+    width: '100%',
     fontSize: 10.5,
   },
 });

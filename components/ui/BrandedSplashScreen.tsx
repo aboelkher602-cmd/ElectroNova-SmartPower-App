@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useRef, useState } from 'react';
+import React, { memo, useEffect, useState } from 'react';
 import {
   Animated,
   AppState,
@@ -35,7 +35,6 @@ import { getNativeDirectionStyle, getWebDirProp } from '../../utils/direction';
 import { ElectronovaLogo } from './ElectronovaLogo';
 import { Typography } from './Typography';
 
-// eslint-disable-next-line @typescript-eslint/no-require-imports
 const SPLASH_BG_IMAGE = require('../../assets/electronova-bg.png');
 
 export interface BrandedSplashScreenProps {
@@ -140,7 +139,7 @@ const WEB_SPLASH_CSS = `
 }
 @keyframes enSplashExit {
   from { opacity: 1; transform: scale(1); }
-  to { opacity: 0; transform: scale(1.03); }
+  to { opacity: 0; transform: scale(1.04); }
 }
 @keyframes enSplashExitReduced {
   from { opacity: 1; }
@@ -178,7 +177,7 @@ const WEB_SPLASH_CSS = `
   animation: enStatusIn 360ms ease-out 280ms both;
 }
 #en-splash-exiting {
-  animation: enSplashExit 300ms ease-in-out forwards;
+  animation: enSplashExit 650ms ease-in-out forwards;
 }
 
 [data-testid="en-splash-paused"] #en-orbit-outer,
@@ -266,11 +265,11 @@ const EnergyPulseSvg = memo(function EnergyPulseSvg() {
     >
       <Defs>
         <RadialGradient id="energyPulseOrb" cx="50%" cy="38%" r="54%">
-          <Stop offset="0%" stopColor="#00C6FF" stopOpacity="0.16" />
-          <Stop offset="25%" stopColor="#2997FF" stopOpacity="0.11" />
-          <Stop offset="55%" stopColor="#0EA5E9" stopOpacity="0.045" />
-          <Stop offset="85%" stopColor="#07090E" stopOpacity="0.01" />
-          <Stop offset="100%" stopColor="#07090E" stopOpacity="0" />
+          <Stop offset="0%" stopColor="#3B82F6" stopOpacity="0.22" />
+          <Stop offset="32%" stopColor="#8B5CF6" stopOpacity="0.14" />
+          <Stop offset="62%" stopColor="#2997FF" stopOpacity="0.06" />
+          <Stop offset="88%" stopColor="#07101F" stopOpacity="0.01" />
+          <Stop offset="100%" stopColor="#07101F" stopOpacity="0" />
         </RadialGradient>
       </Defs>
       <Rect
@@ -280,6 +279,21 @@ const EnergyPulseSvg = memo(function EnergyPulseSvg() {
         height="800"
         fill="url(#energyPulseOrb)"
       />
+    </Svg>
+  );
+});
+
+const LogoRadialAuraSvg = memo(function LogoRadialAuraSvg() {
+  return (
+    <Svg width="256" height="256" viewBox="0 0 256 256">
+      <Defs>
+        <RadialGradient id="logoElectricAura" cx="50%" cy="50%" r="50%">
+          <Stop offset="0%" stopColor="#3B82F6" stopOpacity="0.38" />
+          <Stop offset="48%" stopColor="#8B5CF6" stopOpacity="0.20" />
+          <Stop offset="100%" stopColor="#07101F" stopOpacity="0" />
+        </RadialGradient>
+      </Defs>
+      <Circle cx="128" cy="128" r="124" fill="url(#logoElectricAura)" />
     </Svg>
   );
 });
@@ -377,9 +391,11 @@ const FloatingParticle = memo(function FloatingParticle({
   paused: boolean;
   reduceMotion: boolean;
 }) {
-  const translateY = useRef(new Animated.Value(0)).current;
-  const translateX = useRef(new Animated.Value(0)).current;
-  const opacity = useRef(new Animated.Value(reduceMotion ? 0.28 : 0.15)).current;
+  const [translateY] = useState(() => new Animated.Value(0));
+  const [translateX] = useState(() => new Animated.Value(0));
+  const [opacity] = useState(
+    () => new Animated.Value(reduceMotion ? 0.28 : 0.15)
+  );
 
   useEffect(() => {
     if (Platform.OS === 'web') return;
@@ -658,7 +674,7 @@ export function BrandedSplashScreen({
 
   const [minTimeElapsed, setMinTimeElapsed] = useState(false);
   const [activeSockets, setActiveSockets] = useState<number>(0);
-  const [isExiting, setIsExiting] = useState(false);
+  const isExiting = isReady && minTimeElapsed;
   const [isHidden, setIsHidden] = useState(() =>
     Platform.OS === 'web' && typeof document !== 'undefined'
       ? document.visibilityState === 'hidden'
@@ -666,12 +682,12 @@ export function BrandedSplashScreen({
   );
 
   // Native-driver Animated values (never driven by JS loops on web)
-  const containerOpacity = useRef(new Animated.Value(1)).current;
-  const containerScale = useRef(new Animated.Value(1)).current;
-  const orbitOuterAnim = useRef(new Animated.Value(0)).current;
-  const orbitInnerAnim = useRef(new Animated.Value(0)).current;
-  const energyPulseOpacity = useRef(new Animated.Value(0.65)).current;
-  const scanTranslateY = useRef(new Animated.Value(-90)).current;
+  const [containerOpacity] = useState(() => new Animated.Value(1));
+  const [containerScale] = useState(() => new Animated.Value(1));
+  const [orbitOuterAnim] = useState(() => new Animated.Value(0));
+  const [orbitInnerAnim] = useState(() => new Animated.Value(0));
+  const [energyPulseOpacity] = useState(() => new Animated.Value(0.65));
+  const [scanTranslateY] = useState(() => new Animated.Value(-90));
 
   // Track document visibility on web and AppState on native
   useEffect(() => {
@@ -797,22 +813,22 @@ export function BrandedSplashScreen({
     viewportHeight,
   ]);
 
-  // Smooth exit transition once app is ready & minDurationMs elapsed
+  // Smooth 650ms exit crossfade once app is ready & minDurationMs elapsed
   useEffect(() => {
     if (!isReady || !minTimeElapsed) return;
-    setIsExiting(true);
 
+    const exitDurationMs = 650;
     if (Platform.OS !== 'web') {
       Animated.parallel([
         Animated.timing(containerOpacity, {
           toValue: 0,
-          duration: 300,
+          duration: exitDurationMs,
           easing: Easing.inOut(Easing.quad),
           useNativeDriver: true,
         }),
         Animated.timing(containerScale, {
-          toValue: reduceMotion ? 1 : 1.03,
-          duration: 300,
+          toValue: reduceMotion ? 1 : 1.04,
+          duration: exitDurationMs,
           easing: Easing.out(Easing.quad),
           useNativeDriver: true,
         }),
@@ -821,7 +837,7 @@ export function BrandedSplashScreen({
 
     const doneTimer = setTimeout(() => {
       onFinish();
-    }, 310);
+    }, exitDurationMs + 15);
 
     return () => clearTimeout(doneTimer);
   }, [
@@ -954,7 +970,7 @@ export function BrandedSplashScreen({
         ) : null}
       </View>
 
-      {/* LAYER 3: Brand Lockup & 4-Channel Power Strip Illustration */}
+      {/* LAYER 3: Large Centered 168x168 ElectroNova Brand Lockup, Aura & 4-Channel Strip */}
       <View style={styles.centerContent}>
         <EntranceAnimContainer
           id="en-splash-hero"
@@ -962,12 +978,17 @@ export function BrandedSplashScreen({
           reduceMotion={reduceMotion}
           style={styles.logoBlock}
         >
-          <ElectronovaLogo
-            variant="hero"
-            size="lg"
-            showTagline={false}
-            useVectorMark
-          />
+          <View style={styles.logoAuraStage}>
+            <View style={styles.logoRadialAuraWrap} pointerEvents="none">
+              <LogoRadialAuraSvg />
+            </View>
+            <ElectronovaLogo
+              variant="hero"
+              size="xl"
+              showTagline
+              frameBorderColor="rgba(96, 165, 250, 0.35)"
+            />
+          </View>
         </EntranceAnimContainer>
 
         <EntranceAnimContainer
@@ -1189,7 +1210,7 @@ const styles = StyleSheet.create({
     left: 0,
     zIndex: 9999,
     elevation: 24,
-    backgroundColor: '#07090E',
+    backgroundColor: '#07101F',
     overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -1263,6 +1284,18 @@ const styles = StyleSheet.create({
   logoBlock: {
     width: '100%',
     alignItems: 'center',
+  },
+  logoAuraStage: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  logoRadialAuraWrap: {
+    position: 'absolute',
+    top: -44,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   stripBlock: {
     alignItems: 'center',

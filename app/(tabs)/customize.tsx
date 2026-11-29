@@ -3,6 +3,7 @@ import {
   ArrowUp,
   Edit3,
   Palette,
+  Plus,
   Sparkles,
   Vibrate,
 } from 'lucide-react-native';
@@ -24,9 +25,12 @@ import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
 import { useDeviceStore } from '../../store/useDeviceStore';
 import { usePreferencesStore } from '../../store/usePreferencesStore';
-import { resolveAccentColor } from '../../theme';
 import type { HapticPreference, Outlet, ThemeMode } from '../../types';
-import { formatChannelCode, localizeDefaultLabel } from '../../utils/format';
+import {
+  formatChannelCode,
+  getOutletShortName,
+  isOutletConfigured,
+} from '../../utils/format';
 
 export default function CustomizeScreen() {
   const theme = useTheme();
@@ -74,10 +78,10 @@ export default function CustomizeScreen() {
 
       <View style={styles.outletStack}>
         {orderedOutlets.map((outlet, index) => {
-          const resolved = resolveAccentColor(outlet.accentColor, theme.mode);
           const isFirst = index === 0;
           const isLast = index === orderedOutlets.length - 1;
-          const displayName = localizeDefaultLabel(outlet.name);
+          const configured = isOutletConfigured(outlet);
+          const displayName = getOutletShortName(outlet);
 
           return (
             <Surface
@@ -85,22 +89,43 @@ export default function CustomizeScreen() {
               variant="default"
               padding="sm"
               radius="lg"
-              style={[styles.outletRow, { flexDirection: rowDirection }]}
+              style={[
+                styles.outletRow,
+                { flexDirection: rowDirection },
+                !configured
+                  ? {
+                      borderStyle: 'dashed',
+                      borderColor: theme.colors.borderDefault,
+                    }
+                  : undefined,
+              ]}
             >
               <View
                 style={[
                   styles.iconBox,
-                  {
-                    backgroundColor: resolved.muted,
-                    borderColor: resolved.color,
-                  },
+                  configured
+                    ? {
+                        backgroundColor: theme.accentMuted,
+                        borderColor: theme.accentBorder,
+                      }
+                    : {
+                        backgroundColor: theme.colors.surfaceRecessed,
+                        borderColor: theme.colors.borderDefault,
+                        borderStyle: 'dashed',
+                      },
                 ]}
               >
-                <ApplianceIcon
-                  name={outlet.icon}
-                  size={18}
-                  color={resolved.color}
-                />
+                {configured ? (
+                  <ApplianceIcon
+                    name={outlet.icon}
+                    size={28}
+                    isOn={outlet.isOn}
+                    accentColor={theme.accent}
+                    instanceId={`cust_${outlet.channelNumber}_${theme.accentId}`}
+                  />
+                ) : (
+                  <Plus size={18} color={theme.colors.accent} />
+                )}
               </View>
 
               <Pressable
@@ -115,15 +140,22 @@ export default function CustomizeScreen() {
                   >
                     {formatChannelCode(outlet.channelNumber)}
                   </Typography>
-                  <Badge
-                    label={t(`common:categories.${outlet.category}`)}
-                    tone="neutral"
-                  />
+                  {configured ? (
+                    <Badge
+                      label={t(`common:categories.${outlet.category}`)}
+                      tone="neutral"
+                    />
+                  ) : (
+                    <Badge
+                      label={t('common:defaults.addDeviceHint')}
+                      tone="accent"
+                    />
+                  )}
                 </View>
                 <Typography
                   variant="subheadline"
-                  numberOfLines={1}
-                  ellipsizeMode="tail"
+                  tone={configured ? 'primary' : 'secondary'}
+                  numberOfLines={2}
                   align={isRTL ? 'right' : 'left'}
                   style={styles.outletTitle}
                 >
@@ -191,9 +223,13 @@ export default function CustomizeScreen() {
                   }}
                   hitSlop={4}
                   accessibilityRole="button"
-                  accessibilityLabel={t('settings:customize.editOutlet', {
-                    name: displayName,
-                  })}
+                  accessibilityLabel={
+                    configured
+                      ? t('settings:customize.editOutlet', {
+                          name: displayName,
+                        })
+                      : t('common:defaults.addDeviceHint')
+                  }
                   style={[
                     styles.editBtn,
                     {
@@ -202,7 +238,11 @@ export default function CustomizeScreen() {
                     },
                   ]}
                 >
-                  <Edit3 size={14} color={theme.colors.accent} />
+                  {configured ? (
+                    <Edit3 size={14} color={theme.colors.accent} />
+                  ) : (
+                    <Plus size={14} color={theme.colors.accent} />
+                  )}
                 </Pressable>
               </View>
             </Surface>
@@ -219,7 +259,7 @@ export default function CustomizeScreen() {
       <Surface variant="default" padding="md" radius="lg" style={styles.card}>
         <View style={[styles.blockHeader, { flexDirection: rowDirection }]}>
           <Palette size={16} color={theme.colors.accent} />
-          <Typography variant="subheadline">
+          <Typography variant="subheadline" style={styles.flex1}>
             {t('settings:customize.themeModeTitle')}
           </Typography>
         </View>
@@ -238,7 +278,7 @@ export default function CustomizeScreen() {
 
         <View style={[styles.blockHeader, { flexDirection: rowDirection }]}>
           <Sparkles size={16} color={theme.colors.accent} />
-          <Typography variant="subheadline">
+          <Typography variant="subheadline" style={styles.flex1}>
             {t('settings:customize.systemAccentTitle')}
           </Typography>
         </View>
@@ -254,7 +294,7 @@ export default function CustomizeScreen() {
       <Surface variant="default" padding="md" radius="lg" style={styles.card}>
         <View style={[styles.blockHeader, { flexDirection: rowDirection }]}>
           <Vibrate size={16} color={theme.colors.accent} />
-          <Typography variant="subheadline">
+          <Typography variant="subheadline" style={styles.flex1}>
             {t('settings:customize.hapticIntensityTitle')}
           </Typography>
         </View>
@@ -339,6 +379,9 @@ const styles = StyleSheet.create({
     width: '100%',
     alignItems: 'center',
     gap: 8,
+  },
+  flex1: {
+    flex: 1,
   },
   divider: {
     height: 1,

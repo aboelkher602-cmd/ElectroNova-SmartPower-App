@@ -130,10 +130,9 @@
     "roomName": "Workspace",
     "displayName": "Primary Account",
     "homeName": "My Smart Home",
-    "outlet1Name": "Studio Display",
-    "outlet2Name": "Task Lamp",
-    "outlet3Name": "Audio Monitors",
-    "outlet4Name": "Network Switch"
+    "outlet1Name": "Desk Lamp",
+    "unassignedOutlet": "Outlet 0{{number}} · Add device",
+    "addDeviceHint": "Add Device"
   },
   "rooms": {
     "workspace": "Workspace",
@@ -200,7 +199,13 @@
     "smartnestUsernameRequired": "Smartnest username is required.",
     "smartnestApiKeyRequired": "Smartnest API key is required.",
     "smartnestOutletRequired": "Enter at least one Smartnest Outlet Device ID (Outlets 1–4).",
-    "smartnestOutletUnconfigured": "Smartnest Device ID is not configured for the selected outlet."
+    "smartnestOutletUnconfigured": "Smartnest Device ID is not configured for the selected outlet.",
+    "smartnestAuthFailedWithId": "Smartnest declined sign-in for Device ID \"{{deviceId}}\" — check for an API Key mismatch, or verify whether this Smartnest Device ID was deleted or blocked.",
+    "smartnestAuthFailedGeneric": "Smartnest declined sign-in — check for an API Key mismatch, or verify whether your Smartnest Device ID was deleted or blocked.",
+    "smartnestSlotBindPrompt": "Outlet {{channel}} has no Smartnest Device ID bound — please bind or configure it in Settings first.",
+    "smartnestSlotUnboundBadge": "Unbound",
+    "smartnestBindDialogTitle": "Bind Smartnest Device ID",
+    "smartnestBindDialogCta": "Configure IDs"
   },
   "notices": {
     "demoModeActiveTitle": "Demo Mode Active",
@@ -240,6 +245,12 @@
     "languageChangedTitle": "تم تفعيل اللغة العربية",
     "languageChangedEnTitle": "Language Switched to English",
     "rtlAppliedMsg": "Right-to-Left layout is now active.",
-    "ltrAppliedMsg": "Left-to-Right layout is now active."
+    "ltrAppliedMsg": "Left-to-Right layout is now active.",
+    "safetyOverheatTitle": "Safety Alert: Strip Overheating (OVERHEAT)",
+    "safetyOverheatMsg": "High internal strip temperature detected ({{temp}}°C). Check ventilation and connected loads.",
+    "safetyOvercurrentTitle": "Circuit Automatically Disconnected — Current Exceeded 10A Safe Limit",
+    "safetyOvercurrentMsg": "Overcurrent detected ({{amps}}A · {{watts}}W). Disconnect heavy loads before turning outlets back on.",
+    "safetyOverloadTitle": "Safety Alert: Electrical Overload (OVERLOAD)",
+    "safetyOverloadMsg": "High electrical load detected ({{watts}}W · {{amps}}A). Disconnect heavy appliances immediately."
   }
 }

@@ -34,8 +34,12 @@ export class HardwareDeviceService implements IDeviceService {
     return this.repository.setMasterPower(targetState, eligibleOutletIds);
   }
 
-  async syncDeviceState(): Promise<CommandResult<OutletSyncSnapshot>> {
-    return this.repository.syncDeviceState();
+  async syncDeviceState(
+    currentStates?: Record<string, boolean>,
+    _simulation?: unknown,
+    options?: { manual?: boolean }
+  ): Promise<CommandResult<OutletSyncSnapshot>> {
+    return this.repository.syncDeviceState(currentStates, options);
   }
 
   async getDeviceInfo(baseInfo: DeviceInfo): Promise<CommandResult<DeviceInfo>> {

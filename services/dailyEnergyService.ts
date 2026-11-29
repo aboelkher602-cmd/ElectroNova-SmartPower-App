@@ -1,0 +1,373 @@
+import type { PortTelemetry } from '../types';
+import { persistentStorage } from './storage';
+
+export const MIN_PORT_LIMIT_AMPS = 0.5;
+export const MAX_PORT_LIMIT_AMPS = 10.0;
+export const PORT_MIN_LIMIT_AMPS = MIN_PORT_LIMIT_AMPS;
+export const PORT_MAX_LIMIT_AMPS = MAX_PORT_LIMIT_AMPS;
+export const DEFAULT_PORT_LIMIT_AMPS = 10.0;
+export const DEFAULT_LINE_VOLTAGE = 220;
+
+const DAILY_ENERGY_STORAGE_PREFIX = 'electronova-daily-energy-v1';
+const PORT_LIMITS_STORAGE_KEY = 'electronova-port-limits-v1';
+
+export interface DailyPortEnergyRecord {
+  dateKey: string; // YYYY-MM-DD in local time
+  kwhByPort: [number, number, number, number];
+  lastSampleAtMs: [number | null, number | null, number | null, number | null];
+}
+
+let cachedRecord: DailyPortEnergyRecord | null = null;
+
+/**
+ * Formats a timestamp (or current date) as a local `YYYY-MM-DD` date key
+ * so daily energy automatically resets at local midnight.
+ */
+export function getLocalDateKey(nowMs: number = Date.now()): string {
+  const d = new Date(nowMs);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Clamps a per-port software current limit to the allowed [0.5 A, 10.0 A] range,
+ * rounded to 1 decimal place.
+ */
+export function clampPortLimitAmps(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) {
+    return DEFAULT_PORT_LIMIT_AMPS;
+  }
+  const clamped = Math.max(
+    MIN_PORT_LIMIT_AMPS,
+    Math.min(MAX_PORT_LIMIT_AMPS, num)
+  );
+  return Math.round(clamped * 10) / 10;
+}
+
+/**
+ * Normalizes a 4-port limits tuple `[p0, p1, p2, p3]`, clamping each independently
+ * to `0.5 A .. 10.0 A` without forcing equal splits across ports.
+ */
+export function normalizePortLimitsTuple(
+  limits?: (number | undefined | null)[] | null
+): [number, number, number, number] {
+  return [
+    clampPortLimitAmps(limits?.[0] ?? DEFAULT_PORT_LIMIT_AMPS),
+    clampPortLimitAmps(limits?.[1] ?? DEFAULT_PORT_LIMIT_AMPS),
+    clampPortLimitAmps(limits?.[2] ?? DEFAULT_PORT_LIMIT_AMPS),
+    clampPortLimitAmps(limits?.[3] ?? DEFAULT_PORT_LIMIT_AMPS),
+  ];
+}
+
+/**
+ * Creates the initial 4-port telemetry tuple (`ports[0..3]`).
+ */
+export function createInitialPortsTelemetry(
+  limits: [number, number, number, number] = [
+    DEFAULT_PORT_LIMIT_AMPS,
+    DEFAULT_PORT_LIMIT_AMPS,
+    DEFAULT_PORT_LIMIT_AMPS,
+    DEFAULT_PORT_LIMIT_AMPS,
+  ]
+): [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry] {
+  const norm = normalizePortLimitsTuple(limits);
+  return [
+    {
+      i: 0,
+      a: null,
+      w: null,
+      kwh: 0,
+      maxA: norm[0],
+      tripped: false,
+      tripAmps: null,
+      sensorOk: true,
+    },
+    {
+      i: 1,
+      a: null,
+      w: null,
+      kwh: 0,
+      maxA: norm[1],
+      tripped: false,
+      tripAmps: null,
+      sensorOk: true,
+    },
+    {
+      i: 2,
+      a: null,
+      w: null,
+      kwh: 0,
+      maxA: norm[2],
+      tripped: false,
+      tripAmps: null,
+      sensorOk: true,
+    },
+    {
+      i: 3,
+      a: null,
+      w: null,
+      kwh: 0,
+      maxA: norm[3],
+      tripped: false,
+      tripAmps: null,
+      sensorOk: true,
+    },
+  ];
+}
+
+/**
+ * Calculates live consumed power in Watts (`portCurrentAmps * voltage`, defaulting voltage to 220V).
+ */
+export function calculatePortPowerWatts(
+  currentAmps: number | null | undefined,
+  voltage: number = DEFAULT_LINE_VOLTAGE,
+  reportedWatts?: number | null
+): number {
+  if (
+    typeof reportedWatts === 'number' &&
+    Number.isFinite(reportedWatts) &&
+    reportedWatts >= 0
+  ) {
+    return Math.round(reportedWatts);
+  }
+  if (
+    currentAmps === null ||
+    currentAmps === undefined ||
+    !Number.isFinite(currentAmps)
+  ) {
+    return 0;
+  }
+  const safeV =
+    Number.isFinite(voltage) && voltage > 0 ? voltage : DEFAULT_LINE_VOLTAGE;
+  return Math.round(Math.max(0, currentAmps) * safeV);
+}
+
+export interface PortLoadBarParams {
+  currentAmps: number | null;
+  maxAmps: number;
+  tripped?: boolean;
+  sensorsReady?: boolean;
+  sensorOk?: boolean;
+}
+
+export interface PortLoadBarStatus {
+  ratio: number;
+  percent: number;
+  percentage: number;
+  tier: 'safe' | 'warn' | 'danger';
+  tone: 'green' | 'amber' | 'red';
+  color: string;
+}
+
+/**
+ * Resolves the 3px dynamic load bar percentage and color tier:
+ * - green (`#10B981`): `< 70%`
+ * - amber (`#F59E0B`): `70% – 89%`
+ * - red (`#EF4444`): `>= 90%` or `tripped`
+ */
+export function resolvePortLoadBarStatus(
+  paramsOrCurrentAmps: PortLoadBarParams | number | null | undefined,
+  maxAmpsArg?: number,
+  trippedArg?: boolean
+): PortLoadBarStatus {
+  const params: PortLoadBarParams =
+    typeof paramsOrCurrentAmps === 'object' && paramsOrCurrentAmps !== null
+      ? paramsOrCurrentAmps
+      : {
+          currentAmps:
+            typeof paramsOrCurrentAmps === 'number'
+              ? paramsOrCurrentAmps
+              : null,
+          maxAmps: maxAmpsArg ?? DEFAULT_PORT_LIMIT_AMPS,
+          tripped: trippedArg,
+        };
+  const safeMax = clampPortLimitAmps(params.maxAmps);
+  const ready = params.sensorsReady !== false && params.sensorOk !== false;
+  const amps =
+    ready && params.currentAmps !== null && Number.isFinite(params.currentAmps)
+      ? Math.max(0, params.currentAmps)
+      : 0;
+  const ratio = safeMax > 0 ? amps / safeMax : 0;
+  const percent = params.tripped
+    ? 100
+    : Math.min(100, Math.max(0, ratio * 100));
+
+  if (params.tripped || ratio >= 0.9) {
+    return {
+      ratio,
+      percent,
+      percentage: percent,
+      tier: 'danger',
+      tone: 'red',
+      color: '#EF4444',
+    };
+  }
+  if (ratio >= 0.7) {
+    return {
+      ratio,
+      percent,
+      percentage: percent,
+      tier: 'warn',
+      tone: 'amber',
+      color: '#F59E0B',
+    };
+  }
+  return {
+    ratio,
+    percent,
+    percentage: percent,
+    tier: 'safe',
+    tone: 'green',
+    color: '#10B981',
+  };
+}
+
+function createFreshDailyRecord(dateKey: string): DailyPortEnergyRecord {
+  return {
+    dateKey,
+    kwhByPort: [0, 0, 0, 0],
+    lastSampleAtMs: [null, null, null, null],
+  };
+}
+
+export async function loadDailyEnergyRecord(
+  nowMs: number = Date.now()
+): Promise<DailyPortEnergyRecord> {
+  const todayKey = getLocalDateKey(nowMs);
+  if (cachedRecord && cachedRecord.dateKey === todayKey) {
+    return cachedRecord;
+  }
+
+  const storageKey = `${DAILY_ENERGY_STORAGE_PREFIX}:${todayKey}`;
+  try {
+    const raw = await persistentStorage.getItem(storageKey);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<DailyPortEnergyRecord>;
+      if (parsed && parsed.dateKey === todayKey && Array.isArray(parsed.kwhByPort)) {
+        cachedRecord = {
+          dateKey: todayKey,
+          kwhByPort: [
+            Number(parsed.kwhByPort[0]) || 0,
+            Number(parsed.kwhByPort[1]) || 0,
+            Number(parsed.kwhByPort[2]) || 0,
+            Number(parsed.kwhByPort[3]) || 0,
+          ],
+          lastSampleAtMs: Array.isArray(parsed.lastSampleAtMs)
+            ? [
+                parsed.lastSampleAtMs[0] ?? null,
+                parsed.lastSampleAtMs[1] ?? null,
+                parsed.lastSampleAtMs[2] ?? null,
+                parsed.lastSampleAtMs[3] ?? null,
+              ]
+            : [null, null, null, null],
+        };
+        return cachedRecord;
+      }
+    }
+  } catch {
+    // Fall back to fresh record
+  }
+
+  cachedRecord = createFreshDailyRecord(todayKey);
+  return cachedRecord;
+}
+
+/**
+ * Synchronously updates and returns the daily kWh for a given port (`0..3`),
+ * preferring `reportedKwh` from the ESP32 when provided, and falling back to
+ * a local `YYYY-MM-DD` trapezoidal/step energy integrator in AsyncStorage that
+ * automatically resets at local midnight.
+ */
+export function accumulatePortDailyEnergySync(params: {
+  portIndex: 0 | 1 | 2 | 3;
+  reportedKwh?: number | null;
+  powerWatts: number | null;
+  nowMs?: number;
+}): number {
+  const nowMs = params.nowMs ?? Date.now();
+  const todayKey = getLocalDateKey(nowMs);
+
+  if (!cachedRecord || cachedRecord.dateKey !== todayKey) {
+    cachedRecord = createFreshDailyRecord(todayKey);
+  }
+
+  const idx = params.portIndex;
+
+  if (
+    typeof params.reportedKwh === 'number' &&
+    Number.isFinite(params.reportedKwh) &&
+    params.reportedKwh >= 0
+  ) {
+    const rounded = Math.round(params.reportedKwh * 1000) / 1000;
+    cachedRecord.kwhByPort[idx] = rounded;
+    cachedRecord.lastSampleAtMs[idx] = nowMs;
+    persistDailyRecordAsync(cachedRecord);
+    return rounded;
+  }
+
+  const prevMs = cachedRecord.lastSampleAtMs[idx];
+  cachedRecord.lastSampleAtMs[idx] = nowMs;
+
+  if (
+    params.powerWatts !== null &&
+    Number.isFinite(params.powerWatts) &&
+    params.powerWatts > 0 &&
+    prevMs !== null &&
+    nowMs > prevMs
+  ) {
+    // Cap single integration step at 5 minutes so long offline gaps do not overestimate
+    const elapsedHours = Math.min(nowMs - prevMs, 5 * 60 * 1000) / 3_600_000;
+    const addedKwh = (params.powerWatts / 1000) * elapsedHours;
+    cachedRecord.kwhByPort[idx] =
+      Math.round((cachedRecord.kwhByPort[idx] + addedKwh) * 10000) / 10000;
+    persistDailyRecordAsync(cachedRecord);
+  }
+
+  return Math.round(cachedRecord.kwhByPort[idx] * 100) / 100;
+}
+
+function persistDailyRecordAsync(record: DailyPortEnergyRecord): void {
+  const storageKey = `${DAILY_ENERGY_STORAGE_PREFIX}:${record.dateKey}`;
+  void Promise.resolve(
+    persistentStorage.setItem(storageKey, JSON.stringify(record))
+  ).catch(() => {});
+}
+
+export function resetDailyEnergyCacheForTests(dateKey?: string): void {
+  cachedRecord = dateKey ? createFreshDailyRecord(dateKey) : null;
+}
+
+export async function savePersistedPortLimits(
+  limits: [number, number, number, number]
+): Promise<void> {
+  const normalized = normalizePortLimitsTuple(limits);
+  await persistentStorage.setItem(
+    PORT_LIMITS_STORAGE_KEY,
+    JSON.stringify(normalized)
+  );
+}
+
+export async function loadPersistedPortLimits(): Promise<
+  [number, number, number, number]
+> {
+  try {
+    const raw = await persistentStorage.getItem(PORT_LIMITS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        return normalizePortLimitsTuple(parsed as number[]);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return [
+    DEFAULT_PORT_LIMIT_AMPS,
+    DEFAULT_PORT_LIMIT_AMPS,
+    DEFAULT_PORT_LIMIT_AMPS,
+    DEFAULT_PORT_LIMIT_AMPS,
+  ];
+}

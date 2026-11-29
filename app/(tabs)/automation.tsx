@@ -5,7 +5,7 @@ import {
   RotateCcw,
   Trash2,
 } from 'lucide-react-native';
-import React, { useState } from 'react';
+import React, { memo, useCallback, useState } from 'react';
 import { Pressable, StyleSheet, TextInput, View } from 'react-native';
 import { ApplianceIcon } from '../../components/device/ApplianceIcon';
 import { Badge } from '../../components/ui/Badge';
@@ -25,20 +25,319 @@ import { ALL_WEEKDAYS } from '../../constants/defaults';
 import { useHaptics } from '../../hooks/useHaptics';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
-import { useAutomationStore } from '../../store/useAutomationStore';
+import {
+  MAX_AUTOMATION_RULES,
+  useAutomationStore,
+} from '../../store/useAutomationStore';
 import { useDeviceStore } from '../../store/useDeviceStore';
 import { resolveAccentColor } from '../../theme';
-import type { AutomationAction, AutomationRule, Weekday } from '../../types';
+import type {
+  AppLanguage,
+  AutomationAction,
+  AutomationRule,
+  Outlet,
+  Weekday,
+} from '../../types';
 import {
   addMinutesToTime,
   computeDurationMinutes,
   formatChannelCode,
   formatDurationLabel,
+  formatTime12Hour,
+  getOutletDisplayName,
+  isOutletConfigured,
   localizeDefaultLabel,
 } from '../../utils/format';
 
 const DURATION_PRESETS = [30, 60, 120, 180, 240] as const;
 const WORKDAYS: Weekday[] = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu'];
+
+interface RoutineCardProps {
+  rule: AutomationRule;
+  targetOutlet?: Outlet;
+  language: AppLanguage;
+  isRTL: boolean;
+  rowDirection: 'row' | 'row-reverse';
+  alignStart: 'flex-start' | 'flex-end';
+  onEdit: (rule: AutomationRule) => void;
+  onToggle: (ruleId: string) => void;
+  onDelete: (ruleId: string, ruleName: string) => void;
+}
+
+const RoutineCard = memo(function RoutineCard({
+  rule,
+  targetOutlet,
+  language,
+  isRTL,
+  rowDirection,
+  alignStart,
+  onEdit,
+  onToggle,
+  onDelete,
+}: RoutineCardProps) {
+  const theme = useTheme();
+  const { t } = useTranslation();
+  const activeAccent = resolveAccentColor(theme.accentId, theme.mode);
+
+  const isWindow = rule.action === 'time_window' && Boolean(rule.endTime);
+  const isTurnOn = rule.action === 'turn_on' || isWindow;
+
+  const statusBarColor = !rule.enabled
+    ? theme.colors.ledOff
+    : activeAccent.color;
+
+  const windowDurationText = isWindow
+    ? formatDurationLabel(
+        computeDurationMinutes(rule.time, rule.endTime!),
+        language
+      )
+    : '';
+
+  const badgeLabel = isWindow
+    ? t('dashboard:automation.windowBadge', {
+        duration: windowDurationText,
+      })
+    : isTurnOn
+      ? t('common:actions.turnOn')
+      : t('common:actions.turnOff');
+
+  const targetLabel =
+    rule.targetType === 'master'
+      ? t('dashboard:automation.masterBusTarget')
+      : targetOutlet
+        ? isOutletConfigured(targetOutlet)
+          ? `${formatChannelCode(targetOutlet.channelNumber)} · ${localizeDefaultLabel(
+              targetOutlet.name
+            )}`
+          : getOutletDisplayName(targetOutlet)
+        : t('dashboard:automation.channelTarget');
+
+  return (
+    <Surface
+      variant="default"
+      padding="none"
+      radius="lg"
+      style={[
+        styles.ruleShell,
+        {
+          backgroundColor: theme.colors.surface,
+          borderColor: rule.enabled
+            ? theme.colors.borderDefault
+            : theme.colors.borderSubtle,
+        },
+      ]}
+    >
+      <View style={[styles.cardInner, { flexDirection: rowDirection }]}>
+        {/* Vertical Reactive Accent Status Rail */}
+        <View
+          style={[
+            styles.statusRail,
+            { backgroundColor: statusBarColor },
+          ]}
+        />
+
+        <View style={styles.cardContent}>
+          <View style={[styles.ruleTop, { flexDirection: rowDirection }]}>
+            <Pressable
+              onPress={() => onEdit(rule)}
+              style={[styles.primaryInfo, { alignItems: alignStart }]}
+            >
+              <View
+                style={[
+                  styles.timeActionRow,
+                  { flexDirection: rowDirection },
+                ]}
+              >
+                <Typography
+                  variant="display"
+                  color={
+                    rule.enabled
+                      ? theme.colors.textPrimary
+                      : theme.colors.textTertiary
+                  }
+                  style={[
+                    styles.timeText,
+                    isWindow ? styles.windowTimeText : null,
+                    { writingDirection: 'ltr' },
+                  ]}
+                >
+                  {isWindow
+                    ? `${formatTime12Hour(rule.time, language)} → ${formatTime12Hour(rule.endTime!, language)}`
+                    : formatTime12Hour(rule.time, language)}
+                </Typography>
+
+                <Badge
+                  label={badgeLabel}
+                  tone={
+                    !rule.enabled
+                      ? 'neutral'
+                      : isTurnOn
+                        ? 'online'
+                        : 'warning'
+                  }
+                  showDot={rule.enabled}
+                />
+              </View>
+
+              {/* Target Outlet / Master Bus Row */}
+              <View
+                style={[
+                  styles.targetRow,
+                  { flexDirection: rowDirection },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.targetIconWell,
+                    {
+                      backgroundColor: rule.enabled
+                        ? theme.accentMuted
+                        : theme.colors.surfaceRecessed,
+                      borderColor: rule.enabled
+                        ? theme.accentBorder
+                        : theme.colors.borderSubtle,
+                    },
+                  ]}
+                >
+                  {targetOutlet ? (
+                    <ApplianceIcon
+                      name={targetOutlet.icon}
+                      size={22}
+                      isOn={rule.enabled}
+                      accentColor={theme.accent}
+                      instanceId={`rule_${rule.id}`}
+                    />
+                  ) : (
+                    <Power
+                      size={15}
+                      color={
+                        rule.enabled
+                          ? theme.accent
+                          : theme.colors.textTertiary
+                      }
+                    />
+                  )}
+                </View>
+
+                <View
+                  style={[
+                    styles.targetTextCol,
+                    { alignItems: alignStart },
+                  ]}
+                >
+                  <Typography
+                    variant="subheadline"
+                    color={
+                      rule.enabled
+                        ? theme.colors.textPrimary
+                        : theme.colors.textSecondary
+                    }
+                    numberOfLines={1}
+                    align={isRTL ? 'right' : 'left'}
+                    style={styles.fullWidth}
+                  >
+                    {targetLabel}
+                  </Typography>
+                  <Typography
+                    variant="small"
+                    tone="secondary"
+                    numberOfLines={1}
+                    align={isRTL ? 'right' : 'left'}
+                    style={styles.fullWidth}
+                  >
+                    {rule.name}
+                  </Typography>
+                </View>
+              </View>
+            </Pressable>
+
+            <Switch
+              value={rule.enabled}
+              onValueChange={() => onToggle(rule.id)}
+              accentColor={theme.accent}
+              accessibilityLabel={rule.name}
+            />
+          </View>
+
+          {/* Footer: Visual 7-Day Schedule Strip & Delete Action */}
+          <View
+            style={[
+              styles.ruleFooter,
+              {
+                flexDirection: rowDirection,
+                borderTopColor: theme.colors.borderSubtle,
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.weekdayStrip,
+                { flexDirection: rowDirection },
+              ]}
+            >
+              {rule.days.length === 0 ? (
+                <Badge
+                  label={t('dashboard:automation.repeatOneTime')}
+                  tone={rule.enabled ? 'accent' : 'neutral'}
+                />
+              ) : (
+                ALL_WEEKDAYS.map((day) => {
+                  const activeDay = rule.days.includes(day);
+                  return (
+                    <View
+                      key={day}
+                      style={[
+                        styles.dayPill,
+                        {
+                          backgroundColor:
+                            activeDay && rule.enabled
+                              ? theme.accentMuted
+                              : theme.colors.surfaceRecessed,
+                          borderColor:
+                            activeDay && rule.enabled
+                              ? theme.accentBorder
+                              : theme.colors.borderSubtle,
+                        },
+                      ]}
+                    >
+                      <Typography
+                        variant="caption"
+                        color={
+                          activeDay
+                            ? rule.enabled
+                              ? theme.accent
+                              : theme.colors.textSecondary
+                            : theme.colors.textTertiary
+                        }
+                        align="center"
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.75}
+                        style={styles.dayPillText}
+                      >
+                        {t(`common:weekdays.${day}`)}
+                      </Typography>
+                    </View>
+                  );
+                })
+              )}
+            </View>
+
+            <Pressable
+              onPress={() => onDelete(rule.id, rule.name)}
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel={t('common:actions.delete')}
+              style={styles.deleteBtn}
+            >
+              <Trash2 size={16} color={theme.colors.textTertiary} />
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Surface>
+  );
+});
 
 export default function AutomationScreen() {
   const theme = useTheme();
@@ -71,6 +370,8 @@ export default function AutomationScreen() {
     'Fri',
   ]);
 
+  const isAtLimit = rules.length >= MAX_AUTOMATION_RULES;
+
   const toggleDay = (day: Weekday) => {
     haptics.triggerSelection();
     setDays((prev) =>
@@ -79,8 +380,17 @@ export default function AutomationScreen() {
   };
 
   const handleOpenBuilder = () => {
+    if (rules.length >= MAX_AUTOMATION_RULES) {
+      haptics.triggerError();
+      showNotice(
+        'warning',
+        t('dashboard:automation.limitReachedTitle'),
+        t('dashboard:automation.limitReachedMsg')
+      );
+      return;
+    }
     setEditingRuleId(null);
-    setName(t('dashboard:automation.sample1Name'));
+    setName('');
     setTargetType('outlet');
     setTargetOutletId(outlets[0]?.id ?? 'outlet-1');
     setAction('turn_on');
@@ -90,56 +400,72 @@ export default function AutomationScreen() {
     setBuilderOpen(true);
   };
 
-  const handleEditRule = (rule: AutomationRule) => {
-    haptics.triggerSelection();
-    setEditingRuleId(rule.id);
-    setName(rule.name);
-    setTargetType(rule.targetType);
-    setTargetOutletId(rule.targetOutletId ?? outlets[0]?.id ?? 'outlet-1');
-    setAction(rule.action);
-    setTime(rule.time);
-    setEndTime(rule.endTime ?? addMinutesToTime(rule.time, 120));
-    setDays(rule.days);
-    setBuilderOpen(true);
-  };
+  const handleEditRule = useCallback(
+    (rule: AutomationRule) => {
+      haptics.triggerSelection();
+      setEditingRuleId(rule.id);
+      setName(rule.name);
+      setTargetType(rule.targetType);
+      setTargetOutletId(rule.targetOutletId ?? outlets[0]?.id ?? 'outlet-1');
+      setAction(rule.action);
+      setTime(rule.time);
+      setEndTime(rule.endTime ?? addMinutesToTime(rule.time, 120));
+      setDays(rule.days);
+      setBuilderOpen(true);
+    },
+    [haptics, outlets]
+  );
 
   const handleSaveRule = () => {
-    const trimmed = name.trim();
-    if (!trimmed) return;
-
     const targetOutlet = outlets.find((o) => o.id === targetOutletId);
     const outletName = targetOutlet
-      ? localizeDefaultLabel(targetOutlet.name)
+      ? getOutletDisplayName(targetOutlet)
       : t('dashboard:automation.channelTarget');
+
+    const targetDisplayName =
+      targetType === 'master'
+        ? t('dashboard:automation.masterBusTarget')
+        : outletName;
+
+    const actionDisplayName =
+      action === 'turn_off'
+        ? t('common:actions.turnOff')
+        : t('common:actions.turnOn');
+
+    const finalName =
+      name.trim() || `${actionDisplayName} ${targetDisplayName}`;
+
+    const displayStart = formatTime12Hour(time, language);
+    const displayEnd = formatTime12Hour(endTime, language);
 
     const desc =
       action === 'time_window'
         ? targetType === 'master'
           ? t('dashboard:automation.generatedMasterWindowDesc', {
-              start: time,
-              end: endTime,
+              start: displayStart,
+              end: displayEnd,
             })
           : t('dashboard:automation.generatedWindowDesc', {
               name: outletName,
-              start: time,
-              end: endTime,
+              start: displayStart,
+              end: displayEnd,
             })
         : targetType === 'master'
           ? t(
               action === 'turn_on'
                 ? 'dashboard:automation.generatedMasterOnDesc'
                 : 'dashboard:automation.generatedMasterOffDesc',
-              { time }
+              { time: displayStart }
             )
           : t(
               action === 'turn_on'
                 ? 'dashboard:automation.generatedOutletOnDesc'
                 : 'dashboard:automation.generatedOutletOffDesc',
-              { name: outletName, time }
+              { name: outletName, time: displayStart }
             );
 
     const payload = {
-      name: trimmed,
+      name: finalName,
       description: desc,
       targetType,
       targetOutletId: targetType === 'outlet' ? targetOutletId : undefined,
@@ -152,7 +478,17 @@ export default function AutomationScreen() {
     if (editingRuleId) {
       updatePreviewRule(editingRuleId, payload);
     } else {
-      addPreviewRule(payload);
+      const created = addPreviewRule(payload);
+      if (!created) {
+        haptics.triggerError();
+        showNotice(
+          'warning',
+          t('dashboard:automation.limitReachedTitle'),
+          t('dashboard:automation.limitReachedMsg')
+        );
+        setBuilderOpen(false);
+        return;
+      }
     }
 
     haptics.triggerSuccess();
@@ -165,15 +501,18 @@ export default function AutomationScreen() {
     setEditingRuleId(null);
   };
 
-  const handleDeleteRule = (ruleId: string, ruleName: string) => {
-    haptics.triggerSelection();
-    deletePreviewRule(ruleId);
-    showNotice(
-      'info',
-      t('common:notices.scheduleDeletedTitle'),
-      t('common:notices.scheduleDeletedMsg', { name: ruleName })
-    );
-  };
+  const handleDeleteRule = useCallback(
+    (ruleId: string, ruleName: string) => {
+      haptics.triggerSelection();
+      deletePreviewRule(ruleId);
+      showNotice(
+        'info',
+        t('common:notices.scheduleDeletedTitle'),
+        t('common:notices.scheduleDeletedMsg', { name: ruleName })
+      );
+    },
+    [deletePreviewRule, haptics, showNotice, t]
+  );
 
   return (
     <ScreenContainer>
@@ -181,26 +520,12 @@ export default function AutomationScreen() {
         kicker={t('dashboard:automation.kicker')}
         title={t('dashboard:automation.title')}
         subtitle={t('dashboard:automation.subtitle')}
-        accentDotColor={theme.colors.energyGold}
-        rightBadge={
-          <Badge
-            label={t('dashboard:automation.previewBadge')}
-            tone="warning"
-            showDot
-          />
-        }
-      />
-
-      <StatusBanner
-        tone="info"
-        title={t('dashboard:automation.previewBannerTitle')}
-        message={t('dashboard:automation.previewBannerMsg')}
-        style={styles.banner}
       />
 
       <SectionHeader
         title={t('dashboard:automation.routinesHeader', {
           count: rules.length,
+          max: MAX_AUTOMATION_RULES,
         })}
         subtitle={t('dashboard:automation.routinesSub')}
         right={
@@ -208,11 +533,21 @@ export default function AutomationScreen() {
             label={t('dashboard:automation.newRoutineBtn')}
             variant="primary"
             size="sm"
+            disabled={isAtLimit}
             icon={<Plus size={15} color={theme.colors.onAccent} />}
             onPress={handleOpenBuilder}
           />
         }
       />
+
+      {isAtLimit ? (
+        <StatusBanner
+          tone="warning"
+          title={t('dashboard:automation.limitReachedTitle')}
+          message={t('dashboard:automation.limitReachedMsg')}
+          style={styles.limitBanner}
+        />
+      ) : null}
 
       {rules.length === 0 ? (
         <EmptyState
@@ -231,267 +566,19 @@ export default function AutomationScreen() {
             const targetOutlet = outlets.find(
               (o) => o.id === rule.targetOutletId
             );
-            const isWindow =
-              rule.action === 'time_window' && Boolean(rule.endTime);
-            const isTurnOn = rule.action === 'turn_on' || isWindow;
-            const outletAccent = targetOutlet
-              ? resolveAccentColor(targetOutlet.accentColor, theme.mode)
-              : null;
-
-            const statusBarColor = !rule.enabled
-              ? theme.colors.ledOff
-              : isTurnOn
-                ? theme.colors.statusOnline
-                : theme.colors.statusWarning;
-
-            const windowDurationText = isWindow
-              ? formatDurationLabel(
-                  computeDurationMinutes(rule.time, rule.endTime!),
-                  language
-                )
-              : '';
-
-            const badgeLabel = isWindow
-              ? t('dashboard:automation.windowBadge', {
-                  duration: windowDurationText,
-                })
-              : isTurnOn
-                ? t('common:actions.turnOn')
-                : t('common:actions.turnOff');
-
-            const targetLabel =
-              rule.targetType === 'master'
-                ? t('dashboard:automation.masterBusTarget')
-                : targetOutlet
-                  ? `${formatChannelCode(targetOutlet.channelNumber)} · ${localizeDefaultLabel(
-                      targetOutlet.name
-                    )}`
-                  : t('dashboard:automation.channelTarget');
-
             return (
-              <Surface
+              <RoutineCard
                 key={rule.id}
-                variant="default"
-                padding="none"
-                radius="lg"
-                style={[
-                  styles.ruleShell,
-                  {
-                    borderColor: rule.enabled
-                      ? theme.colors.borderDefault
-                      : theme.colors.borderSubtle,
-                    opacity: rule.enabled ? 1 : 0.72,
-                  },
-                ]}
-              >
-                <View
-                  style={[styles.cardInner, { flexDirection: rowDirection }]}
-                >
-                  {/* Vertical Active Status Rail */}
-                  <View
-                    style={[
-                      styles.statusRail,
-                      { backgroundColor: statusBarColor },
-                    ]}
-                  />
-
-                  <View style={styles.cardContent}>
-                    {/* Primary 2-Second Scannable Row: Time + Action + Target + Switch */}
-                    <View
-                      style={[styles.ruleTop, { flexDirection: rowDirection }]}
-                    >
-                      <Pressable
-                        onPress={() => handleEditRule(rule)}
-                        style={[styles.primaryInfo, { alignItems: alignStart }]}
-                      >
-                        <View
-                          style={[
-                            styles.timeActionRow,
-                            { flexDirection: rowDirection },
-                          ]}
-                        >
-                          <Typography
-                            variant="display"
-                            color={
-                              rule.enabled
-                                ? theme.colors.textPrimary
-                                : theme.colors.textTertiary
-                            }
-                            style={[
-                              styles.timeText,
-                              isWindow ? styles.windowTimeText : null,
-                              { writingDirection: 'ltr' },
-                            ]}
-                          >
-                            {isWindow
-                              ? `${rule.time} → ${rule.endTime}`
-                              : rule.time}
-                          </Typography>
-
-                          <Badge
-                            label={badgeLabel}
-                            tone={
-                              !rule.enabled
-                                ? 'neutral'
-                                : isTurnOn
-                                  ? 'online'
-                                  : 'warning'
-                            }
-                            showDot={rule.enabled}
-                          />
-                        </View>
-
-                        {/* Target Outlet / Master Bus Pill */}
-                        <View
-                          style={[
-                            styles.targetRow,
-                            { flexDirection: rowDirection },
-                          ]}
-                        >
-                          <View
-                            style={[
-                              styles.targetIconWell,
-                              {
-                                backgroundColor:
-                                  outletAccent && rule.enabled
-                                    ? outletAccent.muted
-                                    : theme.colors.surfaceRecessed,
-                                borderColor:
-                                  outletAccent && rule.enabled
-                                    ? outletAccent.color
-                                    : theme.colors.borderSubtle,
-                              },
-                            ]}
-                          >
-                            {targetOutlet ? (
-                              <ApplianceIcon
-                                name={targetOutlet.icon}
-                                size={14}
-                                color={
-                                  outletAccent && rule.enabled
-                                    ? outletAccent.color
-                                    : theme.colors.textSecondary
-                                }
-                              />
-                            ) : (
-                              <Power
-                                size={14}
-                                color={theme.colors.accent}
-                              />
-                            )}
-                          </View>
-
-                          <View
-                            style={[
-                              styles.targetTextCol,
-                              { alignItems: alignStart },
-                            ]}
-                          >
-                            <Typography
-                              variant="subheadline"
-                              numberOfLines={2}
-                              align={isRTL ? 'right' : 'left'}
-                              style={styles.fullWidth}
-                            >
-                              {targetLabel}
-                            </Typography>
-                            <Typography
-                              variant="small"
-                              tone="secondary"
-                              numberOfLines={2}
-                              align={isRTL ? 'right' : 'left'}
-                              style={styles.fullWidth}
-                            >
-                              {rule.name}
-                            </Typography>
-                          </View>
-                        </View>
-                      </Pressable>
-
-                      <Switch
-                        value={rule.enabled}
-                        onValueChange={() => toggleRule(rule.id)}
-                        accessibilityLabel={rule.name}
-                      />
-                    </View>
-
-                    {/* Footer: Visual 7-Day Schedule Strip & Delete Action */}
-                    <View
-                      style={[
-                        styles.ruleFooter,
-                        {
-                          flexDirection: rowDirection,
-                          borderTopColor: theme.colors.borderSubtle,
-                        },
-                      ]}
-                    >
-                      <View
-                        style={[
-                          styles.weekdayStrip,
-                          { flexDirection: rowDirection },
-                        ]}
-                      >
-                        {rule.days.length === 0 ? (
-                          <Badge
-                            label={t('dashboard:automation.repeatOneTime')}
-                            tone={rule.enabled ? 'accent' : 'neutral'}
-                          />
-                        ) : (
-                          ALL_WEEKDAYS.map((day) => {
-                            const activeDay = rule.days.includes(day);
-                            return (
-                              <View
-                                key={day}
-                                style={[
-                                  styles.dayPill,
-                                  {
-                                    backgroundColor:
-                                      activeDay && rule.enabled
-                                        ? theme.colors.accentMuted
-                                        : theme.colors.surfaceRecessed,
-                                    borderColor:
-                                      activeDay && rule.enabled
-                                        ? theme.colors.accent
-                                        : theme.colors.borderSubtle,
-                                  },
-                                ]}
-                              >
-                                <Typography
-                                  variant="caption"
-                                  color={
-                                    activeDay
-                                      ? rule.enabled
-                                        ? theme.colors.accent
-                                        : theme.colors.textSecondary
-                                      : theme.colors.textTertiary
-                                  }
-                                  align="center"
-                                  numberOfLines={1}
-                                  adjustsFontSizeToFit
-                                  minimumFontScale={0.75}
-                                  style={styles.dayPillText}
-                                >
-                                  {t(`common:weekdays.${day}`)}
-                                </Typography>
-                              </View>
-                            );
-                          })
-                        )}
-                      </View>
-
-                      <Pressable
-                        onPress={() => handleDeleteRule(rule.id, rule.name)}
-                        hitSlop={10}
-                        accessibilityRole="button"
-                        accessibilityLabel={t('common:actions.delete')}
-                        style={styles.deleteBtn}
-                      >
-                        <Trash2 size={16} color={theme.colors.textTertiary} />
-                      </Pressable>
-                    </View>
-                  </View>
-                </View>
-              </Surface>
+                rule={rule}
+                targetOutlet={targetOutlet}
+                language={language}
+                isRTL={isRTL}
+                rowDirection={rowDirection}
+                alignStart={alignStart}
+                onEdit={handleEditRule}
+                onToggle={toggleRule}
+                onDelete={handleDeleteRule}
+              />
             );
           })}
         </View>
@@ -604,8 +691,9 @@ export default function AutomationScreen() {
                             : theme.colors.textSecondary
                         }
                       >
-                        {formatChannelCode(o.channelNumber)} ·{' '}
-                        {localizeDefaultLabel(o.name)}
+                        {isOutletConfigured(o)
+                          ? `${formatChannelCode(o.channelNumber)} · ${localizeDefaultLabel(o.name)}`
+                          : getOutletDisplayName(o)}
                       </Typography>
                     </Pressable>
                   );
@@ -708,8 +796,8 @@ export default function AutomationScreen() {
                       computeDurationMinutes(time, endTime),
                       language
                     ),
-                    start: time,
-                    end: endTime,
+                    start: formatTime12Hour(time, language),
+                    end: formatTime12Hour(endTime, language),
                   })}
                 </Typography>
               </View>
@@ -802,21 +890,21 @@ export default function AutomationScreen() {
                       },
                     ]}
                   >
-                    <Typography
-                      variant="caption"
-                      color={
-                        selected
-                          ? theme.colors.onAccent
-                          : theme.colors.textSecondary
-                      }
-                      align="center"
-                      numberOfLines={1}
-                      adjustsFontSizeToFit
-                      minimumFontScale={0.75}
-                      style={{ fontSize: 9.5 }}
-                    >
-                      {t(`common:weekdays.${day}`)}
-                    </Typography>
+                      <Typography
+                        variant="caption"
+                        color={
+                          selected
+                            ? theme.colors.onAccent
+                            : theme.colors.textSecondary
+                        }
+                        align="center"
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.75}
+                        style={styles.dayCircleText}
+                      >
+                        {t(`common:weekdays.${day}`)}
+                      </Typography>
                   </Pressable>
                 );
               })}
@@ -840,8 +928,8 @@ export default function AutomationScreen() {
 }
 
 const styles = StyleSheet.create({
-  banner: {
-    marginBottom: 24,
+  limitBanner: {
+    marginBottom: 14,
   },
   list: {
     gap: 16,
@@ -878,13 +966,12 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
   },
   timeText: {
-    fontSize: 30,
+    fontSize: 26,
     lineHeight: 34,
-    fontVariant: ['tabular-nums'],
   },
   windowTimeText: {
-    fontSize: 22,
-    lineHeight: 28,
+    fontSize: 18,
+    lineHeight: 26,
   },
   targetRow: {
     width: '100%',
@@ -920,8 +1007,9 @@ const styles = StyleSheet.create({
     gap: 3,
   },
   dayPill: {
-    flexShrink: 1,
-    paddingHorizontal: 3,
+    flex: 1,
+    minWidth: 0,
+    paddingHorizontal: 2,
     paddingVertical: 3,
     borderRadius: 6,
     borderWidth: 1,
@@ -929,8 +1017,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   dayPillText: {
+    width: '100%',
     fontSize: 9,
     lineHeight: 13,
+  },
+  dayCircleText: {
+    width: '100%',
+    fontSize: 9.5,
   },
   deleteBtn: {
     width: 28,

@@ -2,6 +2,7 @@ import { useCallback, useMemo } from 'react';
 import {
   deriveDashboardSummary,
   getOrderedOutlets,
+  getVisibleOutletsForHome,
 } from '../features/dashboard/selectors';
 import { useDeviceStore } from '../store/useDeviceStore';
 import { usePreferencesStore } from '../store/usePreferencesStore';
@@ -10,7 +11,8 @@ import { useHaptics } from './useHaptics';
 
 /**
  * Clean application controller hook mediating between UI screens,
- * Zustand state, haptics, and confirmation policies.
+ * focused atomic Zustand state selectors, haptics, and confirmation policies.
+ * Avoids subscribing to high-frequency heartbeat counters so screens stay snappy.
  */
 export function useDeviceController() {
   const outlets = useDeviceStore((s) => s.outlets);
@@ -19,7 +21,6 @@ export function useDeviceController() {
   const lastSyncedAt = useDeviceStore((s) => s.lastSyncedAt);
   const masterCommandStatus = useDeviceStore((s) => s.masterCommandStatus);
   const masterError = useDeviceStore((s) => s.masterError);
-  const pendingOutletIds = useDeviceStore((s) => s.pendingOutletIds);
   const isSyncing = useDeviceStore((s) => s.isSyncing);
   const simulation = useDeviceStore((s) => s.simulation);
   const transportEnvironment = useDeviceStore((s) => s.transportEnvironment);
@@ -30,42 +31,136 @@ export function useDeviceController() {
   const isProbingHardware = useDeviceStore((s) => s.isProbingHardware);
   const connectionLifecycle = useDeviceStore((s) => s.connectionLifecycle);
   const connectionDetail = useDeviceStore((s) => s.connectionDetail);
+  const pairedDeviceId = useDeviceStore((s) => s.pairedDeviceId);
+  const smartnestOutletDeviceIds = useDeviceStore(
+    (s) => s.smartnestOutletDeviceIds
+  );
+  const connectionMode = useDeviceStore((s) => s.connectionMode);
+  const mqttConnected = useDeviceStore((s) => s.mqttConnected);
+  const espOnline = useDeviceStore((s) => s.espOnline);
+  const hardwareOfflineReason = useDeviceStore((s) => s.hardwareOfflineReason);
+  const hasLiveHardwareTruth = useDeviceStore((s) => s.hasLiveHardwareTruth);
+  const telemetry = useDeviceStore((s) => s.telemetry);
+  const ports = useDeviceStore((s) => s.ports);
+  const portLimits = useDeviceStore((s) => s.portLimits);
+  const sensorsReady = useDeviceStore((s) => s.sensorsReady);
+  const sensorFault = useDeviceStore((s) => s.sensorFault);
+  const thermalCut = useDeviceStore((s) => s.thermalCut);
+  const thermalCooldownSec = useDeviceStore((s) => s.thermalCooldownSec);
+  const temperatureC = useDeviceStore((s) => s.temperatureC);
+  const voltage = useDeviceStore((s) => s.voltage);
+  const safetyAlert = useDeviceStore((s) => s.safetyAlert);
 
   const toggleOutletAction = useDeviceStore((s) => s.toggleOutlet);
   const setMasterPowerAction = useDeviceStore((s) => s.setMasterPower);
   const syncDeviceAction = useDeviceStore((s) => s.syncDevice);
+  const setPortCurrentLimit = useDeviceStore((s) => s.setPortCurrentLimit);
+  const setAllPortCurrentLimits = useDeviceStore(
+    (s) => s.setAllPortCurrentLimits
+  );
+  const unlockTrippedPort = useDeviceStore((s) => s.unlockTrippedPort);
+  const presentErrorNotice = useDeviceStore((s) => s.presentErrorNotice);
   const clearOutletError = useDeviceStore((s) => s.clearOutletError);
   const clearMasterError = useDeviceStore((s) => s.clearMasterError);
   const setTransportEnvironment = useDeviceStore((s) => s.setTransportEnvironment);
   const setAutoFallbackEnabled = useDeviceStore((s) => s.setAutoFallbackEnabled);
   const setManualDemoOverride = useDeviceStore((s) => s.setManualDemoOverride);
   const connectHardware = useDeviceStore((s) => s.connectHardware);
+  const pairSmartnestDevice = useDeviceStore((s) => s.pairSmartnestDevice);
+  const updateSmartnestSlotIds = useDeviceStore(
+    (s) => s.updateSmartnestSlotIds
+  );
+  const pairElectronovaCloudDevice = useDeviceStore(
+    (s) => s.pairElectronovaCloudDevice
+  );
+  const clearPairedDevice = useDeviceStore((s) => s.clearPairedDevice);
   const disconnectHardware = useDeviceStore((s) => s.disconnectHardware);
+  const exitDeveloperSimulationMode = useDeviceStore(
+    (s) => s.exitDeveloperSimulationMode
+  );
 
-  const confirmations = usePreferencesStore((s) => s.confirmations);
+  const confirmIndividualOff = usePreferencesStore(
+    (s) => s.confirmations.confirmIndividualOff
+  );
+  const confirmMasterOff = usePreferencesStore(
+    (s) => s.confirmations.confirmMasterOff
+  );
+  const developerMode = usePreferencesStore((s) => s.developerMode);
+  const developerModeUnlocked = usePreferencesStore(
+    (s) => s.developerModeUnlocked
+  );
+  const setDeveloperModePref = usePreferencesStore((s) => s.setDeveloperMode);
+  const unlockDeveloperModePref = usePreferencesStore(
+    (s) => s.unlockDeveloperMode
+  );
+  const lockDeveloperModePref = usePreferencesStore((s) => s.lockDeveloperMode);
   const haptics = useHaptics();
 
-  const orderedOutlets = useMemo(() => getOrderedOutlets(outlets), [outlets]);
-  const summary = useMemo(
-    () => deriveDashboardSummary(orderedOutlets),
-    [orderedOutlets]
+  const setDeveloperMode = useCallback(
+    (enabled: boolean) => {
+      setDeveloperModePref(enabled);
+      if (!enabled) {
+        void exitDeveloperSimulationMode();
+      }
+    },
+    [setDeveloperModePref, exitDeveloperSimulationMode]
   );
+
+  const unlockDeveloperMode = useCallback(() => {
+    unlockDeveloperModePref();
+  }, [unlockDeveloperModePref]);
+
+  const lockDeveloperMode = useCallback(() => {
+    lockDeveloperModePref();
+    void exitDeveloperSimulationMode();
+  }, [lockDeveloperModePref, exitDeveloperSimulationMode]);
+
+  const orderedOutlets = useMemo(() => getOrderedOutlets(outlets), [outlets]);
+  const visibleOutlets = useMemo(
+    () =>
+      getVisibleOutletsForHome({
+        outlets: orderedOutlets,
+        isDemoMode,
+        transportEnvironment,
+        connectionMode,
+        smartnestOutletDeviceIds,
+      }),
+    [
+      orderedOutlets,
+      isDemoMode,
+      transportEnvironment,
+      connectionMode,
+      smartnestOutletDeviceIds,
+    ]
+  );
+  const summary = useMemo(
+    () => deriveDashboardSummary(visibleOutlets),
+    [visibleOutlets]
+  );
+  const visibleSocketCount = isDemoMode ? 4 : visibleOutlets.length;
+  const hasActiveLiveStream =
+    !isDemoMode &&
+    transportEnvironment === 'hardware' &&
+    mqttConnected &&
+    hardwareOfflineReason === null &&
+    (espOnline ||
+      hasLiveHardwareTruth ||
+      (connectionLifecycle === 'connected' && telemetry.updatedAt !== null));
+  const effectiveConnectivity = hasActiveLiveStream ? 'online' : connectivity;
 
   const needsOutletOffConfirmation = useCallback(
     (outlet: Outlet): boolean => {
       if (!outlet.isOn) return false;
-      return confirmations.confirmIndividualOff || outlet.settings.confirmBeforeOff;
+      return confirmIndividualOff || outlet.settings.confirmBeforeOff;
     },
-    [confirmations.confirmIndividualOff]
+    [confirmIndividualOff]
   );
 
   const needsMasterOffConfirmation = useCallback((): boolean => {
-    const activeCount = useDeviceStore
-      .getState()
-      .outlets.filter((o) => o.isOn).length;
+    const activeCount = visibleOutlets.filter((o) => o.isOn).length;
     if (activeCount === 0) return false;
-    return confirmations.confirmMasterOff;
-  }, [confirmations.confirmMasterOff]);
+    return confirmMasterOff;
+  }, [confirmMasterOff, visibleOutlets]);
 
   const executeToggleOutlet = useCallback(
     async (outletId: string, explicitTarget?: boolean) => {
@@ -113,13 +208,18 @@ export function useDeviceController() {
 
   return {
     deviceInfo,
-    outlets: orderedOutlets,
+    outlets: visibleOutlets,
+    visibleOutlets,
+    visibleSocketCount,
+    allOutlets: orderedOutlets,
     summary,
-    connectivity,
+    connectivity: effectiveConnectivity,
+    mqttConnected,
+    espOnline,
+    hardwareOfflineReason,
     lastSyncedAt,
     masterCommandStatus,
     masterError,
-    pendingOutletIds,
     isSyncing,
     simulation,
     transportEnvironment,
@@ -130,18 +230,45 @@ export function useDeviceController() {
     isProbingHardware,
     connectionLifecycle,
     connectionDetail,
-    confirmations,
+    pairedDeviceId,
+    smartnestOutletDeviceIds,
+    connectionMode,
+    telemetry,
+    ports,
+    portLimits,
+    sensorsReady,
+    sensorFault,
+    thermalCut,
+    thermalCooldownSec,
+    temperatureC,
+    voltage,
+    safetyAlert,
+    developerMode,
+    developerModeUnlocked,
+    setDeveloperMode,
+    unlockDeveloperMode,
+    lockDeveloperMode,
     needsOutletOffConfirmation,
     needsMasterOffConfirmation,
     executeToggleOutlet,
     executeMasterPower,
     executeSync,
+    executeSetPortLimit: setPortCurrentLimit,
+    executeUnlockPort: unlockTrippedPort,
+    setPortCurrentLimit,
+    setAllPortCurrentLimits,
+    unlockTrippedPort,
+    presentErrorNotice,
     clearOutletError,
     clearMasterError,
     setTransportEnvironment,
     setAutoFallbackEnabled,
     setManualDemoOverride,
     connectHardware,
+    pairSmartnestDevice,
+    updateSmartnestSlotIds,
+    pairElectronovaCloudDevice,
+    clearPairedDevice,
     disconnectHardware,
   };
 }

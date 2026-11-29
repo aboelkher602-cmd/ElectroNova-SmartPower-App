@@ -30,6 +30,18 @@ export const ARABIC_FONT_STACK = [
   'Tajawal',
 ] as const;
 
+const nativeWeight = (
+  weight: TextStyle['fontWeight']
+): Partial<TextStyle> =>
+  Platform.OS === 'android' ? {} : { fontWeight: weight };
+
+const nativeSpacing = (spacing: number): Partial<TextStyle> =>
+  Platform.OS === 'android' ? { letterSpacing: 0 } : { letterSpacing: spacing };
+
+const nativeTabular = (): Partial<TextStyle> => ({
+  fontVariant: ['tabular-nums'],
+});
+
 /**
  * Production Typography System — Powered by IBM Plex Sans Arabic
  * Hierarchy:
@@ -47,109 +59,109 @@ export const typography = {
     fontFamily: fontBold,
     fontSize: 32,
     lineHeight: 42,
-    fontWeight: '700',
-    letterSpacing: -0.5,
-    fontVariant: ['tabular-nums'],
+    ...nativeWeight('700'),
+    ...nativeSpacing(-0.5),
+    ...nativeTabular(),
   } satisfies TextStyle,
 
   title: {
     fontFamily: fontBold,
     fontSize: 28,
     lineHeight: 38,
-    fontWeight: '700',
-    letterSpacing: -0.3,
-    fontVariant: ['tabular-nums'],
+    ...nativeWeight('700'),
+    ...nativeSpacing(-0.3),
+    ...nativeTabular(),
   } satisfies TextStyle,
 
   sectionTitle: {
     fontFamily: fontSemiBold,
     fontSize: 22,
     lineHeight: 30,
-    fontWeight: '600',
-    letterSpacing: -0.2,
-    fontVariant: ['tabular-nums'],
+    ...nativeWeight('600'),
+    ...nativeSpacing(-0.2),
+    ...nativeTabular(),
   } satisfies TextStyle,
 
   headline: {
     fontFamily: fontSemiBold,
     fontSize: 18,
     lineHeight: 26,
-    fontWeight: '600',
-    letterSpacing: -0.1,
-    fontVariant: ['tabular-nums'],
+    ...nativeWeight('600'),
+    ...nativeSpacing(-0.1),
+    ...nativeTabular(),
   } satisfies TextStyle,
 
   subheadline: {
     fontFamily: fontSemiBold,
     fontSize: 16,
     lineHeight: 24,
-    fontWeight: '600',
+    ...nativeWeight('600'),
     letterSpacing: 0,
-    fontVariant: ['tabular-nums'],
+    ...nativeTabular(),
   } satisfies TextStyle,
 
   body: {
     fontFamily: fontRegular,
     fontSize: 15,
     lineHeight: 23,
-    fontWeight: '400',
+    ...nativeWeight('400'),
     letterSpacing: 0,
-    fontVariant: ['tabular-nums'],
+    ...nativeTabular(),
   } satisfies TextStyle,
 
   bodyMedium: {
     fontFamily: fontMedium,
     fontSize: 15,
     lineHeight: 23,
-    fontWeight: '500',
+    ...nativeWeight('500'),
     letterSpacing: 0,
-    fontVariant: ['tabular-nums'],
+    ...nativeTabular(),
   } satisfies TextStyle,
 
   small: {
     fontFamily: fontRegular,
     fontSize: 13,
     lineHeight: 19,
-    fontWeight: '400',
+    ...nativeWeight('400'),
     letterSpacing: 0,
-    fontVariant: ['tabular-nums'],
+    ...nativeTabular(),
   } satisfies TextStyle,
 
   caption: {
     fontFamily: fontMedium,
     fontSize: 12,
     lineHeight: 18,
-    fontWeight: '500',
-    letterSpacing: 0.1,
-    fontVariant: ['tabular-nums'],
+    ...nativeWeight('500'),
+    ...nativeSpacing(0.1),
+    ...nativeTabular(),
   } satisfies TextStyle,
 
   overline: {
     fontFamily: fontSemiBold,
     fontSize: 12,
     lineHeight: 18,
-    fontWeight: '600',
-    letterSpacing: 0.8,
+    ...nativeWeight('600'),
+    ...nativeSpacing(0.8),
     textTransform: 'uppercase',
-    fontVariant: ['tabular-nums'],
+    ...nativeTabular(),
   } satisfies TextStyle,
 
   mono: {
     fontFamily: fontSemiBold,
     fontSize: 12,
     lineHeight: 17,
-    fontWeight: '600',
-    letterSpacing: 0.4,
-    fontVariant: ['tabular-nums'],
+    ...nativeWeight('600'),
+    ...nativeSpacing(0.4),
+    ...nativeTabular(),
   } satisfies TextStyle,
 
   monoLarge: {
     fontFamily: fontBold,
     fontSize: 14,
     lineHeight: 20,
-    fontWeight: '700',
-    letterSpacing: 0.3,
-    fontVariant: ['tabular-nums'],
+    ...nativeWeight('700'),
+    ...nativeSpacing(0.3),
+    ...nativeTabular(),
   } satisfies TextStyle,
 } as const;
 

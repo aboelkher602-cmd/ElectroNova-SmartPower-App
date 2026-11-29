@@ -16,6 +16,11 @@ export interface AppTheme {
   mode: ResolvedThemeMode;
   isDark: boolean;
   accentId: AccentColorId;
+  accent: string;
+  accentMuted: string;
+  accentGlow: string;
+  accentBorder: string;
+  onAccent: string;
   colors: ColorPalette;
   typography: typeof typography;
   spacing: typeof spacing;
@@ -27,13 +32,19 @@ export interface AppTheme {
 
 export function createTheme(
   mode: ResolvedThemeMode,
-  accentId: AccentColorId = 'cyan'
+  accentId: AccentColorId = 'amber'
 ): AppTheme {
+  const colors = buildColorPalette(mode, accentId);
   return {
     mode,
     isDark: mode === 'dark',
     accentId,
-    colors: buildColorPalette(mode, accentId),
+    accent: colors.accent,
+    accentMuted: colors.accentMuted,
+    accentGlow: colors.accentGlow,
+    accentBorder: colors.accentBorder,
+    onAccent: colors.onAccent,
+    colors,
     typography,
     spacing,
     layout,

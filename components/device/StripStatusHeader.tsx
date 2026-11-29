@@ -1,6 +1,11 @@
-import { Edit3, Mic, RefreshCw, Zap } from 'lucide-react-native';
+import {
+  Edit3,
+  RefreshCw,
+  Sliders,
+  Sparkles,
+} from 'lucide-react-native';
 import React, { memo, useEffect } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, View } from 'react-native';
 import Animated, {
   Easing,
   useAnimatedStyle,
@@ -8,58 +13,56 @@ import Animated, {
   withRepeat,
   withTiming,
 } from 'react-native-reanimated';
-import Svg, {
-  Circle,
-  Defs,
-  Line,
-  LinearGradient,
-  RadialGradient,
-  Rect,
-  Stop,
-} from 'react-native-svg';
+import { canExposePairingSimulation } from '../../constants/developerMode';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
 import { useDeviceStore } from '../../store/useDeviceStore';
+import { usePreferencesStore } from '../../store/usePreferencesStore';
 import type { ConnectivityState, DeviceInfo, Outlet } from '../../types';
-import { getNativeDirectionStyle, getWebDirProp } from '../../utils/direction';
-import { formatRelativeTime, localizeDefaultLabel } from '../../utils/format';
-import { InteractiveStripIllustration } from '../illustrations/InteractiveStripIllustration';
-import { Badge } from '../ui/Badge';
+import { localizeDefaultLabel } from '../../utils/format';
+import { BreathingDot } from '../ui/BreathingDot';
 import { ElectronovaLogo } from '../ui/ElectronovaLogo';
-import { Surface } from '../ui/Surface';
 import { Typography } from '../ui/Typography';
 
 export interface StripStatusHeaderProps {
   deviceInfo: DeviceInfo;
-  outlets: Outlet[];
+  outlets?: Outlet[];
   connectivity: ConnectivityState;
-  lastSyncedAt: string;
+  lastSyncedAt?: string;
   isSyncing: boolean;
+  temperatureC?: number | null;
+  voltage?: number;
+  sensorsReady?: boolean;
+  isThermalLocked?: boolean;
+  isHwUnconfigured?: boolean;
   onSync: () => void;
   onToggleOutlet?: (outlet: Outlet) => void;
   onOpenRename?: () => void;
-  onOpenVoice?: () => void;
+  onOpenQuickScenes?: () => void;
+  onOpenCustomize?: () => void;
+  onOpenPairing?: () => void;
 }
 
 /**
- * Electronova Smart Power Command Center Hero Header
- * - Row 1: Connection status badge + Electronova Environment badge
- * - Row 2: Full-width Main Strip Name (wraps up to 2 lines, never truncates early)
- * - Row 3: Room & last updated description
- * - Row 4: Visually separated Command Action Toolbar (Voice, Edit, Refresh)
- * - Row 5: Interactive 4-outlet power strip schematic
+ * Airy, De-Boxed Flagship Header with Distinct Mode / Connection Pill Badge:
+ * - Clean Top Bar: ELECTRONOVA lockup on right; borderless lightweight icon actions on left.
+ * - Strip Title Row: Crisp device name + subtle inline rename icon.
+ * - Live Telemetry Metadata Line: Distinct tinted rounded pill badge for
+ *   (وضع تجريبي / متصل / غير متصل) + inline 42.1°C · 220V · room/sensor status.
  */
 export const StripStatusHeader = memo(function StripStatusHeader({
   deviceInfo,
-  outlets,
   connectivity,
-  lastSyncedAt,
   isSyncing,
+  temperatureC = null,
+  voltage = 220,
+  sensorsReady = true,
+  isThermalLocked = false,
   onSync,
-  onToggleOutlet,
   onOpenRename,
-  onOpenVoice,
+  onOpenQuickScenes,
+  onOpenCustomize,
 }: StripStatusHeaderProps) {
   const theme = useTheme();
   const { t, isRTL, rowDirection, alignStart } = useTranslation();
@@ -84,393 +87,392 @@ export const StripStatusHeader = memo(function StripStatusHeader({
   }));
 
   const transportEnvironment = useDeviceStore((s) => s.transportEnvironment);
+  const isDemoModeState = useDeviceStore((s) => s.isDemoMode);
   const connectionLifecycle = useDeviceStore((s) => s.connectionLifecycle);
+  const mqttConnected = useDeviceStore((s) => s.mqttConnected);
+  const espOnline = useDeviceStore((s) => s.espOnline);
+  const hardwareOfflineReason = useDeviceStore((s) => s.hardwareOfflineReason);
+  const hasLiveHardwareTruth = useDeviceStore((s) => s.hasLiveHardwareTruth);
+  const telemetryUpdatedAt = useDeviceStore((s) => s.telemetry.updatedAt);
+  const developerMode = usePreferencesStore((s) => s.developerMode);
 
-  const isHardware = transportEnvironment === 'hardware';
+  const isDemoMode = canExposePairingSimulation({
+    developerMode,
+    isDemoMode: isDemoModeState,
+    transportEnvironment,
+  });
+  const isOnline = connectivity === 'online';
+  const hasActiveLiveStream =
+    !isDemoMode &&
+    mqttConnected &&
+    hardwareOfflineReason === null &&
+    (espOnline || hasLiveHardwareTruth || telemetryUpdatedAt !== null);
+  const isHardwareConnected =
+    !isDemoMode &&
+    (hasActiveLiveStream ||
+      (connectionLifecycle === 'connected' && isOnline));
+  const isConnecting =
+    !isDemoMode &&
+    !isHardwareConnected &&
+    (connectionLifecycle === 'connecting' ||
+      connectionLifecycle === 'reconnecting' ||
+      (connectionLifecycle === 'connected' && connectivity === 'syncing'));
 
-  const statusTone =
-    isHardware && connectionLifecycle === 'error'
-      ? 'error'
-      : isHardware &&
-          (connectionLifecycle === 'reconnecting' ||
-            connectionLifecycle === 'connecting')
-        ? 'warning'
-        : connectivity === 'online'
-          ? 'online'
-          : connectivity === 'syncing'
-            ? 'warning'
-            : 'offline';
-
-  const statusLabel =
-    isHardware && connectionLifecycle === 'reconnecting'
-      ? t('common:status.reconnecting')
-      : isHardware && connectionLifecycle === 'error'
-        ? t('common:status.error')
-        : connectivity === 'online'
-          ? t('common:status.online')
-          : connectivity === 'syncing'
-            ? t('common:status.syncing')
-            : t('common:status.offline');
-
-  const environmentLabel =
-    deviceInfo.transportMode === 'local-mock'
-      ? t('dashboard:header.demoMode')
-      : deviceInfo.transportMode === 'hardware-smartnest'
-        ? t('dashboard:header.smartnestCloud')
-        : deviceInfo.transportMode === 'hardware-mqtt-wss'
-          ? t('dashboard:header.mqttWss')
-          : deviceInfo.transportMode === 'hardware-bridge'
-            ? t('dashboard:header.secureBridge')
-            : t('dashboard:header.hwUnconfigured');
+  // Strictly independent semantic status pill palette (Amber for Demo/Connecting, Emerald for Online, Rose for Offline)
+  const statusPillStyle =
+    isDemoMode && isOnline
+      ? {
+          bg: 'rgba(245, 158, 11, 0.15)',
+          border: 'rgba(245, 158, 11, 0.38)',
+          dot: '#F59E0B',
+          text: theme.isDark ? '#FBBF24' : '#B46900',
+          label: t('common:status.demo'),
+        }
+      : isHardwareConnected
+        ? {
+            bg: 'rgba(16, 185, 129, 0.15)',
+            border: 'rgba(16, 185, 129, 0.38)',
+            dot: '#10B981',
+            text: theme.isDark ? '#34D399' : '#0B7A4B',
+            label: 'متصل',
+          }
+        : isConnecting
+          ? {
+              bg: 'rgba(245, 158, 11, 0.15)',
+              border: 'rgba(245, 158, 11, 0.38)',
+              dot: '#F59E0B',
+              text: theme.isDark ? '#FBBF24' : '#B46900',
+              label: 'جارٍ الاتصال',
+            }
+          : {
+              bg: 'rgba(239, 68, 68, 0.15)',
+              border: 'rgba(239, 68, 68, 0.38)',
+              dot: '#EF4444',
+              text: theme.isDark ? '#F87171' : '#C82834',
+              label: 'غير متصل',
+            };
 
   const roomLabel = localizeDefaultLabel(deviceInfo.room);
   const stripName = localizeDefaultLabel(deviceInfo.name);
-  const syncDescription =
-    connectivity === 'offline'
-      ? t('dashboard:header.lastSeen', {
-          time: formatRelativeTime(lastSyncedAt),
-          mode: roomLabel,
-        })
-      : t('dashboard:header.synced', {
-          time: formatRelativeTime(lastSyncedAt),
-          mode: roomLabel,
-        });
 
   return (
-    <Surface
-      variant="default"
-      padding="md"
-      radius="xl"
-      shadow
-      style={[
-        styles.commandHero,
-        {
-          borderColor:
-            connectivity === 'online'
-              ? theme.colors.borderStrong
-              : theme.colors.borderDefault,
-          borderTopColor:
-            connectivity === 'online'
-              ? theme.colors.accent
-              : theme.colors.borderDefault,
-        },
-      ]}
-    >
-      {/* Ambient Hardware Gradient & Circuit Mesh Backdrop */}
-      <View style={styles.heroAmbientBackdrop} pointerEvents="none">
-        <Svg
-          width="100%"
-          height="190"
-          viewBox="0 0 400 190"
-          preserveAspectRatio="none"
-        >
-          <Defs>
-            <RadialGradient id="heroTopOrb" cx="80%" cy="10%" r="75%">
-              <Stop
-                offset="0%"
-                stopColor={theme.colors.accent}
-                stopOpacity={theme.isDark ? '0.24' : '0.10'}
-              />
-              <Stop
-                offset="55%"
-                stopColor="#10B981"
-                stopOpacity={theme.isDark ? '0.07' : '0.03'}
-              />
-              <Stop offset="100%" stopColor="#06070A" stopOpacity="0" />
-            </RadialGradient>
-            <LinearGradient id="heroMeshLine" x1="0" y1="0" x2="1" y2="0">
-              <Stop offset="0%" stopColor={theme.colors.accent} stopOpacity="0" />
-              <Stop
-                offset="50%"
-                stopColor={theme.colors.accent}
-                stopOpacity={theme.isDark ? '0.18' : '0.09'}
-              />
-              <Stop offset="100%" stopColor={theme.colors.accent} stopOpacity="0" />
-            </LinearGradient>
-          </Defs>
-          <Rect x="0" y="0" width="400" height="190" fill="url(#heroTopOrb)" />
-          <Line
-            x1="20"
-            y1="56"
-            x2="380"
-            y2="56"
-            stroke="url(#heroMeshLine)"
-            strokeWidth="1"
-          />
-          <Circle
-            cx="340"
-            cy="34"
-            r="52"
-            stroke={theme.colors.accent}
-            strokeOpacity={theme.isDark ? '0.08' : '0.05'}
-            strokeWidth="1"
-            fill="none"
-          />
-          <Circle
-            cx="340"
-            cy="34"
-            r="84"
-            stroke={theme.colors.accent}
-            strokeOpacity={theme.isDark ? '0.05' : '0.03'}
-            strokeWidth="1"
-            fill="none"
-          />
-        </Svg>
-      </View>
-
-      {/* Top Brand Header: Outer Start EN Logo + ELECTRONOVA Wordmark -> Connection Status Badge */}
-      <View
-        {...getWebDirProp('ltr')}
-        style={[
-          styles.topBadgeRow,
-          getNativeDirectionStyle('ltr'),
-          {
-            flexDirection: isRTL ? 'row-reverse' : 'row',
-          },
-        ]}
-      >
+    <View style={styles.headerWrapper}>
+      {/* Row 1: Clean Top Bar — ELECTRONOVA Brand on Right, Borderless Lightweight Icon Actions on Left */}
+      <View style={[styles.topActionRow, { flexDirection: rowDirection }]}>
         <ElectronovaLogo
           variant="badge"
-          size="lg"
+          size="md"
           showTagline={false}
           style={[
             styles.brandLockup,
             { flexDirection: isRTL ? 'row-reverse' : 'row' },
           ]}
         />
-        <Badge
-          label={statusLabel}
-          tone={statusTone}
-          showDot
-          style={styles.statusPill}
-        />
-      </View>
 
-      {/* Environment Pill Row (balanced for RTL without crowding the logo or status badge) */}
-      <View style={[styles.envRow, { flexDirection: rowDirection }]}>
-        <View
-          style={[
-            styles.brandChip,
-            {
-              flexDirection: rowDirection,
-              backgroundColor: theme.colors.surfaceRecessed,
-              borderColor: theme.colors.borderDefault,
-            },
-          ]}
-        >
-          <Zap size={12} color={theme.colors.accent} />
-          <Typography
-            variant="mono"
-            color={theme.colors.textSecondary}
-            style={{ fontSize: 10.5 }}
+        <View style={[styles.iconActionsGroup, { flexDirection: rowDirection }]}>
+          {onOpenQuickScenes ? (
+            <Pressable
+              onPress={onOpenQuickScenes}
+              unstable_pressDelay={0}
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel={t('dashboard:quickScenes.title')}
+              style={({ pressed }) => [
+                styles.borderlessActionBtn,
+                {
+                  flexDirection: rowDirection,
+                  opacity: pressed ? 0.6 : 1,
+                },
+              ]}
+            >
+              <Sparkles
+                size={15}
+                color={theme.accent}
+                strokeWidth={1.8}
+              />
+              <Typography
+                variant="caption"
+                color={theme.colors.textSecondary}
+                allowFontScaling={false}
+                style={styles.borderlessActionLabel}
+              >
+                {t('dashboard:quickScenes.headerBtn')}
+              </Typography>
+            </Pressable>
+          ) : null}
+
+          {onOpenCustomize ? (
+            <Pressable
+              onPress={onOpenCustomize}
+              unstable_pressDelay={0}
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel={t('dashboard:channels.layoutBtn')}
+              style={({ pressed }) => [
+                styles.borderlessActionBtn,
+                {
+                  flexDirection: rowDirection,
+                  opacity: pressed ? 0.6 : 1,
+                },
+              ]}
+            >
+              <Sliders
+                size={15}
+                color={theme.colors.textSecondary}
+                strokeWidth={1.8}
+              />
+              <Typography
+                variant="caption"
+                tone="secondary"
+                allowFontScaling={false}
+                style={styles.borderlessActionLabel}
+              >
+                ترتيب
+              </Typography>
+            </Pressable>
+          ) : null}
+
+          <Pressable
+            onPress={onSync}
+            disabled={isSyncing}
+            unstable_pressDelay={0}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel={t('common:actions.sync')}
+            style={({ pressed }) => [
+              styles.borderlessIconOnlyBtn,
+              { opacity: pressed ? 0.6 : 1 },
+            ]}
           >
-            {environmentLabel}
-          </Typography>
+            <Animated.View style={spinStyle}>
+              <RefreshCw
+                size={16}
+                color={
+                  isSyncing ? theme.accent : theme.colors.textSecondary
+                }
+                strokeWidth={1.8}
+              />
+            </Animated.View>
+          </Pressable>
         </View>
       </View>
 
-      {/* Row 2: Full-Width Main Strip Name (Wraps up to 2 lines cleanly, strictly right-aligned in RTL) */}
-      <View style={[styles.titleContainer, { alignItems: alignStart }]}>
-        <Typography
-          variant="title"
-          numberOfLines={2}
-          align={isRTL ? 'right' : 'left'}
-          style={styles.mainTitle}
-        >
-          {stripName}
-        </Typography>
+      {/* Row 2: Strip Title + Inline Rename Action */}
+      <View style={[styles.titleRow, { flexDirection: rowDirection }]}>
+        <View style={[styles.titleCol, { alignItems: alignStart }]}>
+          <View style={[styles.nameInlineRow, { flexDirection: rowDirection }]}>
+            <Typography
+              variant="sectionTitle"
+              numberOfLines={1}
+              align={isRTL ? 'right' : 'left'}
+              style={styles.mainTitle}
+            >
+              {stripName}
+            </Typography>
+            {onOpenRename ? (
+              <Pressable
+                onPress={onOpenRename}
+                unstable_pressDelay={0}
+                hitSlop={10}
+                accessibilityRole="button"
+                accessibilityLabel={t('dashboard:header.renameStripHint')}
+                style={styles.editNameBtn}
+              >
+                <Edit3
+                  size={14}
+                  color={theme.colors.textTertiary}
+                  strokeWidth={1.75}
+                />
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
       </View>
 
-      {/* Row 3: Room & Last Sync Description */}
-      <View style={[styles.descriptionContainer, { alignItems: alignStart }]}>
-        <Typography
-          variant="body"
-          tone="secondary"
-          align={isRTL ? 'right' : 'left'}
-          style={styles.fullWidth}
-        >
-          {syncDescription}
-        </Typography>
-      </View>
-
-      {/* Row 4: Single-Row Action Bar (Voice, Edit, Refresh) */}
-      <View style={[styles.actionToolbar, { flexDirection: rowDirection }]}>
-        {onOpenVoice ? (
-          <Pressable
-            onPress={onOpenVoice}
-            accessibilityRole="button"
-            accessibilityLabel={t('dashboard:voice.title')}
-            style={[
-              styles.actionPill,
-              {
-                flexDirection: rowDirection,
-                backgroundColor: theme.colors.accentMuted,
-                borderColor: theme.colors.accentGlow,
-              },
-            ]}
-          >
-            <Mic size={14} color={theme.colors.accent} />
-            <Typography variant="small" tone="accent" numberOfLines={1}>
-              {t('dashboard:voice.headerBtn')}
-            </Typography>
-          </Pressable>
-        ) : null}
-
-        {onOpenRename ? (
-          <Pressable
-            onPress={onOpenRename}
-            accessibilityRole="button"
-            accessibilityLabel={t('dashboard:header.renameStripHint')}
-            style={[
-              styles.actionPill,
-              {
-                flexDirection: rowDirection,
-                backgroundColor: theme.colors.surfaceElevated,
-                borderColor: theme.colors.borderDefault,
-              },
-            ]}
-          >
-            <Edit3 size={14} color={theme.colors.accent} />
-            <Typography variant="small" tone="primary" numberOfLines={1}>
-              {t('common:actions.edit')}
-            </Typography>
-          </Pressable>
-        ) : null}
-
-        <Pressable
-          onPress={onSync}
-          disabled={isSyncing}
-          accessibilityRole="button"
-          accessibilityLabel={t('common:actions.sync')}
+      {/* Row 3: Distinct Status Pill Badge + Live Telemetry Line */}
+      <View style={[styles.telemetryInlineRow, { flexDirection: rowDirection }]}>
+        <View
           style={[
-            styles.actionPill,
+            styles.statusPillBadge,
             {
               flexDirection: rowDirection,
-              backgroundColor: theme.colors.surfaceElevated,
-              borderColor: isSyncing
-                ? theme.colors.accent
-                : theme.colors.borderDefault,
+              backgroundColor: statusPillStyle.bg,
+              borderColor: statusPillStyle.border,
             },
           ]}
         >
-          <Animated.View style={spinStyle}>
-            <RefreshCw
-              size={14}
-              color={
-                isSyncing
-                  ? theme.colors.accent
-                  : theme.colors.textSecondary
-              }
-            />
-          </Animated.View>
+          <BreathingDot
+            color={statusPillStyle.dot}
+            active={isOnline || isConnecting}
+            fast={isConnecting}
+            size={6.5}
+          />
           <Typography
-            variant="small"
-            numberOfLines={1}
-            color={
-              isSyncing ? theme.colors.accent : theme.colors.textSecondary
-            }
+            variant="caption"
+            color={statusPillStyle.text}
+            allowFontScaling={false}
+            style={styles.statusPillText}
           >
-            {isSyncing
-              ? t('common:actions.syncing')
-              : t('common:actions.sync')}
+            {statusPillStyle.label}
           </Typography>
-        </Pressable>
-      </View>
+        </View>
 
-      {/* Row 5: Interactive 4-Outlet Power Strip Schematic Illustration */}
-      <InteractiveStripIllustration
-        sockets={outlets}
-        connectivity={connectivity}
-        onPressSocket={
-          onToggleOutlet
-            ? (socket) => {
-                const match = outlets.find((o) => o.id === socket.id);
-                if (match) {
-                  onToggleOutlet(match);
-                }
-              }
-            : undefined
-        }
-      />
-    </Surface>
+        <Typography
+          variant="mono"
+          color={
+            isThermalLocked
+              ? theme.colors.statusError
+              : theme.isDark
+                ? '#CBD5E1'
+                : theme.colors.textSecondary
+          }
+          allowFontScaling={false}
+          style={styles.tabularMeta}
+        >
+          {temperatureC !== null
+            ? `\u2066${temperatureC.toFixed(1)}°C\u2069`
+            : '\u2066--°C\u2069'}
+        </Typography>
+
+        <Typography
+          variant="caption"
+          tone="tertiary"
+          allowFontScaling={false}
+          style={styles.metaTextSize}
+        >
+          ·
+        </Typography>
+
+        <Typography
+          variant="mono"
+          color={theme.isDark ? '#CBD5E1' : theme.colors.textSecondary}
+          allowFontScaling={false}
+          style={styles.tabularMeta}
+        >
+          {`\u2066${Math.round(voltage)}V\u2069`}
+        </Typography>
+
+        <Typography
+          variant="caption"
+          tone="tertiary"
+          allowFontScaling={false}
+          style={styles.metaTextSize}
+        >
+          ·
+        </Typography>
+
+        <Typography
+          variant="caption"
+          color={theme.isDark ? '#94A3B8' : theme.colors.textTertiary}
+          numberOfLines={1}
+          style={styles.inlineRoomOrSensorText}
+        >
+          {!sensorsReady ? 'الحساسات غير مفعّلة بعد' : roomLabel}
+        </Typography>
+      </View>
+    </View>
   );
 });
 
 const styles = StyleSheet.create({
-  commandHero: {
-    marginBottom: 20,
-    borderTopWidth: 2,
-    overflow: 'hidden',
-    position: 'relative',
+  headerWrapper: {
+    marginBottom: 10,
+    gap: 6,
   },
-  heroAmbientBackdrop: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    height: 190,
-  },
-  topBadgeRow: {
+  topActionRow: {
     width: '100%',
     alignItems: 'center',
     justifyContent: 'space-between',
-    flexWrap: 'nowrap',
-    gap: 8,
-    marginBottom: 10,
+    marginBottom: 2,
   },
   brandLockup: {
     flexShrink: 0,
   },
-  statusPill: {
-    flexShrink: 1,
-    paddingHorizontal: 10,
-    alignSelf: 'center',
-  },
-  envRow: {
-    width: '100%',
+  iconActionsGroup: {
     alignItems: 'center',
-    justifyContent: 'flex-start',
-    marginBottom: 10,
+    gap: 14,
+    flexShrink: 0,
   },
-  brandChip: {
+  borderlessActionBtn: {
+    minHeight: 32,
+    paddingVertical: 4,
+    paddingHorizontal: 2,
     alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 999,
-    borderWidth: 1,
+    justifyContent: 'center',
     gap: 5,
   },
-  titleContainer: {
-    width: '100%',
-    marginBottom: 6,
+  borderlessActionLabel: {
+    fontSize: 12,
+    lineHeight: 16,
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '500' as const }
+      : { fontFamily: 'IBMPlexSansArabic_500Medium' }),
   },
-  mainTitle: {
-    width: '100%',
+  borderlessIconOnlyBtn: {
+    width: 32,
+    height: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  descriptionContainer: {
-    width: '100%',
-    marginBottom: 14,
-  },
-  fullWidth: {
-    width: '100%',
-  },
-  actionToolbar: {
+  titleRow: {
     width: '100%',
     alignItems: 'center',
     justifyContent: 'space-between',
-    flexWrap: 'nowrap',
     gap: 8,
-    marginBottom: 16,
   },
-  actionPill: {
+  titleCol: {
     flex: 1,
-    minHeight: 40,
+    minWidth: 0,
+  },
+  nameInlineRow: {
+    alignItems: 'center',
+    gap: 6,
+    maxWidth: '100%',
+  },
+  mainTitle: {
+    flexShrink: 1,
+  },
+  editNameBtn: {
+    padding: 4,
+  },
+  telemetryInlineRow: {
+    width: '100%',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 2,
+  },
+  statusPillBadge: {
+    flexShrink: 0,
     paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: 12,
+    paddingVertical: 3.5,
+    borderRadius: 999,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
+  },
+  statusPillText: {
+    fontSize: 11.5,
+    lineHeight: 16,
+    paddingHorizontal: 1,
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '600' as const }
+      : { fontFamily: 'IBMPlexSansArabic_600SemiBold' }),
+  },
+  metaTextSize: {
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  tabularMeta: {
+    fontSize: 12.5,
+    lineHeight: 18,
+    writingDirection: 'ltr',
+    fontVariant: ['tabular-nums'],
+  },
+  inlineRoomOrSensorText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 12,
+    lineHeight: 17,
   },
 });

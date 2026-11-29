@@ -1,6 +1,7 @@
 import 'react-native-url-polyfill/auto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { AccountProfile } from '../types';
+import { persistentStorage } from './storage';
 
 export interface SupabaseUserProfileRow {
   google_user_id: string;
@@ -11,9 +12,54 @@ export interface SupabaseUserProfileRow {
   updated_at: string;
 }
 
+export interface SupabaseDeviceRow {
+  id: string;
+  device_id: string;
+  owner_user_id: string;
+  name: string | null;
+  firmware_version: string | null;
+  claimed_at: string;
+}
+
 export interface SupabaseQueryResult<T> {
   data: T | null;
   error: { message: string; code?: string; hint?: string } | null;
+}
+
+export interface SupabaseAuthSessionUser {
+  id?: string;
+  email?: string;
+  user_metadata?: Record<string, unknown>;
+}
+
+export interface SupabaseAuthSession {
+  access_token?: string;
+  refresh_token?: string;
+  user?: SupabaseAuthSessionUser | null;
+}
+
+export interface SupabaseAuthResponse {
+  data?: {
+    session?: SupabaseAuthSession | null;
+    user?: SupabaseAuthSessionUser | null;
+  } | null;
+  error?: { message: string; code?: string; status?: number } | null;
+}
+
+export interface SupabaseAuthClientLike {
+  getSession?: () => Promise<{
+    data?: { session?: SupabaseAuthSession | null } | null;
+    error?: { message: string; code?: string } | null;
+  }>;
+  signInWithIdToken?: (credentials: {
+    provider: 'google';
+    token: string;
+    access_token?: string;
+    nonce?: string;
+  }) => Promise<SupabaseAuthResponse>;
+  signOut?: () => Promise<{
+    error?: { message: string; code?: string } | null;
+  }>;
 }
 
 export interface SupabaseLikeClient {
@@ -35,6 +81,7 @@ export interface SupabaseLikeClient {
       };
     } & PromiseLike<SupabaseQueryResult<unknown>>;
   };
+  auth?: SupabaseAuthClientLike;
 }
 
 let cachedClient: SupabaseClient | null = null;
@@ -96,6 +143,17 @@ export function setSupabaseClientOverride(
   testClientOverride = client;
 }
 
+const supabaseAuthStorage = {
+  getItem: async (key: string): Promise<string | null> =>
+    await persistentStorage.getItem(key),
+  setItem: async (key: string, value: string): Promise<void> => {
+    await persistentStorage.setItem(key, value);
+  },
+  removeItem: async (key: string): Promise<void> => {
+    await persistentStorage.removeItem(key);
+  },
+};
+
 /**
  * Returns a lazily initialized Supabase client when `EXPO_PUBLIC_SUPABASE_URL`
  * and `EXPO_PUBLIC_SUPABASE_ANON_KEY` are configured, or `null` otherwise so
@@ -116,17 +174,48 @@ export function getSupabaseClient(): SupabaseLikeClient | null {
     return cachedClient as unknown as SupabaseLikeClient;
   }
 
-  cachedClient = createClient(url, anonKey, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-      detectSessionInUrl: false,
-    },
-    global: {
-      fetch: (input: URL | RequestInfo, init?: RequestInit) =>
-        globalThis.fetch(input instanceof URL ? input.toString() : input, init),
-    },
-  });
-  cachedConfigKey = configKey;
-  return cachedClient as unknown as SupabaseLikeClient;
+  try {
+    cachedClient = createClient(url, anonKey, {
+      auth: {
+        storage: supabaseAuthStorage,
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: false,
+      },
+      global: {
+        fetch: (input: URL | RequestInfo, init?: RequestInit) =>
+          globalThis.fetch(input instanceof URL ? input.toString() : input, init),
+      },
+    });
+    cachedConfigKey = configKey;
+    return cachedClient as unknown as SupabaseLikeClient;
+  } catch {
+    cachedClient = null;
+    cachedConfigKey = '';
+    return null;
+  }
+}
+
+/**
+ * Resolves the authenticated Supabase Auth user ID (`auth.uid()`, i.e. `session.user.id`)
+ * when a Supabase Auth session is active, falling back gracefully to `fallbackUserId`
+ * for unit tests, mock clients, or offline/local-only mode.
+ */
+export async function resolveSupabaseAuthUserId(
+  client: { auth?: SupabaseAuthClientLike } | null | undefined,
+  fallbackUserId?: string | null
+): Promise<string | null> {
+  if (client?.auth?.getSession) {
+    try {
+      const sessionRes = await client.auth.getSession();
+      const sessionUserId = sessionRes?.data?.session?.user?.id?.trim();
+      if (sessionUserId) {
+        return sessionUserId;
+      }
+    } catch {
+      // Ignore session lookup error and fall back gracefully
+    }
+  }
+  const trimmedFallback = fallbackUserId?.trim();
+  return trimmedFallback ? trimmedFallback : null;
 }

@@ -35,28 +35,30 @@ export const DeviceIcon3D = memo(function DeviceIcon3D({
   const reactId = useId();
   const uid = (instanceId ?? reactId).replace(/[^a-zA-Z0-9_-]/g, '_');
 
-  const metalTop = isOn ? '#5A657A' : '#383F4D';
-  const metalMid = isOn ? '#303746' : '#232833';
-  const metalBot = isOn ? '#1B1F29' : '#14171E';
-  const bezelStroke = isOn ? 'rgba(255,255,255,0.28)' : 'rgba(255,255,255,0.12)';
-  const ledColor = isOn ? accentColor : '#2E3440';
+  const metalTop = isOn ? '#6E7891' : '#434B5C';
+  const metalMid = isOn ? '#3A4254' : '#282D3A';
+  const metalBot = isOn ? '#1D212D' : '#151821';
+  const bezelStroke = isOn ? 'rgba(255,255,255,0.34)' : 'rgba(255,255,255,0.15)';
+  const ledColor = isOn ? accentColor : '#333A4B';
 
-  const idGlow = `d3d_glow_${uid}`;
-  const idMetal = `d3d_metal_${uid}`;
-  const idMetalH = `d3d_metalh_${uid}`;
-  const idScreen = `d3d_scr_${uid}`;
-  const idAccent = `d3d_acc_${uid}`;
+  const stateKey = `${uid}_${isOn ? 'on' : 'off'}`;
+  const idGlow = `d3d_glow_${stateKey}`;
+  const idMetal = `d3d_metal_${stateKey}`;
+  const idMetalH = `d3d_metalh_${stateKey}`;
+  const idScreen = `d3d_scr_${stateKey}`;
+  const idAccent = `d3d_acc_${stateKey}`;
 
   return (
-    <Svg width={size} height={size} viewBox="0 0 48 48">
+    <Svg width={size} height={size} viewBox="0 0 48 48" pointerEvents="none">
       <Defs>
-        <RadialGradient id={idGlow} cx="50%" cy="46%" r="50%">
+        <RadialGradient id={idGlow} cx="50%" cy="50%" r="50%">
           <Stop
             offset="0%"
             stopColor={accentColor}
-            stopOpacity={isOn ? '0.38' : '0'}
+            stopOpacity={isOn ? '0.32' : '0'}
           />
-          <Stop offset="65%" stopColor={accentColor} stopOpacity={isOn ? '0.12' : '0'} />
+          <Stop offset="50%" stopColor={accentColor} stopOpacity={isOn ? '0.10' : '0'} />
+          <Stop offset="78%" stopColor={accentColor} stopOpacity="0" />
           <Stop offset="100%" stopColor={accentColor} stopOpacity="0" />
         </RadialGradient>
 
@@ -109,8 +111,8 @@ export const DeviceIcon3D = memo(function DeviceIcon3D({
         </LinearGradient>
       </Defs>
 
-      {/* Ambient radial glow when ON */}
-      {isOn ? <Circle cx="24" cy="23" r="22" fill={`url(#${idGlow})`} /> : null}
+      {/* Edge-free ambient radial glow when ON (Rect avoids Android SVG Circle anti-alias ring) */}
+      {isOn ? <Rect x="0" y="0" width="48" height="48" fill={`url(#${idGlow})`} /> : null}
 
       {/* Soft 3D ground contact shadow */}
       <Ellipse cx="24" cy="41.5" rx="13" ry="2.6" fill="rgba(0,0,0,0.45)" />

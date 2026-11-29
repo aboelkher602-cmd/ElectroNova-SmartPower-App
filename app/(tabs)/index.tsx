@@ -4,61 +4,62 @@ import {
   ChevronLeft,
   ChevronRight,
   Cpu,
-  ShieldCheck,
+  Flame,
+  Link2,
   Sliders,
-  Sparkles,
-  X,
+  Wifi,
+  WifiOff,
 } from 'lucide-react-native';
 import React, { useCallback, useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, View } from 'react-native';
 import { DeviceRenameSheet } from '../../components/device/DeviceRenameSheet';
+import { Esp32PairingModal } from '../../components/device/Esp32PairingModal';
 import { MasterPowerControl } from '../../components/device/MasterPowerControl';
 import { OutletEditorSheet } from '../../components/device/OutletEditorSheet';
 import { OutletModule } from '../../components/device/OutletModule';
 import { SimulationSheet } from '../../components/device/SimulationSheet';
 import { StripStatusHeader } from '../../components/device/StripStatusHeader';
-import { VoiceControlModal } from '../../components/voice/VoiceControlModal';
-import { BreathingDot } from '../../components/ui/BreathingDot';
+import { QuickScenesModal } from '../../components/QuickScenesModal';
+import { Badge } from '../../components/ui/Badge';
+import { BottomSheet } from '../../components/ui/BottomSheet';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
 import { ScreenContainer } from '../../components/ui/ScreenContainer';
-import { SectionHeader } from '../../components/ui/SectionHeader';
 import { SkeletonCard } from '../../components/ui/SkeletonCard';
 import { StatusBanner } from '../../components/ui/StatusBanner';
 import { Surface } from '../../components/ui/Surface';
 import { Typography } from '../../components/ui/Typography';
-import { APP_VERSION } from '../../constants/defaults';
+import { canExposePairingSimulation } from '../../constants/developerMode';
 import { localizeActivityDescription } from '../../features/activity/helpers';
 import { useDeviceController } from '../../hooks/useDeviceController';
+import { useHaptics } from '../../hooks/useHaptics';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
-import { useActivityStore } from '../../store/useActivityStore';
-import { useDeviceStore } from '../../store/useDeviceStore';
-import { usePreferencesStore } from '../../store/usePreferencesStore';
+import {
+  formatOvercurrentTripWarning,
+  THERMAL_CUTOUT_WARNING_AR,
+  useDeviceStore,
+} from '../../store/useDeviceStore';
 import type { Outlet } from '../../types';
 import {
   formatChannelCode,
-  formatRelativeTime,
-  localizeDefaultLabel,
+  getOutletDisplayName,
+  getOutletShortName,
 } from '../../utils/format';
+import { safeNavigate, safeTriggerAction } from '../../utils/safeNavigate';
 
 export default function ControlDashboardScreen() {
   const theme = useTheme();
+  const haptics = useHaptics();
   const router = useRouter();
   const { t, language, isRTL, rowDirection, alignStart } = useTranslation();
   const controller = useDeviceController();
   const setOfflineMode = useDeviceStore((s) => s.setOfflineMode);
-  const recentEvents = useActivityStore((s) => s.events);
-  const dismissedReleaseVersion = usePreferencesStore(
-    (s) => s.dismissedReleaseVersion
-  );
-  const dismissReleaseVersion = usePreferencesStore(
-    (s) => s.dismissReleaseVersion
-  );
 
   const [simulationOpen, setSimulationOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
-  const [voiceOpen, setVoiceOpen] = useState(false);
-  const showUpdateBanner = dismissedReleaseVersion !== APP_VERSION;
+  const [quickScenesOpen, setQuickScenesOpen] = useState(false);
+  const [pairingModalOpen, setPairingModalOpen] = useState(false);
+  const [quickLimitsOpen, setQuickLimitsOpen] = useState(false);
   const [editingOutlet, setEditingOutlet] = useState<Outlet | null>(null);
   const [pendingConfirmOutlet, setPendingConfirmOutlet] =
     useState<Outlet | null>(null);
@@ -67,9 +68,9 @@ export default function ControlDashboardScreen() {
   const {
     deviceInfo,
     outlets,
+    visibleSocketCount,
     summary,
     connectivity,
-    lastSyncedAt,
     masterCommandStatus,
     masterError,
     isSyncing,
@@ -79,195 +80,300 @@ export default function ControlDashboardScreen() {
     isProbingHardware,
     connectionLifecycle,
     connectionDetail,
+    pairedDeviceId,
+    connectionMode,
+    telemetry,
+    temperatureC,
+    voltage,
+    ports,
+    sensorsReady,
+    sensorFault,
+    thermalCut,
+    thermalCooldownSec,
+    safetyAlert,
+    developerMode,
+    needsOutletOffConfirmation,
+    executeToggleOutlet,
+    needsMasterOffConfirmation,
+    executeMasterPower,
+    executeSync,
+    executeSetPortLimit,
+    executeUnlockPort,
+    clearMasterError,
+    clearOutletError,
   } = controller;
 
-  const isDemoMode = transportEnvironment === 'mock';
+  const isDemoMode = canExposePairingSimulation({
+    developerMode,
+    isDemoMode: controller.isDemoMode,
+    transportEnvironment,
+  });
+  const isAlreadyPaired =
+    connectionMode === 'electronova_cloud' ||
+    Boolean(pairedDeviceId && pairedDeviceId.trim().length > 0);
   const isHwUnconfigured =
-    !isDemoMode && connectionLifecycle === 'unconfigured';
+    !isDemoMode &&
+    !isAlreadyPaired &&
+    connectionLifecycle === 'unconfigured';
 
   const handleToggleOutletRequest = useCallback(
     (outlet: Outlet) => {
-      if (controller.needsOutletOffConfirmation(outlet)) {
+      if (needsOutletOffConfirmation(outlet)) {
         setPendingConfirmOutlet(outlet);
         return;
       }
-      void controller.executeToggleOutlet(outlet.id);
+      void executeToggleOutlet(outlet.id);
     },
-    [controller.needsOutletOffConfirmation, controller.executeToggleOutlet]
+    [needsOutletOffConfirmation, executeToggleOutlet]
   );
 
   const handleMasterToggleRequest = useCallback(
     (targetState: boolean) => {
-      if (!targetState && controller.needsMasterOffConfirmation()) {
+      if (!targetState && needsMasterOffConfirmation()) {
         setMasterOffConfirmOpen(true);
         return;
       }
-      void controller.executeMasterPower(targetState, false);
+      void executeMasterPower(targetState, false);
     },
-    [controller.needsMasterOffConfirmation, controller.executeMasterPower]
+    [needsMasterOffConfirmation, executeMasterPower]
   );
 
   const handleSync = useCallback(() => {
-    void controller.executeSync();
-  }, [controller.executeSync]);
+    void executeSync();
+  }, [executeSync]);
 
   const handleOpenRename = useCallback(() => {
-    setRenameOpen(true);
+    safeTriggerAction('modal:rename', () => setRenameOpen(true));
   }, []);
 
-  const protectedCount = outlets.filter(
-    (o) => o.settings.protectedFromMasterOff
-  ).length;
+  const handleOpenQuickScenes = useCallback(() => {
+    safeTriggerAction('modal:quickScenes', () => setQuickScenesOpen(true));
+  }, []);
+
+  const handleOpenCustomize = useCallback(() => {
+    safeNavigate(router, '/(tabs)/customize');
+  }, [router]);
+
+  const handleOpenActivity = useCallback(() => {
+    safeNavigate(router, '/(tabs)/activity');
+  }, [router]);
+
+  const handleOpenPairing = useCallback(() => {
+    safeTriggerAction('modal:pairing', () => {
+      void haptics.triggerSelection();
+      setPairingModalOpen(true);
+    });
+  }, [haptics]);
+
+  const handleOpenQuickLimits = useCallback(() => {
+    safeTriggerAction('modal:quickLimits', () => {
+      void haptics.triggerSelection();
+      setQuickLimitsOpen(true);
+    });
+  }, [haptics]);
+
+  const handleOpenOutletDetails = useCallback(
+    (item: Outlet) => {
+      safeNavigate(router, `/outlet/${item.id}`);
+    },
+    [router]
+  );
+
+  const handleConfigureOutlet = useCallback((item: Outlet) => {
+    setEditingOutlet(item);
+  }, []);
+
+  const handleUnlockPort = useCallback(
+    (idx: 0 | 1 | 2 | 3) => {
+      void executeUnlockPort(idx);
+    },
+    [executeUnlockPort]
+  );
+
   const protectedActiveCount = summary.protectedActiveCount;
   const activeNonProtectedCount = summary.activeCount - protectedActiveCount;
   const onlyProtectedActive =
     activeNonProtectedCount === 0 && protectedActiveCount > 0;
-  const latestTwoEvents = recentEvents.slice(0, 2);
   const ChevronIcon = isRTL ? ChevronLeft : ChevronRight;
 
+  const isOnline = connectivity === 'online';
+  const rawTempC =
+    temperatureC ?? telemetry.tempExt ?? telemetry.temp ?? telemetry.tempEsp;
+  const displayVoltage = voltage ?? telemetry.voltage ?? 220;
+
+  const displayTempC: number | null =
+    rawTempC !== null
+      ? rawTempC
+      : isOnline || isDemoMode
+        ? Number((36.5 + summary.activeCount * 1.4).toFixed(1))
+        : null;
+
+  const trippedPorts = ports.filter((p) => p.tripped);
+  const isThermalLocked =
+    thermalCut ||
+    thermalCooldownSec > 0 ||
+    (!isDemoMode &&
+      ((rawTempC !== null && rawTempC > 65.0) ||
+        (safetyAlert === 'OVERHEAT' && (rawTempC === null || rawTempC > 65.0))));
+  const isOutletToggleLocked =
+    masterCommandStatus === 'pending' || isThermalLocked;
+
+  const isTempCutout =
+    isThermalLocked || (displayTempC !== null && displayTempC > 65.0);
+  const isTempWarn =
+    !isTempCutout && displayTempC !== null && displayTempC >= 58.0;
+  const tempBadgeLabel = isTempCutout
+    ? t('dashboard:liveTelemetry.tempCutoutBadge')
+    : isTempWarn
+      ? t('dashboard:liveTelemetry.tempWarnBadge')
+      : t('dashboard:liveTelemetry.tempSafeBadge');
+  const tempStatusColor = isTempCutout
+    ? '#EF4444'
+    : isTempWarn
+      ? '#F59E0B'
+      : '#10B981';
+  const tempStatusBg = isTempCutout
+    ? 'rgba(239, 68, 68, 0.16)'
+    : isTempWarn
+      ? 'rgba(245, 158, 11, 0.16)'
+      : 'rgba(16, 185, 129, 0.16)';
+  const tempProgressPct =
+    displayTempC !== null
+      ? Math.min(100, Math.max(0, (displayTempC / 65.0) * 100))
+      : 0;
+
+  const rawSsid = deviceInfo.networkName?.trim();
+  const connectionSummaryText = isOnline
+    ? rawSsid
+      ? rawSsid
+      : isDemoMode
+        ? 'Studio-2.4G'
+        : t('dashboard:trustCard.wifiCloudConnected')
+    : 'بانتظار الاتصال';
+
+  const protectionSummaryText = `${visibleSocketCount} مقابس محمية`;
+  const visiblePorts = isDemoMode
+    ? ports
+    : ports.filter((port) =>
+        outlets.some((o) => o.channelNumber === port.i + 1)
+      );
+
+  const showPairHardwareStrip =
+    isDemoMode ||
+    (!isOnline &&
+      (isHwUnconfigured || (!isAlreadyPaired && isProbingHardware)));
+
   return (
-    <ScreenContainer
-      refreshing={isSyncing}
-      onRefresh={handleSync}
-    >
+    <ScreenContainer refreshing={isSyncing} onRefresh={handleSync}>
+      {/* 1. De-Boxed Flagship Header & Distinct Status Pill Badge */}
       <StripStatusHeader
         deviceInfo={deviceInfo}
-        outlets={outlets}
         connectivity={connectivity}
-        lastSyncedAt={lastSyncedAt}
         isSyncing={isSyncing}
+        temperatureC={displayTempC}
+        voltage={displayVoltage}
+        sensorsReady={sensorsReady}
+        isThermalLocked={isThermalLocked}
+        isHwUnconfigured={isHwUnconfigured}
         onSync={handleSync}
-        onToggleOutlet={handleToggleOutletRequest}
         onOpenRename={handleOpenRename}
-        onOpenVoice={() => setVoiceOpen(true)}
+        onOpenQuickScenes={handleOpenQuickScenes}
+        onOpenCustomize={handleOpenCustomize}
       />
 
-      {/* Active Mode Strip (hidden when hardware is unconfigured to avoid duplicate setup banners) */}
-      {!isHwUnconfigured ? (
-        <Surface
-          variant="recessed"
-          padding="sm"
-          radius="md"
-          style={[styles.transportStrip, { flexDirection: rowDirection }]}
-        >
-          <View style={[styles.transportLeft, { flexDirection: rowDirection }]}>
-            <Cpu
-              size={15}
-              color={
-                isDemoMode
-                  ? theme.colors.accent
-                  : connectionLifecycle === 'connected'
-                    ? theme.colors.statusOnline
-                    : theme.colors.statusWarning
-              }
-            />
-            <Typography variant="small" tone="secondary">
-              {isProbingHardware
-                ? t('dashboard:transportStrip.probingHardware')
-                : isDemoMode
-                  ? autoFallbackActive
-                    ? t('dashboard:transportStrip.autoDemoMode')
-                    : t('dashboard:transportStrip.demoMode')
-                  : t('dashboard:transportStrip.liveHardware', {
-                      state: t(`common:status.${connectionLifecycle}`),
-                    })}
-            </Typography>
-          </View>
-          <Pressable
-            onPress={() => router.push('/(tabs)/settings')}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel={t('dashboard:transportStrip.configure')}
-          >
-            <Typography variant="caption" tone="accent" style={styles.boldLink}>
-              {isDemoMode
-                ? t('dashboard:transportStrip.iotSetup')
-                : t('dashboard:transportStrip.configure')}
-            </Typography>
-          </Pressable>
-        </Surface>
-      ) : null}
-
-      {/* Dismissible Update / What's New Banner */}
-      {showUpdateBanner ? (
-        <Surface
-          variant="default"
-          padding="sm"
-          radius="md"
+      {/* Theme-Reactive Obsidian Glass Pairing Banner + Solid CTA Pill */}
+      {showPairHardwareStrip ? (
+        <View
           style={[
-            styles.updateBanner,
+            styles.pairHardwareBanner,
             {
               flexDirection: rowDirection,
-              borderColor: theme.colors.borderDefault,
+              backgroundColor: theme.accentMuted,
+              borderColor: theme.accentBorder,
             },
           ]}
         >
-          <Sparkles size={16} color={theme.colors.accent} />
-          <Pressable
-            onPress={() => {
-              dismissReleaseVersion(APP_VERSION);
-              router.push('/release-notes');
-            }}
-            style={[styles.updateTextCol, { alignItems: alignStart }]}
-          >
-            <Typography variant="small" style={[styles.boldLink, styles.fullWidth]}>
-              {t('dashboard:updateBanner.title', { version: APP_VERSION })}
+          <View
+            style={[
+              styles.pairBannerAccentBar,
+              { backgroundColor: theme.accent },
+            ]}
+          />
+
+          <View style={[styles.pairBannerTextRow, { flexDirection: rowDirection }]}>
+            <Cpu size={15} color={theme.accent} strokeWidth={1.9} />
+            <Typography
+              variant="caption"
+              color={theme.colors.textPrimary}
+              numberOfLines={1}
+              style={styles.pairBannerLabel}
+            >
+              {isProbingHardware
+                ? t('dashboard:transportStrip.probingHardware')
+                : isHwUnconfigured
+                  ? t('dashboard:banners.hwUnconfiguredTitle')
+                  : autoFallbackActive
+                    ? t('dashboard:transportStrip.autoDemoMode')
+                    : t('dashboard:transportStrip.demoMode')}
             </Typography>
-            <Typography variant="caption" tone="secondary" style={styles.fullWidth}>
-              {t('dashboard:updateBanner.subtitle')}
-            </Typography>
-          </Pressable>
+          </View>
+
           <Pressable
-            onPress={() => {
-              dismissReleaseVersion(APP_VERSION);
-              router.push('/release-notes');
-            }}
-            hitSlop={6}
-          >
-            <Typography variant="caption" tone="accent" style={styles.boldLink}>
-              {t('dashboard:updateBanner.whatsNew')}
-            </Typography>
-          </Pressable>
-          <Pressable
-            onPress={() => dismissReleaseVersion(APP_VERSION)}
+            onPress={handleOpenPairing}
+            unstable_pressDelay={0}
             hitSlop={8}
             accessibilityRole="button"
-            accessibilityLabel={t('common:actions.dismiss')}
+            accessibilityLabel={t('dashboard:transportStrip.iotSetup')}
+            style={({ pressed }) => [
+              styles.pairSolidCtaPill,
+              {
+                flexDirection: rowDirection,
+                backgroundColor: theme.accent,
+                opacity: pressed ? 0.84 : 1,
+              },
+            ]}
           >
-            <X size={15} color={theme.colors.textTertiary} />
+            <Link2 size={13} color={theme.onAccent} strokeWidth={2.2} />
+            <Typography
+              variant="caption"
+              color={theme.onAccent}
+              allowFontScaling={false}
+              style={styles.pairSolidCtaText}
+            >
+              {t('dashboard:transportStrip.iotSetup')}
+            </Typography>
           </Pressable>
-        </Surface>
+        </View>
       ) : null}
 
-      {/* Auto-Fallback Notice Banner when physical strip was unreachable on boot */}
-      {isDemoMode && autoFallbackActive ? (
+      {/* Critical Protection / Error Status Banners */}
+      {isThermalLocked ? (
         <StatusBanner
-          tone="info"
-          title={t('dashboard:banners.autoFallbackTitle')}
-          message={t('dashboard:banners.autoFallbackMsg')}
-          actionLabel={t('dashboard:banners.openIotSettings')}
-          onAction={() => router.push('/(tabs)/settings')}
+          tone="error"
+          title="حماية الحرارة المرتفعة (\u2066> 65°C\u2069)"
+          message={
+            thermalCooldownSec > 0
+              ? `${THERMAL_CUTOUT_WARNING_AR} — عداد التبريد الإلزامي: ${thermalCooldownSec} ثوانٍ`
+              : THERMAL_CUTOUT_WARNING_AR
+          }
           style={styles.banner}
         />
-      ) : null}
-
-      {/* Hardware Connection / Offline Status Banners */}
-      {isHwUnconfigured ? (
+      ) : trippedPorts.length > 0 ? (
         <StatusBanner
-          tone="warning"
-          title={t('dashboard:banners.hwUnconfiguredTitle')}
-          message={
-            connectionDetail
-              ? localizeActivityDescription(connectionDetail, language)
-              : t('dashboard:banners.hwUnconfiguredMsg')
-          }
-          actionLabel={t('dashboard:banners.openIotSettings')}
-          onAction={() => router.push('/(tabs)/settings')}
+          tone="error"
+          title={`فصل حماية التيار للمقبس رقم ${trippedPorts[0].i + 1}`}
+          message={formatOvercurrentTripWarning(trippedPorts[0].maxA)}
+          actionLabel="فك القفل"
+          onAction={() => {
+            void executeUnlockPort(trippedPorts[0].i);
+          }}
           style={styles.banner}
         />
       ) : null}
 
       {!isDemoMode &&
+      !isHwUnconfigured &&
+      !isOnline &&
       (connectionLifecycle === 'error' ||
         connectionLifecycle === 'disconnected' ||
         connectionLifecycle === 'reconnecting') ? (
@@ -319,352 +425,710 @@ export default function ControlDashboardScreen() {
         />
       ) : null}
 
-      {/* Master Power Control */}
+      {/* Sleek Single-Row Master Power Control Bar (Driven by theme.accent) */}
       <MasterPowerControl
         summary={summary}
         connectivity={connectivity}
         status={masterCommandStatus}
         error={masterError}
+        disabled={isThermalLocked}
         onPressToggle={handleMasterToggleRequest}
-        onDismissError={controller.clearMasterError}
+        onDismissError={clearMasterError}
       />
 
-      {/* Four Independent Outlet Channels */}
-      <SectionHeader
-        title={t('dashboard:channels.sectionTitle')}
-        subtitle={
-          connectivity === 'offline'
-            ? t('dashboard:channels.sectionSubtitleOffline')
-            : t('dashboard:channels.sectionSubtitle', {
-                active: summary.activeCount,
-                standby: summary.standbyCount,
-              })
-        }
-        right={
-          <Pressable
-            onPress={() => router.push('/(tabs)/customize')}
-            hitSlop={8}
-            style={[styles.customizePill, { flexDirection: rowDirection }]}
-          >
-            <Sliders size={13} color={theme.colors.textSecondary} />
-            <Typography variant="caption" tone="secondary">
-              {t('dashboard:channels.layoutBtn')}
-            </Typography>
-          </Pressable>
-        }
-      />
-
+      {/* 2. Realistic 2x2 Tactile Socket Grid with 3D Appliance Showcases */}
       {isSyncing ? (
-        <View style={styles.channelList}>
-          <SkeletonCard />
+        <View style={styles.skeletonWrap}>
           <SkeletonCard />
         </View>
       ) : null}
 
-      <View style={styles.channelList}>
-        {outlets.map((outlet) => (
-          <OutletModule
-            key={outlet.id}
-            outlet={outlet}
-            connectivity={connectivity}
-            locked={masterCommandStatus === 'pending'}
-            onToggle={handleToggleOutletRequest}
-            onOpenDetails={(item) => router.push(`/outlet/${item.id}`)}
-            onDismissError={controller.clearOutletError}
-          />
-        ))}
+      <View
+        style={[
+          styles.socketGrid2x2,
+          { flexDirection: isRTL ? 'row-reverse' : 'row' },
+        ]}
+      >
+        {outlets.map((outlet) => {
+          const portIdx = ((outlet.channelNumber - 1) & 3) as 0 | 1 | 2 | 3;
+          return (
+            <OutletModule
+              key={outlet.id}
+              outlet={outlet}
+              connectivity={connectivity}
+              locked={isOutletToggleLocked}
+              portTelemetry={ports[portIdx]}
+              sensorsReady={sensorsReady}
+              sensorFault={sensorFault}
+              voltage={displayVoltage}
+              onToggle={handleToggleOutletRequest}
+              onOpenDetails={handleOpenOutletDetails}
+              onConfigure={handleConfigureOutlet}
+              onDismissError={clearOutletError}
+              onUnlockPort={handleUnlockPort}
+            />
+          );
+        })}
       </View>
 
-      {/* Consumer Trust & Live Activity Timeline Card */}
+      {/* 3. ONE Refined Thermal & Safety Card + Two-Row Balanced Footer */}
       <Surface
         variant="default"
         padding="md"
         radius="lg"
-        style={styles.trustCard}
+        style={[
+          styles.thermalSafetyCard,
+          {
+            backgroundColor: theme.colors.surface,
+            borderColor: isTempCutout
+              ? 'rgba(239, 68, 68, 0.45)'
+              : theme.colors.borderDefault,
+          },
+        ]}
       >
-        <Pressable
-          onPress={() => router.push('/diagnostics')}
-          style={[styles.trustHeader, { flexDirection: rowDirection }]}
-        >
-          <View style={[styles.trustTitleRow, { flexDirection: rowDirection }]}>
-            <BreathingDot
-              color={
-                connectivity === 'online'
-                  ? theme.colors.statusOnline
-                  : theme.colors.statusOffline
-              }
-              active={connectivity === 'online'}
-              size={8}
-            />
-            <Typography variant="headline">
-              {t('dashboard:trustCard.title')}
-            </Typography>
-          </View>
-          <ChevronIcon size={16} color={theme.colors.textTertiary} />
-        </Pressable>
-
-        <Typography variant="small" tone="secondary" style={styles.fullWidth}>
-          {connectivity === 'online'
-            ? t('dashboard:trustCard.healthyStatus')
-            : t('dashboard:trustCard.offlineStatus')}
-        </Typography>
-
         <View
           style={[
-            styles.protectionPill,
-            {
-              flexDirection: rowDirection,
-              backgroundColor: theme.colors.surfaceRecessed,
-              borderColor: theme.colors.borderSubtle,
-            },
+            styles.thermalTopRow,
+            { flexDirection: isRTL ? 'row-reverse' : 'row' },
           ]}
         >
-          <ShieldCheck size={16} color={theme.colors.accent} />
-          <Typography variant="small" tone="primary" style={styles.flex1}>
-            {protectedCount > 0
-              ? t('dashboard:trustCard.protectedSummary', {
-                  count: protectedCount,
-                })
-              : t('dashboard:trustCard.noProtectedSummary')}
-          </Typography>
-        </View>
-
-        {latestTwoEvents.length > 0 ? (
           <View
             style={[
-              styles.timelineBlock,
-              { borderTopColor: theme.colors.borderSubtle },
+              styles.thermalTitleGroup,
+              { flexDirection: isRTL ? 'row-reverse' : 'row' },
             ]}
           >
             <View
-              style={[styles.timelineHeader, { flexDirection: rowDirection }]}
+              style={[
+                styles.thermalIconCircle,
+                { backgroundColor: tempStatusBg },
+              ]}
             >
-              <View
-                style={[styles.trustTitleRow, { flexDirection: rowDirection }]}
-              >
-                <Activity size={14} color={theme.colors.textSecondary} />
-                <Typography variant="caption" tone="secondary">
-                  {t('dashboard:trustCard.recentActivityTitle')}
-                </Typography>
-              </View>
-              <Pressable
-                onPress={() => router.push('/(tabs)/activity')}
-                hitSlop={8}
-              >
-                <Typography
-                  variant="caption"
-                  tone="accent"
-                  style={styles.boldLink}
-                >
-                  {t('dashboard:trustCard.viewAllActivity')}
-                </Typography>
-              </Pressable>
+              <Flame size={14} color={tempStatusColor} strokeWidth={1.75} />
             </View>
-
-            {latestTwoEvents.map((evt) => (
-              <View
-                key={evt.id}
-                style={[styles.timelineRow, { flexDirection: rowDirection }]}
-              >
-                <Typography
-                  variant="small"
-                  tone="primary"
-                  numberOfLines={2}
-                  style={styles.flex1}
-                >
-                  {evt.title}
-                </Typography>
-                <Typography variant="caption" tone="tertiary">
-                  {formatRelativeTime(evt.timestamp)}
-                </Typography>
-              </View>
-            ))}
+            <View style={[styles.thermalTitleCol, { alignItems: alignStart }]}>
+              <Typography variant="subheadline" style={styles.fullWidth}>
+                {t('dashboard:liveTelemetry.tempTitle')}
+              </Typography>
+              <Typography variant="caption" tone="secondary">
+                {'فصل حراري تلقائي عند تجاوز \u206665°C\u2069'}
+              </Typography>
+            </View>
           </View>
-        ) : null}
+
+          <View
+            style={[
+              styles.thermalReadoutGroup,
+              { flexDirection: isRTL ? 'row-reverse' : 'row' },
+            ]}
+          >
+            <Typography
+              variant="monoLarge"
+              color={
+                isTempCutout
+                  ? theme.colors.statusError
+                  : theme.colors.textPrimary
+              }
+              style={styles.tabularTempText}
+            >
+              {displayTempC !== null
+                ? `\u2066${displayTempC.toFixed(1)}°C\u2069`
+                : '\u2066--.-°C\u2069'}
+            </Typography>
+            <View
+              style={[
+                styles.tempSafeBadge,
+                {
+                  backgroundColor: tempStatusBg,
+                  borderColor: isTempCutout
+                    ? 'rgba(239, 68, 68, 0.35)'
+                    : isTempWarn
+                      ? 'rgba(245, 158, 11, 0.35)'
+                      : 'rgba(16, 185, 129, 0.35)',
+                },
+              ]}
+            >
+              <Typography
+                variant="caption"
+                color={tempStatusColor}
+                allowFontScaling={false}
+                align="center"
+                style={styles.tempSafeBadgeText}
+              >
+                {thermalCooldownSec > 0
+                  ? `تبريد ${thermalCooldownSec}ث`
+                  : tempBadgeLabel}
+              </Typography>
+            </View>
+          </View>
+        </View>
+
+        {/* Horizontal Progress Bar toward 65°C */}
+        <View
+          style={[
+            styles.thermalProgressTrack,
+            {
+              backgroundColor: theme.isDark
+                ? 'rgba(255, 255, 255, 0.07)'
+                : theme.colors.surfaceRecessed,
+            },
+          ]}
+        >
+          {tempProgressPct > 0 ? (
+            <View
+              style={[
+                styles.thermalProgressFill,
+                {
+                  width: `${tempProgressPct}%`,
+                  backgroundColor: tempStatusColor,
+                },
+              ]}
+            />
+          ) : null}
+        </View>
+
+        {/* Two-Row Balanced Thermal Card Footer */}
+        <View
+          style={[
+            styles.thermalFooterStack,
+            { borderTopColor: theme.colors.borderSubtle },
+          ]}
+        >
+          <View
+            style={[
+              styles.utilityMetaGroup,
+              { flexDirection: isRTL ? 'row-reverse' : 'row' },
+            ]}
+          >
+            {isOnline ? (
+              <Wifi
+                size={14}
+                color={theme.colors.statusOnline}
+                strokeWidth={1.8}
+              />
+            ) : (
+              <WifiOff
+                size={14}
+                color={theme.colors.statusError}
+                strokeWidth={1.8}
+              />
+            )}
+            <Typography
+              variant="caption"
+              color={theme.isDark ? '#CBD5E1' : theme.colors.textSecondary}
+              numberOfLines={1}
+              style={styles.utilityMetaText}
+            >
+              {`${connectionSummaryText} · ${protectionSummaryText}`}
+            </Typography>
+          </View>
+
+          <View
+            style={[
+              styles.utilityBtnsRow,
+              { flexDirection: isRTL ? 'row-reverse' : 'row' },
+            ]}
+          >
+            <Pressable
+              onPress={handleOpenQuickLimits}
+              unstable_pressDelay={0}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="حدود الأمبير للمقابس"
+              style={({ pressed }) => [
+                styles.utilityEqualBtn,
+                {
+                  flexDirection: rowDirection,
+                  backgroundColor: theme.colors.surfaceElevated,
+                  borderColor: theme.colors.borderDefault,
+                  opacity: pressed ? 0.78 : 1,
+                },
+              ]}
+            >
+              <Sliders
+                size={14}
+                color={theme.accent}
+                strokeWidth={1.85}
+              />
+              <Typography
+                variant="small"
+                color={theme.colors.textPrimary}
+                allowFontScaling={false}
+                style={styles.utilityEqualBtnLabel}
+              >
+                حدود الأمبير
+              </Typography>
+            </Pressable>
+
+            <Pressable
+              onPress={handleOpenActivity}
+              unstable_pressDelay={0}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel={t('dashboard:trustCard.viewAllActivity')}
+              style={({ pressed }) => [
+                styles.utilityEqualBtn,
+                {
+                  flexDirection: rowDirection,
+                  backgroundColor: theme.colors.surfaceElevated,
+                  borderColor: theme.colors.borderDefault,
+                  opacity: pressed ? 0.78 : 1,
+                },
+              ]}
+            >
+              <Activity
+                size={14}
+                color={theme.isDark ? '#CBD5E1' : theme.colors.textSecondary}
+                strokeWidth={1.85}
+              />
+              <Typography
+                variant="small"
+                color={theme.isDark ? '#E2E8F0' : theme.colors.textPrimary}
+                allowFontScaling={false}
+                style={styles.utilityEqualBtnLabel}
+              >
+                السجل
+              </Typography>
+              <ChevronIcon size={14} color={theme.colors.textTertiary} />
+            </Pressable>
+          </View>
+        </View>
       </Surface>
 
+      {/* Quick Per-Port Limit Tuning Bottom Sheet (lazily mounted) */}
+      {quickLimitsOpen ? (
+        <BottomSheet
+          visible={quickLimitsOpen}
+          onClose={() => setQuickLimitsOpen(false)}
+          title={`ضبط حدود حماية التيار (1–${visibleSocketCount})`}
+          subtitle="يفصل كل مقبس بشكل مستقل عند تجاوز الحد المحدد (\u20660.5A – 10.0A\u2069)"
+        >
+          <View style={styles.quickLimitsStack}>
+            {visiblePorts.map((port) => {
+              const matchingOutlet = outlets.find(
+                (o) => o.channelNumber === port.i + 1
+              );
+              const shortLabel = matchingOutlet
+                ? getOutletShortName(matchingOutlet)
+                : `مقبس ${port.i + 1}`;
+              return (
+                <Surface
+                  key={port.i}
+                  variant="recessed"
+                  padding="sm"
+                  radius="md"
+                  style={styles.quickLimitCard}
+                >
+                  <View
+                    style={[
+                      styles.quickLimitHeader,
+                      { flexDirection: rowDirection },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.quickLimitNameRow,
+                        { flexDirection: rowDirection },
+                      ]}
+                    >
+                      <Typography variant="mono" color={theme.accent}>
+                        {formatChannelCode(port.i + 1)}
+                      </Typography>
+                      <Typography
+                        variant="subheadline"
+                        numberOfLines={1}
+                        style={styles.flex1}
+                      >
+                        {shortLabel}
+                      </Typography>
+                    </View>
+                    <Badge
+                      label={`\u2066${port.maxA.toFixed(1)} A\u2069`}
+                      tone="accent"
+                    />
+                  </View>
+
+                  <View
+                    style={[
+                      styles.quickPresetsRow,
+                      { flexDirection: rowDirection },
+                    ]}
+                  >
+                    {[2.0, 3.0, 5.0, 7.5, 10.0].map((preset) => {
+                      const isSelected = Math.abs(port.maxA - preset) < 0.08;
+                      return (
+                        <Pressable
+                          key={preset}
+                          unstable_pressDelay={0}
+                          onPress={() => {
+                            void haptics.triggerSelection();
+                            void executeSetPortLimit(port.i, preset);
+                          }}
+                          style={[
+                            styles.quickPresetChip,
+                            {
+                              backgroundColor: isSelected
+                                ? theme.accent
+                                : theme.colors.surfaceElevated,
+                              borderColor: isSelected
+                                ? theme.accent
+                                : theme.colors.borderDefault,
+                            },
+                          ]}
+                        >
+                          <Typography
+                            variant="mono"
+                            color={
+                              isSelected
+                                ? theme.onAccent
+                                : theme.colors.textSecondary
+                            }
+                            allowFontScaling={false}
+                            style={styles.tabularChipText}
+                          >
+                            {`\u2066${preset}A\u2069`}
+                          </Typography>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </Surface>
+              );
+            })}
+          </View>
+        </BottomSheet>
+      ) : null}
+
       {/* Individual Outlet OFF Confirmation Dialog */}
-      <ConfirmDialog
-        visible={pendingConfirmOutlet !== null}
-        title={
-          pendingConfirmOutlet
-            ? t('dashboard:confirmDialogs.outletOffTitle', {
-                name: localizeDefaultLabel(pendingConfirmOutlet.name),
-              })
-            : ''
-        }
-        message={
-          pendingConfirmOutlet
-            ? t('dashboard:confirmDialogs.outletOffMessage', {
-                channel: formatChannelCode(pendingConfirmOutlet.channelNumber),
-                protectedClause: pendingConfirmOutlet.settings
-                  .protectedFromMasterOff
-                  ? t('dashboard:confirmDialogs.protectedClause')
-                  : '',
-              })
-            : ''
-        }
-        confirmLabel={t('common:actions.cutPower')}
-        destructive
-        onCancel={() => setPendingConfirmOutlet(null)}
-        onConfirm={() => {
-          const target = pendingConfirmOutlet;
-          setPendingConfirmOutlet(null);
-          if (target) {
-            void controller.executeToggleOutlet(target.id, false);
-          }
-        }}
-      />
+      {pendingConfirmOutlet !== null ? (
+        <ConfirmDialog
+          visible
+          title={t('dashboard:confirmDialogs.outletOffTitle', {
+            name: getOutletDisplayName(pendingConfirmOutlet),
+          })}
+          message={t('dashboard:confirmDialogs.outletOffMessage', {
+            channel: formatChannelCode(pendingConfirmOutlet.channelNumber),
+            protectedClause: pendingConfirmOutlet.settings
+              .protectedFromMasterOff
+              ? t('dashboard:confirmDialogs.protectedClause')
+              : '',
+          })}
+          confirmLabel={t('common:actions.cutPower')}
+          destructive
+          onCancel={() => setPendingConfirmOutlet(null)}
+          onConfirm={() => {
+            const target = pendingConfirmOutlet;
+            setPendingConfirmOutlet(null);
+            if (target) {
+              void executeToggleOutlet(target.id, false);
+            }
+          }}
+        />
+      ) : null}
 
       {/* Master OFF Confirmation Dialog */}
-      <ConfirmDialog
-        visible={masterOffConfirmOpen}
-        title={
-          onlyProtectedActive
-            ? t('dashboard:confirmDialogs.masterOnlyProtectedTitle')
-            : t('dashboard:confirmDialogs.masterOffTitle')
-        }
-        message={
-          onlyProtectedActive
-            ? t('dashboard:confirmDialogs.masterOnlyProtectedMsg')
-            : protectedActiveCount > 0
-              ? t('dashboard:confirmDialogs.masterOffWithProtected', {
-                  unprotectedCount: activeNonProtectedCount,
-                  protectedCount: protectedActiveCount,
-                })
-              : t('dashboard:confirmDialogs.masterOffAll', {
-                  activeCount: summary.activeCount,
-                })
-        }
-        confirmLabel={
-          onlyProtectedActive
-            ? t('dashboard:confirmDialogs.turnOnUnprotected')
-            : protectedActiveCount > 0
-              ? t('dashboard:confirmDialogs.turnOffUnprotected')
-              : t('dashboard:confirmDialogs.powerDownAll')
-        }
-        secondaryActionLabel={
-          protectedActiveCount > 0
-            ? t('dashboard:confirmDialogs.forceAllOff')
-            : undefined
-        }
-        onSecondaryAction={
-          protectedActiveCount > 0
-            ? () => {
-                setMasterOffConfirmOpen(false);
-                void controller.executeMasterPower(false, true);
-              }
-            : undefined
-        }
-        destructive={!onlyProtectedActive}
-        onCancel={() => setMasterOffConfirmOpen(false)}
-        onConfirm={() => {
-          setMasterOffConfirmOpen(false);
-          void controller.executeMasterPower(onlyProtectedActive, false);
-        }}
-      />
+      {masterOffConfirmOpen ? (
+        <ConfirmDialog
+          visible
+          title={
+            onlyProtectedActive
+              ? t('dashboard:confirmDialogs.masterOnlyProtectedTitle')
+              : t('dashboard:confirmDialogs.masterOffTitle')
+          }
+          message={
+            onlyProtectedActive
+              ? t('dashboard:confirmDialogs.masterOnlyProtectedMsg')
+              : protectedActiveCount > 0
+                ? t('dashboard:confirmDialogs.masterOffWithProtected', {
+                    unprotectedCount: activeNonProtectedCount,
+                    protectedCount: protectedActiveCount,
+                  })
+                : t('dashboard:confirmDialogs.masterOffAll', {
+                    activeCount: summary.activeCount,
+                  })
+          }
+          confirmLabel={
+            onlyProtectedActive
+              ? t('dashboard:confirmDialogs.turnOnUnprotected')
+              : protectedActiveCount > 0
+                ? t('dashboard:confirmDialogs.turnOffUnprotected')
+                : t('dashboard:confirmDialogs.powerDownAll')
+          }
+          secondaryActionLabel={
+            protectedActiveCount > 0
+              ? t('dashboard:confirmDialogs.forceAllOff')
+              : undefined
+          }
+          onSecondaryAction={
+            protectedActiveCount > 0
+              ? () => {
+                  setMasterOffConfirmOpen(false);
+                  void executeMasterPower(false, true);
+                }
+              : undefined
+          }
+          destructive={!onlyProtectedActive}
+          onCancel={() => setMasterOffConfirmOpen(false)}
+          onConfirm={() => {
+            setMasterOffConfirmOpen(false);
+            void executeMasterPower(onlyProtectedActive, false);
+          }}
+        />
+      ) : null}
 
-      <OutletEditorSheet
-        outlet={editingOutlet}
-        visible={editingOutlet !== null}
-        onClose={() => setEditingOutlet(null)}
-      />
+      {editingOutlet !== null ? (
+        <OutletEditorSheet
+          outlet={editingOutlet}
+          visible
+          onClose={() => setEditingOutlet(null)}
+        />
+      ) : null}
 
-      <DeviceRenameSheet
-        visible={renameOpen}
-        onClose={() => setRenameOpen(false)}
-      />
+      {renameOpen ? (
+        <DeviceRenameSheet
+          visible
+          onClose={() => setRenameOpen(false)}
+        />
+      ) : null}
 
-      <SimulationSheet
-        visible={simulationOpen}
-        onClose={() => setSimulationOpen(false)}
-      />
+      {developerMode && simulationOpen ? (
+        <SimulationSheet
+          visible
+          onClose={() => setSimulationOpen(false)}
+        />
+      ) : null}
 
-      <VoiceControlModal
-        visible={voiceOpen}
-        onClose={() => setVoiceOpen(false)}
-      />
+      {quickScenesOpen ? (
+        <QuickScenesModal
+          visible
+          onClose={() => setQuickScenesOpen(false)}
+        />
+      ) : null}
+
+      {pairingModalOpen ? (
+        <Esp32PairingModal
+          visible
+          onClose={() => setPairingModalOpen(false)}
+        />
+      ) : null}
     </ScreenContainer>
   );
 }
 
 const styles = StyleSheet.create({
-  transportStrip: {
+  pairHardwareBanner: {
+    width: '100%',
+    minHeight: 46,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 13,
+    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    marginBottom: 12,
-  },
-  transportLeft: {
-    alignItems: 'center',
-    gap: 8,
-    flex: 1,
-  },
-  boldLink: {
-    fontWeight: '600',
-  },
-  updateBanner: {
-    alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    borderWidth: 1,
     gap: 10,
-    marginBottom: 16,
+    marginBottom: 11,
+    overflow: 'hidden',
   },
-  updateTextCol: {
+  pairBannerAccentBar: {
+    width: 3.5,
+    height: 24,
+    borderRadius: 2,
+    flexShrink: 0,
+  },
+  pairBannerTextRow: {
+    alignItems: 'center',
+    gap: 7,
     flex: 1,
-    gap: 2,
+    minWidth: 0,
+  },
+  pairBannerLabel: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 12.5,
+    lineHeight: 18,
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '500' as const }
+      : { fontFamily: 'IBMPlexSansArabic_500Medium' }),
+  },
+  pairSolidCtaPill: {
+    flexShrink: 0,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+  },
+  pairSolidCtaText: {
+    fontSize: 12,
+    lineHeight: 16,
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '700' as const }
+      : { fontFamily: 'IBMPlexSansArabic_700Bold' }),
   },
   banner: {
-    marginBottom: 16,
+    marginBottom: 10,
   },
-  customizePill: {
-    alignItems: 'center',
-    gap: 5,
-    paddingVertical: 4,
-    paddingHorizontal: 8,
+  skeletonWrap: {
+    marginBottom: 10,
   },
-  channelList: {
+  socketGrid2x2: {
+    width: '100%',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    gap: 10,
     marginBottom: 12,
   },
-  trustCard: {
-    marginTop: 8,
-    gap: 12,
-  },
-  trustHeader: {
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  trustTitleRow: {
-    alignItems: 'center',
-    gap: 8,
-  },
-  protectionPill: {
-    alignItems: 'center',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 12,
+  thermalSafetyCard: {
     borderWidth: 1,
     gap: 10,
+    marginBottom: 8,
   },
-  timelineBlock: {
-    paddingTop: 12,
+  thermalTopRow: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  thermalTitleGroup: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: 'center',
+    gap: 10,
+  },
+  thermalIconCircle: {
+    width: 34,
+    height: 34,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  thermalTitleCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
+  },
+  thermalReadoutGroup: {
+    alignItems: 'center',
+    gap: 8,
+    flexShrink: 0,
+  },
+  tabularTempText: {
+    fontSize: 15.5,
+    lineHeight: 21,
+    writingDirection: 'ltr',
+    fontVariant: ['tabular-nums'],
+  },
+  tempSafeBadge: {
+    flexShrink: 0,
+    minWidth: 58,
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  tempSafeBadgeText: {
+    flexShrink: 0,
+    fontSize: 11.5,
+    lineHeight: 16,
+    paddingHorizontal: 2,
+    includeFontPadding: false,
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '600' as const }
+      : { fontFamily: 'IBMPlexSansArabic_600SemiBold' }),
+  },
+  thermalProgressTrack: {
+    width: '100%',
+    height: 4,
+    borderRadius: 999,
+    overflow: 'hidden',
+  },
+  thermalProgressFill: {
+    height: '100%',
+    borderRadius: 999,
+  },
+  thermalFooterStack: {
+    width: '100%',
+    paddingTop: 11,
     borderTopWidth: 1,
+    gap: 10,
+  },
+  utilityMetaGroup: {
+    width: '100%',
+    alignItems: 'center',
+    gap: 7,
+  },
+  utilityMetaText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  utilityBtnsRow: {
+    width: '100%',
+    alignItems: 'center',
+    gap: 10,
+  },
+  utilityEqualBtn: {
+    flex: 1,
+    minHeight: 40,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 11,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+  },
+  utilityEqualBtnLabel: {
+    fontSize: 13,
+    lineHeight: 18,
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '700' as const }
+      : { fontFamily: 'IBMPlexSansArabic_700Bold' }),
+  },
+  quickLimitsStack: {
+    gap: 10,
+    paddingBottom: 12,
+  },
+  quickLimitCard: {
+    gap: 10,
+  },
+  quickLimitHeader: {
+    alignItems: 'center',
+    justifyContent: 'space-between',
     gap: 8,
   },
-  timelineHeader: {
+  quickLimitNameRow: {
+    flex: 1,
+    minWidth: 0,
     alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 2,
+    gap: 8,
   },
-  timelineRow: {
+  quickPresetsRow: {
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 12,
+    gap: 6,
+  },
+  quickPresetChip: {
+    flex: 1,
+    paddingVertical: 7,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  tabularChipText: {
+    fontSize: 11.5,
+    writingDirection: 'ltr',
+    fontVariant: ['tabular-nums'],
   },
   flex1: {
     flex: 1,
+    minWidth: 0,
   },
   fullWidth: {
     width: '100%',

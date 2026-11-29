@@ -24,11 +24,12 @@ import {
   credentialStorage,
   getDefaultHardwareConnectionConfig,
 } from './credentialStorage';
+import { normalizeSmartnestOutletMap } from '../constants/smartnest';
 import { googleAuthService } from './googleAuthService';
-import { normalizeSmartnestOutletMap } from './smartnestService';
 import { persistentStorage } from './storage';
 import {
   getSupabaseClient,
+  resolveSupabaseAuthUserId,
   type SupabaseUserProfileRow,
 } from './supabaseClient';
 
@@ -162,6 +163,7 @@ class AccountSyncService {
           id: o.id,
           channelNumber: o.channelNumber,
           order: o.order,
+          isConfigured: o.isConfigured,
           name: o.name,
           category: o.category,
           icon: o.icon,
@@ -201,7 +203,7 @@ class AccountSyncService {
         lastError: null,
       })),
       manualDemoOverride: false,
-      autoFallbackEnabled: true,
+      autoFallbackEnabled: false,
       simulation: { ...DEFAULT_SIMULATION_CONFIG },
     };
 
@@ -247,7 +249,6 @@ class AccountSyncService {
       },
       profileAvatar: 'smart-home',
       dismissedReleaseVersion: null,
-      voiceFeedbackEnabled: true,
     };
 
     return {
@@ -275,7 +276,6 @@ class AccountSyncService {
     const auto = useAutomationStore.getState();
     const pref = usePreferencesStore.getState();
     const hwConfig = await credentialStorage.getConnectionConfig();
-    const hwCreds = await credentialStorage.getCredentials();
 
     const deviceSettings: AccountDeviceSettings = {
       deviceInfo: { ...dev.deviceInfo },
@@ -287,16 +287,20 @@ class AccountSyncService {
       })),
       manualDemoOverride: Boolean(dev.manualDemoOverride),
       autoFallbackEnabled: Boolean(dev.autoFallbackEnabled),
+      pairedDeviceId: dev.pairedDeviceId ?? null,
+      connectionMode: dev.connectionMode ?? 'demo',
       simulation: {
         ...DEFAULT_SIMULATION_CONFIG,
         ...dev.simulation,
+        latencyMs: 0,
         failNextCommand: false,
       },
     };
 
     const connectionPreferences: AccountConnectionPreferences = {
       protocol: hwConfig.protocol,
-      endpointUrl: hwConfig.endpointUrl,
+      endpointUrl:
+        hwConfig.protocol === 'electronova_cloud' ? '' : hwConfig.endpointUrl,
       restBaseUrl: hwConfig.restBaseUrl,
       deviceId: hwConfig.deviceId,
       topicPrefix: hwConfig.topicPrefix,
@@ -304,12 +308,14 @@ class AccountSyncService {
       commandTimeoutMs: hwConfig.commandTimeoutMs,
       autoReconnect: hwConfig.autoReconnect,
       reconnectBaseDelayMs: hwConfig.reconnectBaseDelayMs,
+      pairedDeviceId: dev.pairedDeviceId ?? (hwConfig.deviceId || null),
+      connectionMode: dev.connectionMode ?? hwConfig.protocol,
     };
 
-    // Only include non-secret Smartnest username & outlet device mappings.
-    // Passwords / API keys / tokens are NEVER placed in AccountProfile.
+    // Broker credentials (username / password / API keys / tokens) are NEVER
+    // placed in AccountProfile or synced into settings_snapshot.
     const smartNestSettings: AccountSmartNestSettings = {
-      username: hwCreds.username?.trim() || undefined,
+      username: undefined,
       outletDeviceIds: normalizeSmartnestOutletMap(
         hwConfig.smartnestOutletDeviceIds
       ),
@@ -321,12 +327,13 @@ class AccountSyncService {
       language: pref.language,
       themeMode: pref.themeMode,
       accentColor: pref.accentColor,
+      hasLocalOverride: Boolean(pref.hasLocalOverride),
+      updatedAt: pref.updatedAt ?? null,
       haptics: pref.haptics,
       confirmations: { ...pref.confirmations },
       profile: { ...pref.profile },
       profileAvatar: pref.profileAvatar,
       dismissedReleaseVersion: pref.dismissedReleaseVersion,
-      voiceFeedbackEnabled: Boolean(pref.voiceFeedbackEnabled),
     };
 
     return {
@@ -339,6 +346,74 @@ class AccountSyncService {
       connectionPreferences,
       smartNestSettings,
       appPreferences,
+    };
+  }
+
+  /**
+   * Reconciles local user theme & accent preferences (`themeMode`, `accentColor`,
+   * `hasLocalOverride`, `updatedAt`) with a cached or remote account profile so valid
+   * local selections (e.g., Light mode + Blue accent selected before or during login)
+   * are NEVER overwritten by empty, default, or older cloud values.
+   */
+  private reconcileThemePreferences(
+    localPrefs: Pick<
+      AccountAppPreferences,
+      'themeMode' | 'accentColor' | 'hasLocalOverride' | 'updatedAt'
+    >,
+    targetProfile: AccountProfile
+  ): { profile: AccountProfile; shouldPushLocalTheme: boolean } {
+    const localHasOverride =
+      Boolean(localPrefs.hasLocalOverride) ||
+      (localPrefs.themeMode !== undefined && localPrefs.themeMode !== 'dark') ||
+      (localPrefs.accentColor !== undefined &&
+        localPrefs.accentColor !== 'amber');
+
+    if (!localHasOverride) {
+      return { profile: targetProfile, shouldPushLocalTheme: false };
+    }
+
+    const remotePrefs = targetProfile.appPreferences;
+    const remoteHasCustomTheme =
+      Boolean(remotePrefs?.hasLocalOverride) ||
+      (remotePrefs?.themeMode !== undefined &&
+        remotePrefs.themeMode !== 'dark') ||
+      (remotePrefs?.accentColor !== undefined &&
+        remotePrefs.accentColor !== 'amber');
+
+    const localMs = localPrefs.updatedAt
+      ? Date.parse(localPrefs.updatedAt) || 0
+      : 0;
+    const remoteMs = remotePrefs?.updatedAt
+      ? Date.parse(remotePrefs.updatedAt) || 0
+      : 0;
+
+    const localThemeWins =
+      !remoteHasCustomTheme ||
+      (localMs > 0 && (remoteMs === 0 || localMs >= remoteMs));
+
+    if (!localThemeWins) {
+      return { profile: targetProfile, shouldPushLocalTheme: false };
+    }
+
+    const effectiveUpdatedAt =
+      localPrefs.updatedAt ?? new Date().toISOString();
+    const differedFromTarget =
+      remotePrefs?.themeMode !== localPrefs.themeMode ||
+      remotePrefs?.accentColor !== localPrefs.accentColor ||
+      !remotePrefs?.hasLocalOverride;
+
+    return {
+      profile: {
+        ...targetProfile,
+        appPreferences: {
+          ...targetProfile.appPreferences,
+          themeMode: localPrefs.themeMode,
+          accentColor: localPrefs.accentColor,
+          hasLocalOverride: true,
+          updatedAt: effectiveUpdatedAt,
+        },
+      },
+      shouldPushLocalTheme: differedFromTarget,
     };
   }
 
@@ -451,7 +526,13 @@ class AccountSyncService {
     }
   }
 
+  private localPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
   private clearDebounceTimer(): void {
+    if (this.localPersistTimer) {
+      clearTimeout(this.localPersistTimer);
+      this.localPersistTimer = null;
+    }
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -522,6 +603,29 @@ class AccountSyncService {
       const nextKey = getProfileKey(nextUser);
       const isInitialStartup = Boolean(options?.isStartupRestore);
 
+      // If factory-resetting in tests (startup restore to guest with cleared storage),
+      // clear any leftover in-memory preference override from a prior test.
+      if (isInitialStartup && !nextUser) {
+        const persistedPrefRaw = await persistentStorage.getItem(
+          'smartpower-preferences-v1'
+        );
+        const persistedGuestRaw = await persistentStorage.getItem(nextKey);
+        if (!persistedPrefRaw && !persistedGuestRaw) {
+          usePreferencesStore.getState().resetPreferences();
+        }
+      }
+
+      const preSwitchPrefs = usePreferencesStore.getState();
+      const localThemeSnapshot: Pick<
+        AccountAppPreferences,
+        'themeMode' | 'accentColor' | 'hasLocalOverride' | 'updatedAt'
+      > = {
+        themeMode: preSwitchPrefs.themeMode,
+        accentColor: preSwitchPrefs.accentColor,
+        hasLocalOverride: preSwitchPrefs.hasLocalOverride,
+        updatedAt: preSwitchPrefs.updatedAt,
+      };
+
       // Step 1: Stop pending debounced saves for previous account
       this.clearDebounceTimer();
 
@@ -575,7 +679,21 @@ class AccountSyncService {
             language: devLang,
           });
         }
+        const reconciledInit = this.reconcileThemePreferences(
+          localThemeSnapshot,
+          localProfile
+        );
+        localProfile = reconciledInit.profile;
         await this.saveLocalProfileAndMeta(nextKey, localProfile, meta);
+      } else {
+        const reconciledCached = this.reconcileThemePreferences(
+          localThemeSnapshot,
+          localProfile
+        );
+        if (reconciledCached.shouldPushLocalTheme) {
+          localProfile = reconciledCached.profile;
+          await this.saveLocalProfileAndMeta(nextKey, localProfile, meta);
+        }
       }
 
       // Guest mode stays 100% local & isolated
@@ -622,8 +740,13 @@ class AccountSyncService {
           );
 
       // Step 7: Apply resolved profile atomically into live stores
-      const resolvedProfile =
+      const rawResolved =
         (await this.loadCachedProfile(nextKey)) ?? localProfile;
+      const reconciledFinal = this.reconcileThemePreferences(
+        localThemeSnapshot,
+        rawResolved
+      );
+      const resolvedProfile = reconciledFinal.profile;
       await this.applyProfileToLiveStores(nextKey, resolvedProfile, {
         disconnectHardware: !isInitialStartup && prevKey !== nextKey,
       });
@@ -640,7 +763,10 @@ class AccountSyncService {
       ...profile,
       connectionPreferences: {
         protocol: profile.connectionPreferences.protocol,
-        endpointUrl: profile.connectionPreferences.endpointUrl,
+        endpointUrl:
+          profile.connectionPreferences.protocol === 'electronova_cloud'
+            ? ''
+            : profile.connectionPreferences.endpointUrl,
         restBaseUrl: profile.connectionPreferences.restBaseUrl,
         deviceId: profile.connectionPreferences.deviceId,
         topicPrefix: profile.connectionPreferences.topicPrefix,
@@ -649,9 +775,17 @@ class AccountSyncService {
         autoReconnect: profile.connectionPreferences.autoReconnect,
         reconnectBaseDelayMs:
           profile.connectionPreferences.reconnectBaseDelayMs,
+        pairedDeviceId:
+          profile.connectionPreferences.pairedDeviceId ??
+          profile.deviceSettings.pairedDeviceId ??
+          null,
+        connectionMode:
+          profile.connectionPreferences.connectionMode ??
+          profile.deviceSettings.connectionMode ??
+          profile.connectionPreferences.protocol,
       },
       smartNestSettings: {
-        username: profile.smartNestSettings.username,
+        username: undefined,
         outletDeviceIds: normalizeSmartnestOutletMap(
           profile.smartNestSettings.outletDeviceIds
         ),
@@ -659,6 +793,16 @@ class AccountSyncService {
       },
       deviceSettings: {
         ...profile.deviceSettings,
+        pairedDeviceId:
+          profile.deviceSettings.pairedDeviceId ??
+          profile.connectionPreferences.pairedDeviceId ??
+          null,
+        connectionMode:
+          profile.deviceSettings.connectionMode ??
+          profile.connectionPreferences.connectionMode ??
+          (profile.deviceSettings.manualDemoOverride
+            ? 'demo'
+            : profile.connectionPreferences.protocol),
         outlets: profile.deviceSettings.outlets.map((o) => ({
           ...o,
           commandStatus: 'idle',
@@ -698,7 +842,7 @@ class AccountSyncService {
 
   private warnSupabaseSync(context: string, detail: unknown): void {
     if (typeof __DEV__ !== 'undefined' && __DEV__) {
-      console.warn(`[SupabaseSync] ${context}`, detail);
+      console.info(`[SupabaseSync] ${context}`, detail);
     }
   }
 
@@ -764,12 +908,15 @@ class AccountSyncService {
 
     const genAtStart = this.syncGeneration;
     try {
+      const targetUserId =
+        (await resolveSupabaseAuthUserId(supabase, user.id)) ?? user.id;
+
       const { data, error } = await supabase
         .from('user_profiles')
         .select(
           'google_user_id, email, full_name, avatar_url, settings_snapshot, updated_at'
         )
-        .eq('google_user_id', user.id)
+        .eq('google_user_id', targetUserId)
         .maybeSingle();
 
       if (genAtStart !== this.syncGeneration) {
@@ -804,7 +951,18 @@ class AccountSyncService {
 
         if (localIsEmpty || !meta.dirty || remoteMs > localMs) {
           const nowIso = new Date().toISOString();
-          const mergedProfile = this.sanitizeSnapshotForCloud({
+          const livePref = usePreferencesStore.getState();
+          const localThemeCandidate = localProfile?.appPreferences
+            ?.hasLocalOverride
+            ? localProfile.appPreferences
+            : {
+                themeMode: livePref.themeMode,
+                accentColor: livePref.accentColor,
+                hasLocalOverride: livePref.hasLocalOverride,
+                updatedAt: livePref.updatedAt,
+              };
+
+          const baseMerged = this.sanitizeSnapshotForCloud({
             ...remoteSnapshot,
             userId: user.id,
             schemaVersion:
@@ -812,6 +970,12 @@ class AccountSyncService {
             revision: Math.max(1, Number(remoteSnapshot.revision ?? 1)),
             updatedAt: data?.updated_at || remoteSnapshot.updatedAt || nowIso,
           });
+
+          const reconciled = this.reconcileThemePreferences(
+            localThemeCandidate,
+            baseMerged
+          );
+          const mergedProfile = reconciled.profile;
 
           const syncedMeta: AccountSyncCacheMeta = {
             profileKey,
@@ -828,6 +992,10 @@ class AccountSyncService {
             await this.applyProfileToLiveStores(profileKey, mergedProfile, {
               disconnectHardware: false,
             });
+          }
+
+          if (reconciled.shouldPushLocalTheme) {
+            return await this.pushAccountToCloud(user, mergedProfile);
           }
 
           this.emitStatus({
@@ -910,18 +1078,20 @@ class AccountSyncService {
 
     const genAtStart = this.syncGeneration;
     try {
+      const targetUserId =
+        (await resolveSupabaseAuthUserId(supabase, user.id)) ?? user.id;
       const nowIso = new Date().toISOString();
       const nextRevision = Math.max(1, Number(meta.revision || 0) + 1);
       const snapshot = this.sanitizeSnapshotForCloud({
         ...baseProfile,
-        userId: user.id,
+        userId: targetUserId,
         schemaVersion: ACCOUNT_PROFILE_SCHEMA_VERSION,
         revision: nextRevision,
         updatedAt: nowIso,
       });
 
       const row: SupabaseUserProfileRow = {
-        google_user_id: user.id,
+        google_user_id: targetUserId,
         email: user.email,
         full_name: user.name,
         avatar_url: user.avatarUrl,
@@ -1117,17 +1287,57 @@ class AccountSyncService {
         throw new Error('EMPTY_SERVER_PROFILE');
       }
 
+      const livePref = usePreferencesStore.getState();
+      const localThemeCandidate = localProfile.appPreferences?.hasLocalOverride
+        ? localProfile.appPreferences
+        : {
+            themeMode: livePref.themeMode,
+            accentColor: livePref.accentColor,
+            hasLocalOverride: livePref.hasLocalOverride,
+            updatedAt: livePref.updatedAt,
+          };
+
+      const reconciled = this.reconcileThemePreferences(
+        localThemeCandidate,
+        data.profile
+      );
+      const resolvedServerProfile = reconciled.profile;
+      const serverRevision = Number(data.profile.revision ?? 1);
+
+      if (reconciled.shouldPushLocalTheme) {
+        return await this.pushProfileWithConflictResolution(
+          user,
+          profileKey,
+          resolvedServerProfile,
+          {
+            ...meta,
+            revision: serverRevision,
+            baseRevision: serverRevision,
+            dirty: true,
+            dirtyAt:
+              localThemeCandidate.updatedAt ?? new Date().toISOString(),
+          },
+          genAtStart,
+          explicitToken
+        );
+      }
+
       const nowIso = new Date().toISOString();
       const syncedMeta: AccountSyncCacheMeta = {
         profileKey,
-        schemaVersion: data.profile.schemaVersion ?? ACCOUNT_PROFILE_SCHEMA_VERSION,
-        revision: Number(data.profile.revision ?? 1),
-        baseRevision: Number(data.profile.revision ?? 1),
+        schemaVersion:
+          resolvedServerProfile.schemaVersion ?? ACCOUNT_PROFILE_SCHEMA_VERSION,
+        revision: serverRevision,
+        baseRevision: serverRevision,
         dirty: false,
         dirtyAt: null,
         lastSyncedAt: nowIso,
       };
-      await this.saveLocalProfileAndMeta(profileKey, data.profile, syncedMeta);
+      await this.saveLocalProfileAndMeta(
+        profileKey,
+        resolvedServerProfile,
+        syncedMeta
+      );
 
       this.emitStatus({
         syncStatus: 'synced',
@@ -1515,25 +1725,42 @@ class AccountSyncService {
 
     const handleLocalMutation = () => {
       if (this.isApplyingSnapshot) return;
-      void (async () => {
-        try {
-          const changed = await this.persistCurrentLiveChanges();
-          if (!changed || !this.activeUser) return;
-          const targetUser = this.activeUser;
-          this.clearDebounceTimer();
-          this.debounceTimer = setTimeout(() => {
-            this.debounceTimer = null;
-            const task = getSupabaseClient()
-              ? this.pushAccountToCloud(targetUser)
-              : this.syncNow();
-            void task.catch((err) =>
-              this.warnSupabaseSync('debounced sync failed:', err)
-            );
-          }, DEBOUNCE_SYNC_MS);
-        } catch (err) {
-          this.warnSupabaseSync('local mutation persist failed:', err);
+      if (this.localPersistTimer) {
+        clearTimeout(this.localPersistTimer);
+      }
+      this.localPersistTimer = setTimeout(() => {
+        this.localPersistTimer = null;
+        if (this.isApplyingSnapshot) return;
+        const devState = useDeviceStore.getState();
+        if (
+          devState.pendingOutletIds.length > 0 ||
+          devState.masterCommandStatus === 'pending' ||
+          devState.isProbingHardware
+        ) {
+          return;
         }
-      })();
+        void (async () => {
+          try {
+            const changed = await this.persistCurrentLiveChanges();
+            if (!changed || !this.activeUser) return;
+            const targetUser = this.activeUser;
+            if (this.debounceTimer) {
+              clearTimeout(this.debounceTimer);
+            }
+            this.debounceTimer = setTimeout(() => {
+              this.debounceTimer = null;
+              const task = getSupabaseClient()
+                ? this.pushAccountToCloud(targetUser)
+                : this.syncNow();
+              void task.catch((err) =>
+                this.warnSupabaseSync('debounced sync failed:', err)
+              );
+            }, DEBOUNCE_SYNC_MS);
+          } catch (err) {
+            this.warnSupabaseSync('local mutation persist failed:', err);
+          }
+        })();
+      }, 150);
     };
 
     this.cleanupFns.push(useDeviceStore.subscribe(handleLocalMutation));

@@ -6,19 +6,18 @@ export interface AccentToken {
   dark: string;
   darkMuted: string;
   darkGlow: string;
+  darkBorder: string;
   light: string;
   lightMuted: string;
   lightGlow: string;
+  lightBorder: string;
   onAccent: string;
 }
 
 /**
- * Electronova Brand Color System
- * Extracted directly from the Electronova visual identity:
- * - Primary: Electric Blue Glow (#2997FF / #00C6FF)
- * - Secondary: Metallic Silver (#C8D4E6)
- * - Accent: Energy Gold (#F5B041)
- * - Dark Surface: Deep Space Navy (#060A14 / #10192D / #17233D)
+ * Electronova Brand & Reactive Accent System
+ * Supports live user selection across all 6 LED accents in Dark & Light modes.
+ * Default preset: Refined Warm Amber/Gold (#F59E0B).
  */
 export const ACCENT_PRESETS: Record<AccentColorId, AccentToken> = {
   cobalt: {
@@ -27,9 +26,11 @@ export const ACCENT_PRESETS: Record<AccentColorId, AccentToken> = {
     dark: '#2997FF',
     darkMuted: 'rgba(41, 151, 255, 0.16)',
     darkGlow: 'rgba(41, 151, 255, 0.36)',
+    darkBorder: 'rgba(41, 151, 255, 0.46)',
     light: '#0066CC',
     lightMuted: 'rgba(0, 102, 204, 0.12)',
     lightGlow: 'rgba(0, 102, 204, 0.24)',
+    lightBorder: 'rgba(0, 102, 204, 0.34)',
     onAccent: '#FFFFFF',
   },
   cyan: {
@@ -38,9 +39,11 @@ export const ACCENT_PRESETS: Record<AccentColorId, AccentToken> = {
     dark: '#00C6FF',
     darkMuted: 'rgba(0, 198, 255, 0.16)',
     darkGlow: 'rgba(0, 198, 255, 0.34)',
+    darkBorder: 'rgba(0, 198, 255, 0.44)',
     light: '#007B9E',
     lightMuted: 'rgba(0, 123, 158, 0.12)',
     lightGlow: 'rgba(0, 123, 158, 0.24)',
+    lightBorder: 'rgba(0, 123, 158, 0.34)',
     onAccent: '#03141C',
   },
   amber: {
@@ -49,9 +52,11 @@ export const ACCENT_PRESETS: Record<AccentColorId, AccentToken> = {
     dark: '#F59E0B',
     darkMuted: 'rgba(245, 158, 11, 0.16)',
     darkGlow: 'rgba(245, 158, 11, 0.34)',
+    darkBorder: 'rgba(245, 158, 11, 0.44)',
     light: '#B46900',
     lightMuted: 'rgba(180, 105, 0, 0.12)',
     lightGlow: 'rgba(180, 105, 0, 0.22)',
+    lightBorder: 'rgba(180, 105, 0, 0.34)',
     onAccent: '#140B00',
   },
   emerald: {
@@ -60,9 +65,11 @@ export const ACCENT_PRESETS: Record<AccentColorId, AccentToken> = {
     dark: '#10B981',
     darkMuted: 'rgba(16, 185, 129, 0.16)',
     darkGlow: 'rgba(16, 185, 129, 0.34)',
+    darkBorder: 'rgba(16, 185, 129, 0.44)',
     light: '#0B7A4B',
     lightMuted: 'rgba(11, 122, 75, 0.12)',
     lightGlow: 'rgba(11, 122, 75, 0.24)',
+    lightBorder: 'rgba(11, 122, 75, 0.34)',
     onAccent: '#02150D',
   },
   coral: {
@@ -71,9 +78,11 @@ export const ACCENT_PRESETS: Record<AccentColorId, AccentToken> = {
     dark: '#FB923C',
     darkMuted: 'rgba(251, 146, 60, 0.16)',
     darkGlow: 'rgba(251, 146, 60, 0.34)',
+    darkBorder: 'rgba(251, 146, 60, 0.44)',
     light: '#C25E00',
     lightMuted: 'rgba(194, 94, 0, 0.12)',
     lightGlow: 'rgba(194, 94, 0, 0.22)',
+    lightBorder: 'rgba(194, 94, 0, 0.34)',
     onAccent: '#1A0B02',
   },
   violet: {
@@ -82,9 +91,11 @@ export const ACCENT_PRESETS: Record<AccentColorId, AccentToken> = {
     dark: '#8B5CF6',
     darkMuted: 'rgba(139, 92, 246, 0.16)',
     darkGlow: 'rgba(139, 92, 246, 0.34)',
+    darkBorder: 'rgba(139, 92, 246, 0.46)',
     light: '#613DC4',
     lightMuted: 'rgba(97, 61, 196, 0.12)',
     lightGlow: 'rgba(97, 61, 196, 0.22)',
+    lightBorder: 'rgba(97, 61, 196, 0.34)',
     onAccent: '#FFFFFF',
   },
 };
@@ -92,42 +103,43 @@ export const ACCENT_PRESETS: Record<AccentColorId, AccentToken> = {
 export const ACCENT_LIST: AccentToken[] = Object.values(ACCENT_PRESETS);
 
 export interface ColorPalette {
-  /** Base screen background (Deep Space Navy in Dark Mode) */
+  /** Base screen background (#080A0F Pure Deep Obsidian in Dark Mode) */
   canvas: string;
-  /** Recessed surface (orbital socket wells, tab bar, segmented track) */
+  /** Recessed surface (#0E121B pure neutral obsidian glass) */
   surfaceRecessed: string;
-  /** Primary engineered hardware module surface */
+  /** Primary engineered hardware card surface (#121620) */
   surface: string;
-  /** Higher elevation / metallic-rimmed interactive surface */
+  /** Higher elevation interactive surface / pill (#1A1F2E) */
   surfaceElevated: string;
   /** Subtle pressed state overlay */
   surfacePressed: string;
 
-  /** Metallic Silver & Electric Blue structural borders */
+  /** Structural hairline borders & reactive active edge border */
   borderSubtle: string;
   borderDefault: string;
   borderStrong: string;
 
-  /** Typography inks (Metallic Silver & Pure White — WCAG AA compliant) */
+  /** Typography inks (WCAG AA compliant) */
   textPrimary: string;
   textSecondary: string;
   textTertiary: string;
   textInverse: string;
 
-  /** Active Electronova brand accent (Electric Blue Glow by default) */
+  /** Reactive user-selected accent tokens */
   accent: string;
   accentMuted: string;
   accentGlow: string;
+  accentBorder: string;
   onAccent: string;
 
-  /** Electronova Secondary & Energy Gold brand tokens */
+  /** Electronova brand & fixed semantic accents */
   electricBlue: string;
   electricBlueGlow: string;
   metallicSilver: string;
   energyGold: string;
   energyGoldMuted: string;
 
-  /** Semantic hardware states */
+  /** Independent semantic hardware states (never overridden by theme accent) */
   statusOnline: string;
   statusOnlineMuted: string;
   statusOffline: string;
@@ -139,7 +151,7 @@ export interface ColorPalette {
   statusWarning: string;
   statusWarningMuted: string;
 
-  /** Hardware chassis / LED slit details */
+  /** Hardware chassis / LED details */
   ledOff: string;
   socketWell: string;
   overlayBackdrop: string;
@@ -147,33 +159,34 @@ export interface ColorPalette {
 
 export function buildColorPalette(
   mode: ResolvedThemeMode,
-  accentId: AccentColorId = 'cobalt'
+  accentId: AccentColorId = 'amber'
 ): ColorPalette {
-  const accent = ACCENT_PRESETS[accentId] ?? ACCENT_PRESETS.cobalt;
+  const accent = ACCENT_PRESETS[accentId] ?? ACCENT_PRESETS.amber;
 
   if (mode === 'dark') {
     return {
-      // High-Contrast Obsidian & Carbon Surface Hierarchy
-      canvas: '#06070A',
-      surfaceRecessed: '#0C0E14',
-      surface: '#111318',
-      surfaceElevated: '#181B22',
-      surfacePressed: '#20242E',
+      // Pure Neutral Deep Obsidian & Smoked-Glass Palette (Zero green/teal cast)
+      canvas: '#080A0F',
+      surfaceRecessed: '#0E121B',
+      surface: '#121620',
+      surfaceElevated: '#1A1F2E',
+      surfacePressed: '#23293B',
 
       // Crisp hairline borders separating obsidian layers
-      borderSubtle: 'rgba(255, 255, 255, 0.08)',
-      borderDefault: 'rgba(255, 255, 255, 0.12)',
-      borderStrong: 'rgba(255, 255, 255, 0.22)',
+      borderSubtle: 'rgba(255, 255, 255, 0.07)',
+      borderDefault: 'rgba(255, 255, 255, 0.08)',
+      borderStrong: accent.darkBorder,
 
       // Pure Crisp White & Cool Silver Typography
-      textPrimary: '#FFFFFF',
-      textSecondary: '#A1A8B8',
-      textTertiary: '#7E8698',
-      textInverse: '#06070A',
+      textPrimary: '#F8FAFC',
+      textSecondary: '#94A3B8',
+      textTertiary: '#64748B',
+      textInverse: '#080A0F',
 
       accent: accent.dark,
       accentMuted: accent.darkMuted,
       accentGlow: accent.darkGlow,
+      accentBorder: accent.darkBorder,
       onAccent: accent.onAccent,
 
       electricBlue: '#2997FF',
@@ -183,19 +196,19 @@ export function buildColorPalette(
       energyGoldMuted: 'rgba(245, 158, 11, 0.16)',
 
       statusOnline: '#10B981',
-      statusOnlineMuted: 'rgba(16, 185, 129, 0.16)',
-      statusOffline: '#A1A8B8',
-      statusOfflineMuted: 'rgba(161, 168, 184, 0.14)',
+      statusOnlineMuted: 'rgba(16, 185, 129, 0.15)',
+      statusOffline: '#EF4444',
+      statusOfflineMuted: 'rgba(239, 68, 68, 0.15)',
       statusPending: '#F59E0B',
       statusPendingMuted: 'rgba(245, 158, 11, 0.16)',
-      statusError: '#F43F5E',
-      statusErrorMuted: 'rgba(244, 63, 94, 0.16)',
+      statusError: '#EF4444',
+      statusErrorMuted: 'rgba(239, 68, 68, 0.15)',
       statusWarning: '#F59E0B',
-      statusWarningMuted: 'rgba(245, 158, 11, 0.16)',
+      statusWarningMuted: 'rgba(245, 158, 11, 0.15)',
 
-      ledOff: '#262B36',
-      socketWell: '#090B10',
-      overlayBackdrop: 'rgba(0, 0, 0, 0.82)',
+      ledOff: '#252B3B',
+      socketWell: '#0E121B',
+      overlayBackdrop: 'rgba(6, 8, 13, 0.86)',
     };
   }
 
@@ -203,12 +216,12 @@ export function buildColorPalette(
     canvas: '#F2F5FA',
     surfaceRecessed: '#E6ECF5',
     surface: '#FFFFFF',
-    surfaceElevated: '#FFFFFF',
+    surfaceElevated: '#F8FAFC',
     surfacePressed: '#DCE5F2',
 
     borderSubtle: '#DCE4F0',
     borderDefault: '#C5D2E6',
-    borderStrong: '#8FA6C9',
+    borderStrong: accent.lightBorder,
 
     textPrimary: '#0A1224',
     textSecondary: '#3E4E68',
@@ -218,6 +231,7 @@ export function buildColorPalette(
     accent: accent.light,
     accentMuted: accent.lightMuted,
     accentGlow: accent.lightGlow,
+    accentBorder: accent.lightBorder,
     onAccent: '#FFFFFF',
 
     electricBlue: '#0066CC',
@@ -228,8 +242,8 @@ export function buildColorPalette(
 
     statusOnline: '#0B7A4B',
     statusOnlineMuted: 'rgba(11, 122, 75, 0.12)',
-    statusOffline: '#5E718D',
-    statusOfflineMuted: 'rgba(94, 113, 141, 0.13)',
+    statusOffline: '#C82834',
+    statusOfflineMuted: 'rgba(200, 40, 52, 0.12)',
     statusPending: '#B46900',
     statusPendingMuted: 'rgba(180, 105, 0, 0.12)',
     statusError: '#C82834',
@@ -246,13 +260,20 @@ export function buildColorPalette(
 export function resolveAccentColor(
   accentId: AccentColorId,
   mode: ResolvedThemeMode
-): { color: string; muted: string; glow: string; onAccent: string } {
-  const token = ACCENT_PRESETS[accentId] ?? ACCENT_PRESETS.cobalt;
+): {
+  color: string;
+  muted: string;
+  glow: string;
+  border: string;
+  onAccent: string;
+} {
+  const token = ACCENT_PRESETS[accentId] ?? ACCENT_PRESETS.amber;
   if (mode === 'dark') {
     return {
       color: token.dark,
       muted: token.darkMuted,
       glow: token.darkGlow,
+      border: token.darkBorder,
       onAccent: token.onAccent,
     };
   }
@@ -260,6 +281,7 @@ export function resolveAccentColor(
     color: token.light,
     muted: token.lightMuted,
     glow: token.lightGlow,
+    border: token.lightBorder,
     onAccent: '#FFFFFF',
   };
 }

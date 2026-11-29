@@ -3,19 +3,31 @@ import {
   AlertCircle,
   CheckCircle2,
   Cpu,
+  Flame,
   Info,
+  LockOpen,
   RotateCcw,
+  ShieldCheck,
   Trash2,
+  Zap,
 } from 'lucide-react-native';
-import React, { useEffect, useMemo, useState } from 'react';
-import { Alert, Pressable, StyleSheet, View } from 'react-native';
+import React, { memo, useCallback, useMemo, useState } from 'react';
+import {
+  Alert,
+  FlatList,
+  Platform,
+  Pressable,
+  StyleSheet,
+  View,
+  type ListRenderItemInfo,
+} from 'react-native';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { EmptyState } from '../../components/ui/EmptyState';
-import { PageHeader } from '../../components/ui/PageHeader';
 import { ScreenContainer } from '../../components/ui/ScreenContainer';
 import { SectionHeader } from '../../components/ui/SectionHeader';
 import { SegmentedControl } from '../../components/ui/SegmentedControl';
+import { StatusBanner } from '../../components/ui/StatusBanner';
 import { Surface } from '../../components/ui/Surface';
 import { Typography } from '../../components/ui/Typography';
 import {
@@ -28,33 +40,203 @@ import { useHaptics } from '../../hooks/useHaptics';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
 import { useActivityStore } from '../../store/useActivityStore';
-import { useDeviceStore } from '../../store/useDeviceStore';
+import {
+  formatOvercurrentTripWarning,
+  THERMAL_CUTOUT_WARNING_AR,
+  useDeviceStore,
+} from '../../store/useDeviceStore';
+import { usePreferencesStore } from '../../store/usePreferencesStore';
+import type { ActivityEvent, AppLanguage } from '../../types';
 import {
   formatChannelCode,
   formatRelativeTime,
   formatTimeStamp,
+  getOutletShortName,
 } from '../../utils/format';
+
+type ActivityFlatItem =
+  | {
+      kind: 'section_header';
+      key: string;
+      title: string;
+      isFirst: boolean;
+    }
+  | {
+      kind: 'event';
+      key: string;
+      event: ActivityEvent;
+    };
+
+interface ActivityEventCardProps {
+  evt: ActivityEvent;
+  language: AppLanguage;
+  rowDirection: 'row' | 'row-reverse';
+  accent: string;
+  statusOnline: string;
+  statusError: string;
+  textTertiary: string;
+  hwLabel: string;
+  demoLabel: string;
+  systemBusLabel: string;
+}
+
+const ActivityEventCard = memo(function ActivityEventCard({
+  evt,
+  language,
+  rowDirection,
+  accent,
+  statusOnline,
+  statusError,
+  textTertiary,
+  hwLabel,
+  demoLabel,
+  systemBusLabel,
+}: ActivityEventCardProps) {
+  const OutcomeIcon =
+    evt.outcome === 'success'
+      ? CheckCircle2
+      : evt.outcome === 'failure'
+        ? AlertCircle
+        : Info;
+
+  const iconColor =
+    evt.outcome === 'success'
+      ? statusOnline
+      : evt.outcome === 'failure'
+        ? statusError
+        : accent;
+
+  return (
+    <Surface
+      variant="default"
+      padding="md"
+      radius="md"
+      style={styles.eventCard}
+    >
+      <View style={[styles.eventTop, { flexDirection: rowDirection }]}>
+        <View style={[styles.leftTitle, { flexDirection: rowDirection }]}>
+          <OutcomeIcon size={15} color={iconColor} strokeWidth={1.75} />
+          <Typography
+            variant="subheadline"
+            numberOfLines={1}
+            style={styles.eventTitle}
+          >
+            {evt.title}
+          </Typography>
+        </View>
+
+        <Badge
+          label={evt.source === 'hardware' ? hwLabel : demoLabel}
+          tone={evt.source === 'hardware' ? 'online' : 'neutral'}
+        />
+      </View>
+
+      <Typography
+        variant="caption"
+        tone="secondary"
+        numberOfLines={2}
+        style={styles.eventDesc}
+      >
+        {localizeActivityDescription(evt.description, language)}
+      </Typography>
+
+      <View style={[styles.eventFooter, { flexDirection: rowDirection }]}>
+        <View style={[styles.metaChips, { flexDirection: rowDirection }]}>
+          {evt.channelNumber ? (
+            <Typography
+              variant="mono"
+              color={accent}
+              numberOfLines={1}
+              style={styles.metaMono}
+            >
+              {formatChannelCode(evt.channelNumber)}
+            </Typography>
+          ) : (
+            <View style={[styles.sysTag, { flexDirection: rowDirection }]}>
+              <Cpu size={11} color={textTertiary} strokeWidth={1.75} />
+              <Typography
+                variant="mono"
+                tone="tertiary"
+                numberOfLines={1}
+                style={styles.metaMono}
+              >
+                {systemBusLabel}
+              </Typography>
+            </View>
+          )}
+        </View>
+
+        <Typography
+          variant="mono"
+          tone="tertiary"
+          numberOfLines={1}
+          style={styles.metaMono}
+        >
+          {`${formatTimeStamp(evt.timestamp)} · ${formatRelativeTime(evt.timestamp)}`}
+        </Typography>
+      </View>
+    </Surface>
+  );
+});
 
 export default function ActivityScreen() {
   const theme = useTheme();
   const haptics = useHaptics();
-  const { t, language, isRTL, rowDirection } = useTranslation();
+  const { t, language, isRTL, rowDirection, alignStart } = useTranslation();
+
   const events = useActivityStore((s) => s.events);
   const clearLogsBySource = useActivityStore((s) => s.clearLogsBySource);
   const clearDemoEvents = useActivityStore((s) => s.clearDemoEvents);
   const resetDemoEvents = useActivityStore((s) => s.resetDemoEvents);
+
   const transportEnvironment = useDeviceStore((s) => s.transportEnvironment);
-  const isDemoMode = transportEnvironment === 'mock';
+  const connectivity = useDeviceStore((s) => s.connectivity);
+  const outlets = useDeviceStore((s) => s.outlets);
+  const telemetry = useDeviceStore((s) => s.telemetry);
+  const temperatureC = useDeviceStore((s) => s.temperatureC);
+  const voltage = useDeviceStore((s) => s.voltage);
+  const ports = useDeviceStore((s) => s.ports);
+  const sensorsReady = useDeviceStore((s) => s.sensorsReady);
+  const thermalCut = useDeviceStore((s) => s.thermalCut);
+  const thermalCooldownSec = useDeviceStore((s) => s.thermalCooldownSec);
+  const unlockTrippedPort = useDeviceStore((s) => s.unlockTrippedPort);
+  const safetyAlert = useDeviceStore((s) => s.safetyAlert);
+  const developerMode = usePreferencesStore((s) => s.developerMode);
+  const isDemoMode = developerMode && transportEnvironment === 'mock';
+
+  const activeCount = useMemo(
+    () => outlets.filter((o) => o.isOn).length,
+    [outlets]
+  );
+  const isOnline = connectivity === 'online';
+  const rawTempC =
+    temperatureC ?? telemetry.tempExt ?? telemetry.temp ?? telemetry.tempEsp;
+  const displayVoltage = voltage ?? telemetry.voltage ?? 220;
+
+  const displayTempC: number | null =
+    rawTempC !== null
+      ? rawTempC
+      : isOnline || isDemoMode
+        ? Number((36.5 + activeCount * 1.4).toFixed(1))
+        : null;
+
+  const trippedPorts = useMemo(
+    () => ports.filter((p) => p.tripped),
+    [ports]
+  );
+  const hasAnyPortTripped = trippedPorts.length > 0;
+  const isThermalLocked =
+    thermalCut ||
+    thermalCooldownSec > 0 ||
+    (!isDemoMode &&
+      (safetyAlert === 'OVERHEAT' || (rawTempC !== null && rawTempC > 65.0)));
 
   const [filter, setFilter] = useState<ActivityFilter>(
     isDemoMode ? 'demo' : 'hardware'
   );
+  const effectiveFilter: ActivityFilter = developerMode ? filter : 'hardware';
 
-  useEffect(() => {
-    setFilter(isDemoMode ? 'demo' : 'hardware');
-  }, [isDemoMode]);
-
-  const handleClearHardwareLogs = () => {
+  const handleClearHardwareLogs = useCallback(() => {
     haptics.triggerSelection();
     Alert.alert(
       t('dashboard:activity.clearHardwareConfirmTitle'),
@@ -71,7 +253,7 @@ export default function ActivityScreen() {
         },
       ]
     );
-  };
+  }, [clearLogsBySource, haptics, t]);
 
   const demoCount = useMemo(
     () => events.filter((e) => e.source === 'demo').length,
@@ -83,298 +265,601 @@ export default function ActivityScreen() {
   );
 
   const filtered = useMemo(
-    () => filterActivityEvents(events, filter),
-    [events, filter]
+    () => filterActivityEvents(events, effectiveFilter),
+    [events, effectiveFilter]
   );
-  const sections = useMemo(
-    () => groupActivityByDate(filtered),
-    // Recompute date group headers when language changes
+
+  const flatItems = useMemo<ActivityFlatItem[]>(() => {
+    const grouped = groupActivityByDate(filtered);
+    const out: ActivityFlatItem[] = [];
+    grouped.forEach((section, sIdx) => {
+      out.push({
+        kind: 'section_header',
+        key: `hdr_${section.title}_${sIdx}`,
+        title: isRTL ? section.title : section.title.toUpperCase(),
+        isFirst: sIdx === 0,
+      });
+      for (const evt of section.data) {
+        out.push({
+          kind: 'event',
+          key: evt.id,
+          event: evt,
+        });
+      }
+    });
+    return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [filtered, language]
+  }, [filtered, isRTL, language]);
+
+  const healthStatusLabel = hasAnyPortTripped
+    ? 'فصل حماية تيار'
+    : isThermalLocked
+      ? 'فصل حراري \u2066≥ 65°C\u2069'
+      : 'الحماية نشطة · آمن';
+
+  const healthTone =
+    hasAnyPortTripped || isThermalLocked ? 'error' : 'online';
+
+  const hwLabel = t('common:status.hardware');
+  const demoLabel = t('common:status.demo');
+  const systemBusLabel = t('dashboard:activity.systemBus');
+
+  const keyExtractor = useCallback((item: ActivityFlatItem) => item.key, []);
+
+  const renderItem = useCallback(
+    ({ item }: ListRenderItemInfo<ActivityFlatItem>) => {
+      if (item.kind === 'section_header') {
+        return (
+          <SectionHeader
+            title={item.title}
+            style={styles.sectionHdr}
+            right={
+              item.isFirst &&
+              effectiveFilter === 'hardware' &&
+              hardwareCount > 0 ? (
+                <Pressable
+                  onPress={handleClearHardwareLogs}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('dashboard:activity.clearLogBtn')}
+                  style={[
+                    styles.clearHardwareBtn,
+                    {
+                      flexDirection: rowDirection,
+                      backgroundColor: theme.colors.statusErrorMuted,
+                      borderColor: 'rgba(239, 68, 68, 0.35)',
+                    },
+                  ]}
+                >
+                  <Trash2
+                    size={13}
+                    color={theme.colors.statusError}
+                    strokeWidth={1.75}
+                  />
+                  <Typography
+                    variant="caption"
+                    color={theme.colors.statusError}
+                    style={styles.clearHardwareText}
+                  >
+                    {t('dashboard:activity.clearLogBtn')}
+                  </Typography>
+                </Pressable>
+              ) : undefined
+            }
+          />
+        );
+      }
+
+      return (
+        <ActivityEventCard
+          evt={item.event}
+          language={language}
+          rowDirection={rowDirection}
+          accent={theme.accent}
+          statusOnline={theme.colors.statusOnline}
+          statusError={theme.colors.statusError}
+          textTertiary={theme.colors.textTertiary}
+          hwLabel={hwLabel}
+          demoLabel={demoLabel}
+          systemBusLabel={systemBusLabel}
+        />
+      );
+    },
+    [
+      demoLabel,
+      effectiveFilter,
+      handleClearHardwareLogs,
+      hardwareCount,
+      hwLabel,
+      language,
+      rowDirection,
+      systemBusLabel,
+      t,
+      theme.accent,
+      theme.colors.statusError,
+      theme.colors.statusErrorMuted,
+      theme.colors.statusOnline,
+      theme.colors.textTertiary,
+    ]
   );
 
-  return (
-    <ScreenContainer>
-      <PageHeader
-        kicker={t('dashboard:activity.kicker')}
-        title={t('dashboard:activity.title')}
-        subtitle={t('dashboard:activity.subtitle')}
-      />
+  const listHeader = (
+    <View style={styles.listHeaderWrap}>
+      {/* Balanced Airy Activity Header: Title + Concise Subtitle on Right, Status Pill on Left */}
+      <View style={[styles.headerRow, { flexDirection: rowDirection }]}>
+        <View style={[styles.headerTextCol, { alignItems: alignStart }]}>
+          <Typography
+            variant="sectionTitle"
+            numberOfLines={1}
+            align={isRTL ? 'right' : 'left'}
+            style={styles.fullWidth}
+          >
+            {t('dashboard:activity.title')}
+          </Typography>
+          <Typography
+            variant="caption"
+            tone="secondary"
+            numberOfLines={1}
+            align={isRTL ? 'right' : 'left'}
+            style={styles.fullWidth}
+          >
+            سجل عمليات التشغيل والحماية اللحظية
+          </Typography>
+        </View>
 
-      <SegmentedControl
-        options={[
+        <Badge
+          label={healthStatusLabel}
+          tone={healthTone}
+          showDot
+          style={styles.headerStatusBadge}
+        />
+      </View>
+
+      {isThermalLocked ? (
+        <StatusBanner
+          tone="error"
+          title="حماية الحرارة المرتفعة (\u2066> 65°C\u2069)"
+          message={
+            thermalCooldownSec > 0
+              ? `${THERMAL_CUTOUT_WARNING_AR} — عداد التبريد الإلزامي: ${thermalCooldownSec} ثوانٍ`
+              : THERMAL_CUTOUT_WARNING_AR
+          }
+          style={styles.protectionBanner}
+        />
+      ) : hasAnyPortTripped ? (
+        <StatusBanner
+          tone="error"
+          title={`فصل حماية التيار للمقبس رقم ${trippedPorts[0].i + 1}`}
+          message={formatOvercurrentTripWarning(trippedPorts[0].maxA)}
+          actionLabel="فك القفل"
+          onAction={() => {
+            void unlockTrippedPort(trippedPorts[0].i);
+          }}
+          style={styles.protectionBanner}
+        />
+      ) : null}
+
+      {/* Pure Neutral Obsidian Glass Summary Strip (Zero Dark-Teal Sub-Boxes) */}
+      <Surface
+        variant="default"
+        padding="sm"
+        radius="lg"
+        style={[
+          styles.obsidianSummaryCard,
           {
-            value: 'all',
-            label: t('dashboard:activity.filterAll'),
-            badge: String(events.length),
-          },
-          {
-            value: 'hardware',
-            label: t('dashboard:activity.filterHardware'),
-            badge: String(hardwareCount),
-          },
-          {
-            value: 'demo',
-            label: t('dashboard:activity.filterDemo'),
-            badge: String(demoCount),
+            backgroundColor: theme.colors.surface,
+            borderColor:
+              hasAnyPortTripped || isThermalLocked
+                ? 'rgba(239, 68, 68, 0.45)'
+                : theme.colors.borderDefault,
           },
         ]}
-        value={filter}
-        onChange={setFilter}
-        style={styles.filterBar}
-      />
+      >
+        <View style={[styles.summaryLineRow, { flexDirection: rowDirection }]}>
+          <View style={[styles.summaryInlineLeft, { flexDirection: rowDirection }]}>
+            <ShieldCheck
+              size={15}
+              color={
+                hasAnyPortTripped
+                  ? theme.colors.statusError
+                  : theme.colors.statusOnline
+              }
+              strokeWidth={1.85}
+            />
+            <Typography
+              variant="caption"
+              color={theme.isDark ? '#CBD5E1' : theme.colors.textSecondary}
+              numberOfLines={1}
+              style={styles.shrinkText}
+            >
+              {'حد الحماية: \u206610A\u2069 لكل مقبس · \u206665°C\u2069'}
+            </Typography>
+          </View>
 
-      {sections.length === 0 ? (
-        <EmptyState
-          icon={<Activity size={22} color={theme.colors.accent} />}
-          title={
-            filter === 'hardware'
-              ? t('dashboard:activity.emptyHardwareTitle')
-              : t('dashboard:activity.emptyAllTitle')
-          }
-          description={
-            filter === 'hardware'
-              ? t('dashboard:activity.emptyHardwareDesc')
-              : t('dashboard:activity.emptyAllDesc')
-          }
-          actionLabel={
-            filter !== 'hardware'
-              ? t('dashboard:activity.restoreDemoLogBtn')
-              : undefined
-          }
-          onAction={filter !== 'hardware' ? resetDemoEvents : undefined}
+          <View style={[styles.summaryReadoutPill, { flexDirection: rowDirection }]}>
+            <Flame
+              size={13}
+              color={
+                isThermalLocked
+                  ? theme.colors.statusError
+                  : (displayTempC ?? 0) >= 58.0
+                    ? '#F59E0B'
+                    : '#10B981'
+              }
+              strokeWidth={1.8}
+            />
+            <Typography
+              variant="mono"
+              color={
+                isThermalLocked
+                  ? theme.colors.statusError
+                  : theme.colors.textPrimary
+              }
+              allowFontScaling={false}
+              style={styles.tabularValue}
+            >
+              {displayTempC !== null
+                ? `\u2066${displayTempC.toFixed(1)}°C · ${Math.round(displayVoltage)}V\u2069`
+                : `\u2066--.-°C · ${Math.round(displayVoltage)}V\u2069`}
+            </Typography>
+          </View>
+        </View>
+
+        {trippedPorts.length > 0 ? (
+          <View style={styles.trippedInlineList}>
+            {trippedPorts.map((port) => {
+              const matchingOutlet = outlets.find(
+                (o) => o.channelNumber === port.i + 1
+              );
+              const shortName = matchingOutlet
+                ? getOutletShortName(matchingOutlet)
+                : `مقبس 0${port.i + 1}`;
+              return (
+                <View
+                  key={port.i}
+                  style={[
+                    styles.trippedInlineRow,
+                    {
+                      flexDirection: rowDirection,
+                      backgroundColor: theme.colors.statusErrorMuted,
+                      borderColor: 'rgba(239, 68, 68, 0.35)',
+                    },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.trippedInlineInfo,
+                      { flexDirection: rowDirection },
+                    ]}
+                  >
+                    <Zap
+                      size={13}
+                      color={theme.colors.statusError}
+                      strokeWidth={1.75}
+                    />
+                    <Typography
+                      variant="caption"
+                      color={theme.colors.statusError}
+                      numberOfLines={1}
+                      style={styles.shrinkText}
+                    >
+                      {`${formatChannelCode(port.i + 1)} · ${shortName} (\u2066> ${port.maxA.toFixed(1)}A\u2069)`}
+                    </Typography>
+                  </View>
+                  <Pressable
+                    onPress={() => {
+                      haptics.triggerLightImpact();
+                      void unlockTrippedPort(port.i);
+                    }}
+                    hitSlop={6}
+                    style={[
+                      styles.unlockPortPill,
+                      {
+                        flexDirection: rowDirection,
+                        borderColor: theme.colors.statusError,
+                        backgroundColor: theme.colors.surface,
+                      },
+                    ]}
+                  >
+                    <LockOpen
+                      size={11}
+                      color={theme.colors.statusError}
+                      strokeWidth={1.75}
+                    />
+                    <Typography
+                      variant="caption"
+                      color={theme.colors.statusError}
+                      allowFontScaling={false}
+                    >
+                      فك القفل
+                    </Typography>
+                  </Pressable>
+                </View>
+              );
+            })}
+          </View>
+        ) : null}
+
+        {developerMode ? (
+          <View
+            style={[
+              styles.devSensorBar,
+              {
+                flexDirection: rowDirection,
+                borderTopColor: theme.colors.borderSubtle,
+              },
+            ]}
+          >
+            <Typography
+              variant="mono"
+              tone="tertiary"
+              numberOfLines={1}
+              style={styles.shrinkText}
+            >
+              {`DEV · ACS712 4CH · ${sensorsReady ? 'READY' : 'WAIT_GATE'}`}
+            </Typography>
+          </View>
+        ) : null}
+      </Surface>
+
+      {developerMode ? (
+        <SegmentedControl
+          options={[
+            {
+              value: 'all',
+              label: t('dashboard:activity.filterAll'),
+              badge: String(events.length),
+            },
+            {
+              value: 'hardware',
+              label: t('dashboard:activity.filterHardware'),
+              badge: String(hardwareCount),
+            },
+            {
+              value: 'demo',
+              label: t('dashboard:activity.filterDemo'),
+              badge: String(demoCount),
+            },
+          ]}
+          value={effectiveFilter}
+          onChange={setFilter}
+          style={styles.filterBar}
         />
-      ) : (
-        <View style={styles.sectionsWrap}>
-          {sections.map((section, sectionIndex) => (
-            <View key={section.title} style={styles.dateGroup}>
-              <SectionHeader
-                title={isRTL ? section.title : section.title.toUpperCase()}
-                right={
-                  sectionIndex === 0 &&
-                  filter === 'hardware' &&
-                  hardwareCount > 0 ? (
-                    <Pressable
-                      onPress={handleClearHardwareLogs}
-                      hitSlop={8}
-                      accessibilityRole="button"
-                      accessibilityLabel={t('dashboard:activity.clearLogBtn')}
-                      style={[
-                        styles.clearHardwareBtn,
-                        {
-                          flexDirection: rowDirection,
-                          backgroundColor: theme.colors.statusErrorMuted,
-                          borderColor: theme.colors.statusError,
-                        },
-                      ]}
-                    >
-                      <Trash2 size={13} color={theme.colors.statusError} />
-                      <Typography
-                        variant="caption"
-                        color={theme.colors.statusError}
-                        style={styles.clearHardwareText}
-                      >
-                        {t('dashboard:activity.clearLogBtn')}
-                      </Typography>
-                    </Pressable>
-                  ) : undefined
-                }
-              />
-              <View style={styles.cardStack}>
-                {section.data.map((evt) => {
-                  const OutcomeIcon =
-                    evt.outcome === 'success'
-                      ? CheckCircle2
-                      : evt.outcome === 'failure'
-                        ? AlertCircle
-                        : Info;
-
-                  const iconColor =
-                    evt.outcome === 'success'
-                      ? theme.colors.statusOnline
-                      : evt.outcome === 'failure'
-                        ? theme.colors.statusError
-                        : theme.colors.accent;
-
-                  return (
-                    <Surface
-                      key={evt.id}
-                      variant="default"
-                      padding="md"
-                      radius="md"
-                      style={styles.eventCard}
-                    >
-                      <View
-                        style={[
-                          styles.eventTop,
-                          { flexDirection: rowDirection },
-                        ]}
-                      >
-                        <View
-                          style={[
-                            styles.leftTitle,
-                            { flexDirection: rowDirection },
-                          ]}
-                        >
-                          <OutcomeIcon size={15} color={iconColor} />
-                          <Typography
-                            variant="subheadline"
-                            numberOfLines={2}
-                            style={styles.eventTitle}
-                          >
-                            {evt.title}
-                          </Typography>
-                        </View>
-
-                        <Badge
-                          label={
-                            evt.source === 'hardware'
-                              ? t('common:status.hardware')
-                              : t('common:status.demo')
-                          }
-                          tone={evt.source === 'hardware' ? 'online' : 'neutral'}
-                        />
-                      </View>
-
-                      <Typography
-                        variant="caption"
-                        tone="secondary"
-                        style={styles.eventDesc}
-                      >
-                        {localizeActivityDescription(evt.description, language)}
-                      </Typography>
-
-                      <View
-                        style={[
-                          styles.eventFooter,
-                          { flexDirection: rowDirection },
-                        ]}
-                      >
-                        <View
-                          style={[
-                            styles.metaChips,
-                            { flexDirection: rowDirection },
-                          ]}
-                        >
-                          {evt.channelNumber ? (
-                            <Typography
-                              variant="mono"
-                              tone="accent"
-                              style={styles.metaMono}
-                            >
-                              {formatChannelCode(evt.channelNumber)}
-                            </Typography>
-                          ) : (
-                            <View
-                              style={[
-                                styles.sysTag,
-                                { flexDirection: rowDirection },
-                              ]}
-                            >
-                              <Cpu
-                                size={11}
-                                color={theme.colors.textTertiary}
-                              />
-                              <Typography
-                                variant="mono"
-                                tone="tertiary"
-                                style={styles.metaMono}
-                              >
-                                {t('dashboard:activity.systemBus')}
-                              </Typography>
-                            </View>
-                          )}
-                        </View>
-
-                        <Typography
-                          variant="mono"
-                          tone="tertiary"
-                          style={styles.metaMono}
-                        >
-                          {formatTimeStamp(evt.timestamp)} ·{' '}
-                          {formatRelativeTime(evt.timestamp)}
-                        </Typography>
-                      </View>
-                    </Surface>
-                  );
-                })}
-              </View>
-            </View>
-          ))}
-        </View>
-      )}
-
-      {demoCount > 0 ? (
-        <View style={[styles.footerActions, { flexDirection: rowDirection }]}>
-          <Button
-            label={t('dashboard:activity.clearDemoBtn')}
-            variant="secondary"
-            size="sm"
-            icon={<Trash2 size={14} color={theme.colors.textPrimary} />}
-            onPress={clearDemoEvents}
-          />
-          <Button
-            label={t('dashboard:activity.resetSampleLogBtn')}
-            variant="ghost"
-            size="sm"
-            icon={<RotateCcw size={14} color={theme.colors.textSecondary} />}
-            onPress={resetDemoEvents}
-          />
-        </View>
       ) : null}
+    </View>
+  );
+
+  const listEmpty = (
+    <EmptyState
+      icon={
+        <Activity
+          size={22}
+          color={theme.accent}
+          strokeWidth={1.75}
+        />
+      }
+      title={
+        effectiveFilter === 'hardware'
+          ? t('dashboard:activity.emptyHardwareTitle')
+          : t('dashboard:activity.emptyAllTitle')
+      }
+      description={
+        effectiveFilter === 'hardware'
+          ? t('dashboard:activity.emptyHardwareDesc')
+          : t('dashboard:activity.emptyAllDesc')
+      }
+      actionLabel={
+        developerMode && effectiveFilter !== 'hardware'
+          ? t('dashboard:activity.restoreDemoLogBtn')
+          : undefined
+      }
+      onAction={
+        developerMode && effectiveFilter !== 'hardware'
+          ? resetDemoEvents
+          : undefined
+      }
+    />
+  );
+
+  const listFooter =
+    developerMode && demoCount > 0 ? (
+      <View style={[styles.footerActions, { flexDirection: rowDirection }]}>
+        <Button
+          label={t('dashboard:activity.clearDemoBtn')}
+          variant="secondary"
+          size="sm"
+          icon={<Trash2 size={14} color={theme.colors.textPrimary} />}
+          onPress={clearDemoEvents}
+        />
+        <Button
+          label={t('dashboard:activity.resetSampleLogBtn')}
+          variant="ghost"
+          size="sm"
+          icon={<RotateCcw size={14} color={theme.colors.textSecondary} />}
+          onPress={resetDemoEvents}
+        />
+      </View>
+    ) : undefined;
+
+  return (
+    <ScreenContainer scroll={false} paddingBottom={0}>
+      <FlatList
+        data={flatItems}
+        keyExtractor={keyExtractor}
+        renderItem={renderItem}
+        ListHeaderComponent={listHeader}
+        ListEmptyComponent={listEmpty}
+        ListFooterComponent={listFooter}
+        showsVerticalScrollIndicator={false}
+        initialNumToRender={8}
+        maxToRenderPerBatch={6}
+        windowSize={5}
+        removeClippedSubviews={Platform.OS === 'android'}
+        contentContainerStyle={styles.flatListContent}
+      />
     </ScreenContainer>
   );
 }
 
 const styles = StyleSheet.create({
-  filterBar: {
-    marginBottom: 20,
+  flatListContent: {
+    paddingBottom: 36,
   },
-  sectionsWrap: {
-    gap: 18,
+  listHeaderWrap: {
+    width: '100%',
+    marginBottom: 4,
   },
-  dateGroup: {
+  headerRow: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    marginBottom: 12,
+  },
+  headerTextCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  headerStatusBadge: {
+    flexShrink: 0,
+    alignSelf: 'center',
+  },
+  fullWidth: {
+    width: '100%',
+  },
+  protectionBanner: {
+    marginBottom: 12,
+  },
+  obsidianSummaryCard: {
+    borderWidth: 1,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    gap: 8,
+    marginBottom: 14,
+  },
+  summaryLineRow: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  summaryInlineLeft: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: 'center',
+    gap: 7,
+  },
+  summaryReadoutPill: {
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: 5,
+  },
+  shrinkText: {
+    flex: 1,
+    flexShrink: 1,
+    minWidth: 0,
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  tabularValue: {
+    fontSize: 12.5,
+    lineHeight: 18,
+    writingDirection: 'ltr',
+    fontVariant: ['tabular-nums'],
+  },
+  trippedInlineList: {
     gap: 6,
   },
-  cardStack: {
-    gap: 10,
+  trippedInlineRow: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 9,
+    borderWidth: 1,
+    gap: 8,
+  },
+  trippedInlineInfo: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: 'center',
+    gap: 6,
+  },
+  unlockPortPill: {
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
+  devSensorBar: {
+    paddingTop: 6,
+    borderTopWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  filterBar: {
+    marginBottom: 12,
+  },
+  sectionHdr: {
+    marginTop: 8,
+    marginBottom: 8,
   },
   eventCard: {
     gap: 6,
-  },
-  eventDesc: {
-    width: '100%',
+    marginBottom: 8,
   },
   eventTop: {
+    width: '100%',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 10,
+    gap: 8,
   },
   leftTitle: {
+    flex: 1,
+    flexShrink: 1,
+    minWidth: 0,
     alignItems: 'center',
     gap: 8,
-    flex: 1,
   },
   eventTitle: {
     flex: 1,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  eventDesc: {
+    width: '100%',
+    lineHeight: 18,
   },
   eventFooter: {
+    width: '100%',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginTop: 4,
+    paddingTop: 4,
+    gap: 8,
   },
   metaChips: {
+    flexShrink: 1,
+    minWidth: 0,
     alignItems: 'center',
-    gap: 6,
+    gap: 8,
   },
   sysTag: {
+    flexShrink: 1,
+    minWidth: 0,
     alignItems: 'center',
     gap: 4,
   },
   metaMono: {
     fontSize: 10.5,
+    fontVariant: ['tabular-nums'],
   },
   clearHardwareBtn: {
+    flexShrink: 0,
     alignItems: 'center',
     gap: 5,
     paddingHorizontal: 10,
@@ -384,11 +869,13 @@ const styles = StyleSheet.create({
   },
   clearHardwareText: {
     fontSize: 11.5,
-    fontWeight: '600',
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '600' as const }
+      : { fontFamily: 'IBMPlexSansArabic_600SemiBold' }),
   },
   footerActions: {
-    justifyContent: 'center',
+    marginTop: 14,
     gap: 10,
-    marginTop: 22,
+    flexWrap: 'wrap',
   },
 });

@@ -130,10 +130,9 @@
     "roomName": "مساحة العمل",
     "displayName": "حساب رئيسي",
     "homeName": "منزلي الذكي",
-    "outlet1Name": "شاشة الاستوديو",
-    "outlet2Name": "مصباح المكتب",
-    "outlet3Name": "سماعات المراقبة",
-    "outlet4Name": "موزع الشبكة"
+    "outlet1Name": "مصباح المكتب",
+    "unassignedOutlet": "مقبس 0{{number}} · أضف جهازاً",
+    "addDeviceHint": "إضافة جهاز"
   },
   "rooms": {
     "workspace": "مساحة العمل",
@@ -200,7 +199,13 @@
     "smartnestUsernameRequired": "يرجى إدخال اسم مستخدم Smartnest أولاً.",
     "smartnestApiKeyRequired": "يرجى إدخال مفتاح Smartnest API Key أولاً.",
     "smartnestOutletRequired": "يرجى إدخال معرّف جهاز Smartnest لمقبس واحد على الأقل (المقابس 1–4).",
-    "smartnestOutletUnconfigured": "لم يتم إعداد معرّف Smartnest للمقبس المحدد بعد."
+    "smartnestOutletUnconfigured": "لم يتم إعداد معرّف Smartnest للمقبس المحدد بعد.",
+    "smartnestAuthFailedWithId": "رفض Smartnest الاتصال للمعرّف «{{deviceId}}» — تحقق من صحة اسم المستخدم ومفتاح API Key، أو تأكد من عدم حذف أو حظر معرّف الجهاز على موقع Smartnest.",
+    "smartnestAuthFailedGeneric": "رفض Smartnest تسجيل الدخول — تحقق من صحة اسم المستخدم ومفتاح API Key، أو تأكد من عدم حذف أو حظر معرّف الجهاز على موقع Smartnest.",
+    "smartnestSlotBindPrompt": "المقبس {{channel}} غير مربوط بمعرّف Smartnest بعد — يرجى ربطه أو إعداده من الإعدادات أولاً.",
+    "smartnestSlotUnboundBadge": "غير مربوط",
+    "smartnestBindDialogTitle": "ربط المقبس بمعرّف Smartnest",
+    "smartnestBindDialogCta": "إعداد المعرّفات"
   },
   "notices": {
     "demoModeActiveTitle": "الوضع التجريبي مفعل",
@@ -240,6 +245,12 @@
     "languageChangedTitle": "تم تفعيل اللغة العربية",
     "languageChangedEnTitle": "Language Switched to English",
     "rtlAppliedMsg": "واجهة التطبيق تعمل الآن من اليمين إلى اليسار.",
-    "ltrAppliedMsg": "Left-to-Right interface layout is now active."
+    "ltrAppliedMsg": "Left-to-Right interface layout is now active.",
+    "safetyOverheatTitle": "تنبيه أمان: ارتفاع حرارة المشترك (OVERHEAT)",
+    "safetyOverheatMsg": "تم رصد ارتفاع في درجة حرارة المشترك ({{temp}}°C). يرجى التحقق من التهوية والأحمال المتصلة.",
+    "safetyOvercurrentTitle": "تم فصل الدائرة تلقائياً — تجاوز التيار الحد الآمن 10 أمبير",
+    "safetyOvercurrentMsg": "تم رصد تيار كهربائي زائد ({{amps}} أمبير · {{watts}} واط). افصل الأحمال العالية قبل إعادة التشغيل.",
+    "safetyOverloadTitle": "تنبيه أمان: حمل كهربائي زائد (OVERLOAD)",
+    "safetyOverloadMsg": "تم رصد حمل كهربائي مرتفع ({{watts}}W · {{amps}}A). يرجى فصل الأجهزة عالية الاستهلاك."
   }
 }

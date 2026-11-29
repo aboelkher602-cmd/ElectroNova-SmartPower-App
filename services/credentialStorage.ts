@@ -1,15 +1,170 @@
 import { Platform } from 'react-native';
-import type { HardwareConnectionConfig, HardwareCredentials } from '../types';
-import { sanitizeSecureStoreKey, secureVault } from './secureVault';
+import type {
+  HardwareConnectionConfig,
+  HardwareCredentials,
+  HardwareProtocol,
+  SmartnestOutletMap,
+} from '../types';
 import {
+  getAppSmartnestClientId,
+  getPrimarySmartnestDeviceId,
+  isElectroNovaStripSerial,
   normalizeSmartnestOutletMap,
+  SMARTNEST_DEFAULT_ENDPOINT,
   SMARTNEST_DEFAULT_OUTLET_IDS,
-} from './smartnestService';
+  smartnestOutletMapToArray,
+} from '../constants/smartnest';
+import { sanitizeSecureStoreKey, secureVault } from './secureVault';
 import { persistentStorage } from './storage';
+
+export {
+  getAppSmartnestClientId,
+  getPrimarySmartnestDeviceId,
+  smartnestOutletMapToArray,
+};
 
 export const DEFAULT_ANDROID_BRIDGE_URL = 'ws://10.0.2.2:8088';
 export const DEFAULT_LOCAL_BRIDGE_URL = 'ws://localhost:8088';
 export const INITIAL_BOOT_PROBE_TIMEOUT_MS = 2800;
+
+export interface HiveMqCloudEnvConfig {
+  url: string;
+  username: string;
+  password: string;
+  isConfigured: boolean;
+}
+
+let hiveMqConfigOverride: Partial<HiveMqCloudEnvConfig> | null | undefined =
+  undefined;
+
+/**
+ * Allows automated tests to override HiveMQ Cloud `.env` values cleanly.
+ */
+export function setHiveMqCloudConfigOverride(
+  override: Partial<HiveMqCloudEnvConfig> | null | undefined
+): void {
+  hiveMqConfigOverride = override;
+}
+
+/**
+ * Reads app-level EMQX Cloud (or legacy HiveMQ Cloud) MQTT over WSS credentials from `.env`
+ * (`EXPO_PUBLIC_EMQX_URL`, `EXPO_PUBLIC_EMQX_USERNAME`, `EXPO_PUBLIC_EMQX_PASSWORD`,
+ * with fallback to `EXPO_PUBLIC_HIVEMQ_*`).
+ * These credentials are NEVER persisted or synced into `settings_snapshot`.
+ */
+export function getHiveMqCloudConfig(): HiveMqCloudEnvConfig {
+  if (hiveMqConfigOverride === null) {
+    return { url: '', username: '', password: '', isConfigured: false };
+  }
+
+  // Direct member expressions required by `babel-preset-expo` inline env transform
+  const rawUrl =
+    typeof process !== 'undefined'
+      ? (process.env.EXPO_PUBLIC_EMQX_URL ??
+          process.env.EXPO_PUBLIC_HIVEMQ_URL ??
+          '')
+      : '';
+  const rawUsername =
+    typeof process !== 'undefined'
+      ? (process.env.EXPO_PUBLIC_EMQX_USERNAME ??
+          process.env.EXPO_PUBLIC_HIVEMQ_USERNAME ??
+          '')
+      : '';
+  const rawPassword =
+    typeof process !== 'undefined'
+      ? (process.env.EXPO_PUBLIC_EMQX_PASSWORD ??
+          process.env.EXPO_PUBLIC_HIVEMQ_PASSWORD ??
+          '')
+      : '';
+
+  const url = (hiveMqConfigOverride?.url ?? rawUrl).trim();
+  const username = (hiveMqConfigOverride?.username ?? rawUsername).trim();
+  const password = hiveMqConfigOverride?.password ?? rawPassword;
+  const isConfigured =
+    hiveMqConfigOverride?.isConfigured ??
+    (url.length > 0 && !/your-|example\.com|placeholder/i.test(url));
+
+  return {
+    url,
+    username,
+    password,
+    isConfigured,
+  };
+}
+
+export const DEFAULT_COMMAND_TIMEOUT_MS = 12000;
+
+/**
+ * Builds a clean `'smartnest'` connection config for a paired `deviceId` and optional
+ * 4-channel Smartnest outlet map, defaulting empty endpoints to `SMARTNEST_DEFAULT_ENDPOINT`.
+ */
+export function buildSmartnestConnectionConfig(params: {
+  deviceId: string;
+  smartnestOutletDeviceIds?: Partial<SmartnestOutletMap>;
+  endpointUrlOverride?: string;
+}): HardwareConnectionConfig {
+  const rawInputId = params.deviceId.trim();
+  const explicitMapProvided = params.smartnestOutletDeviceIds !== undefined;
+  const normalizedMap = normalizeSmartnestOutletMap(
+    params.smartnestOutletDeviceIds
+  );
+  const hasAnyOutletId = Object.values(normalizedMap).some(
+    (id) => id.length > 0
+  );
+  const resolvedOutletMap: SmartnestOutletMap =
+    explicitMapProvided ||
+    hasAnyOutletId ||
+    !rawInputId ||
+    isElectroNovaStripSerial(rawInputId)
+      ? normalizedMap
+      : {
+          ...normalizedMap,
+          '1': rawInputId,
+        };
+
+  const primaryId = getPrimarySmartnestDeviceId(resolvedOutletMap);
+  const resolvedDeviceId =
+    primaryId ??
+    (explicitMapProvided
+      ? ''
+      : rawInputId || 'sp-strip-s4-01');
+  const topicAnchor = resolvedDeviceId || 'sp-strip-s4-01';
+
+  return {
+    protocol: 'smartnest',
+    endpointUrl: (
+      params.endpointUrlOverride?.trim() || SMARTNEST_DEFAULT_ENDPOINT
+    ).trim(),
+    deviceId: resolvedDeviceId,
+    topicPrefix: `smartpower/${topicAnchor}`,
+    smartnestOutletDeviceIds: resolvedOutletMap,
+    connectTimeoutMs: 15000,
+    commandTimeoutMs: DEFAULT_COMMAND_TIMEOUT_MS,
+    autoReconnect: true,
+  };
+}
+
+/**
+ * Builds a clean `'electronova_cloud'` connection config for a paired `deviceId`.
+ * Broker credentials remain strictly in `.env` and are not copied into persisted config.
+ */
+export function buildElectronovaCloudConnectionConfig(
+  deviceId: string,
+  endpointUrlOverride?: string
+): HardwareConnectionConfig {
+  const cleanId = deviceId.trim() || 'sp-strip-s4-01';
+  const hiveMq = getHiveMqCloudConfig();
+  return {
+    protocol: 'electronova_cloud',
+    endpointUrl: (endpointUrlOverride ?? hiveMq.url).trim(),
+    deviceId: cleanId,
+    topicPrefix: `electronova/${cleanId}`,
+    smartnestOutletDeviceIds: { ...SMARTNEST_DEFAULT_OUTLET_IDS },
+    connectTimeoutMs: 15000,
+    commandTimeoutMs: DEFAULT_COMMAND_TIMEOUT_MS,
+    autoReconnect: true,
+  };
+}
 
 /**
  * Returns the default local WebSocket bridge probe URL when no custom endpoint
@@ -22,18 +177,144 @@ export function getDefaultBridgeUrl(platformOS: string = Platform.OS): string {
     : DEFAULT_LOCAL_BRIDGE_URL;
 }
 
+export interface ResolveBootHardwareOptions {
+  /**
+   * When false (the default across both production and Developer Mode builds),
+   * boot hardware resolution NEVER probes the local laptop WebSocket bridge
+   * (`ws://10.0.2.2:8088` / `ws://localhost:8088`) and instead connects directly
+   * to `tcp://smartnest.cz:1883` ONLY when paired Smartnest credentials exist.
+   */
+  allowLocalBridgeProbe?: boolean;
+}
+
+export function isLocalLaptopBridgeUrl(url: string): boolean {
+  return /^ws:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2)(:8088)?(\/.*)?$/i.test(
+    url.trim()
+  );
+}
+
 /**
  * Resolves the hardware connection config used during app startup probe.
- * Uses the saved/env URL if configured; otherwise falls back to the platform
- * local bridge URL with a short initial probe timeout (2800ms) without
- * mutating persisted configuration.
+ * Defaults `allowLocalBridgeProbe` to `false` so unpaired devices and Demo Mode
+ * sessions never hammer `ws://10.0.2.2:8088`; upgrades directly to Smartnest TCP
+ * (`tcp://smartnest.cz:1883`) when valid Smartnest credentials exist.
  */
 export function resolveBootHardwareConfig(
   storedConfig: HardwareConnectionConfig,
-  platformOS: string = Platform.OS
+  platformOS: string = Platform.OS,
+  storedCredentials?: HardwareCredentials,
+  options?: ResolveBootHardwareOptions
 ): HardwareConnectionConfig {
+  const allowLocalBridgeProbe = options?.allowLocalBridgeProbe ?? false;
+  const hasStoredCreds = Boolean(
+    storedCredentials?.username?.trim() &&
+      storedCredentials?.passwordOrToken?.trim()
+  );
+  const normalizedMap = normalizeSmartnestOutletMap(
+    storedConfig.smartnestOutletDeviceIds
+  );
+  const hasOutletId = Object.values(normalizedMap).some((id) => id.length > 0);
+  const resolvedOutletMap: SmartnestOutletMap = hasOutletId
+    ? normalizedMap
+    : storedConfig.deviceId.trim() &&
+        !isElectroNovaStripSerial(storedConfig.deviceId)
+      ? { ...normalizedMap, '1': storedConfig.deviceId.trim() }
+      : normalizedMap;
+  const hasResolvedSmartnestTarget = Object.values(resolvedOutletMap).some(
+    (id) => id.length > 0
+  );
+
+  if (
+    !allowLocalBridgeProbe &&
+    storedConfig.protocol === 'backend-bridge-wss' &&
+    (!storedConfig.endpointUrl.trim() ||
+      isLocalLaptopBridgeUrl(storedConfig.endpointUrl))
+  ) {
+    return {
+      ...storedConfig,
+      protocol: 'smartnest',
+      endpointUrl:
+        hasStoredCreds && hasResolvedSmartnestTarget
+          ? SMARTNEST_DEFAULT_ENDPOINT
+          : '',
+      smartnestOutletDeviceIds: resolvedOutletMap,
+      connectTimeoutMs: Math.min(
+        storedConfig.connectTimeoutMs,
+        INITIAL_BOOT_PROBE_TIMEOUT_MS
+      ),
+    };
+  }
+
+  if (storedConfig.protocol === 'smartnest') {
+    const rawTrimmed = storedConfig.endpointUrl.trim();
+    const shouldUpgradeToDirectTcp =
+      !rawTrimmed ||
+      (!allowLocalBridgeProbe && isLocalLaptopBridgeUrl(rawTrimmed)) ||
+      /^wss:\/\/(www\.)?smartnest\.cz\/mqtt\/?$/i.test(rawTrimmed);
+    const resolvedEndpoint = (
+      shouldUpgradeToDirectTcp
+        ? hasStoredCreds
+          ? SMARTNEST_DEFAULT_ENDPOINT
+          : ''
+        : rawTrimmed
+    ).trim();
+
+    if (
+      resolvedEndpoint.length > 0 &&
+      (hasStoredCreds || rawTrimmed.length > 0)
+    ) {
+      return {
+        ...storedConfig,
+        protocol: 'smartnest',
+        endpointUrl: resolvedEndpoint,
+        smartnestOutletDeviceIds: resolvedOutletMap,
+        connectTimeoutMs: Math.min(
+          storedConfig.connectTimeoutMs,
+          INITIAL_BOOT_PROBE_TIMEOUT_MS
+        ),
+      };
+    }
+
+    if (!allowLocalBridgeProbe) {
+      return {
+        ...storedConfig,
+        protocol: 'smartnest',
+        endpointUrl: '',
+        smartnestOutletDeviceIds: resolvedOutletMap,
+        connectTimeoutMs: INITIAL_BOOT_PROBE_TIMEOUT_MS,
+      };
+    }
+  }
+
+  if (storedConfig.protocol === 'electronova_cloud') {
+    const hiveMq = getHiveMqCloudConfig();
+    const resolvedEndpoint = (
+      storedConfig.endpointUrl.trim() || hiveMq.url
+    ).trim();
+    if (resolvedEndpoint.length > 0 && storedConfig.deviceId.trim().length > 0) {
+      return {
+        ...storedConfig,
+        endpointUrl: resolvedEndpoint,
+        topicPrefix: `electronova/${storedConfig.deviceId.trim()}`,
+        connectTimeoutMs: Math.min(
+          storedConfig.connectTimeoutMs,
+          INITIAL_BOOT_PROBE_TIMEOUT_MS
+        ),
+      };
+    }
+  }
+
   const trimmedEndpoint = storedConfig.endpointUrl.trim();
   if (trimmedEndpoint.length > 0) {
+    if (!allowLocalBridgeProbe && isLocalLaptopBridgeUrl(trimmedEndpoint)) {
+      return {
+        ...storedConfig,
+        protocol: 'smartnest',
+        endpointUrl: hasStoredCreds ? SMARTNEST_DEFAULT_ENDPOINT : '',
+        smartnestOutletDeviceIds: resolvedOutletMap,
+        connectTimeoutMs: INITIAL_BOOT_PROBE_TIMEOUT_MS,
+      };
+    }
     return {
       ...storedConfig,
       endpointUrl: trimmedEndpoint,
@@ -41,6 +322,16 @@ export function resolveBootHardwareConfig(
         storedConfig.connectTimeoutMs,
         INITIAL_BOOT_PROBE_TIMEOUT_MS
       ),
+    };
+  }
+
+  if (!allowLocalBridgeProbe) {
+    return {
+      ...storedConfig,
+      protocol: 'smartnest',
+      endpointUrl: hasStoredCreds ? SMARTNEST_DEFAULT_ENDPOINT : '',
+      smartnestOutletDeviceIds: resolvedOutletMap,
+      connectTimeoutMs: INITIAL_BOOT_PROBE_TIMEOUT_MS,
     };
   }
 
@@ -73,6 +364,7 @@ export interface ICredentialStorage {
     options?: { rememberOnDevice?: boolean }
   ): Promise<void>;
   clearCredentials(): Promise<void>;
+  hasPersistedCredentials(): Promise<boolean>;
   hasConfiguredEndpoint(): Promise<boolean>;
 }
 
@@ -93,11 +385,17 @@ export function getDefaultHardwareConnectionConfig(): HardwareConnectionConfig {
     (typeof process !== 'undefined' &&
       process.env?.EXPO_PUBLIC_IOT_DEVICE_ID) ||
     'sp-strip-s4-01';
-  const envProtocol =
-    typeof process !== 'undefined' &&
-    process.env?.EXPO_PUBLIC_IOT_PROTOCOL === 'backend-bridge-wss'
-      ? 'backend-bridge-wss'
-      : 'mqtt-wss';
+  const rawEnvProtocol =
+    typeof process !== 'undefined'
+      ? (process.env?.EXPO_PUBLIC_IOT_PROTOCOL ?? '').trim()
+      : '';
+  const envProtocol: HardwareProtocol =
+    rawEnvProtocol === 'backend-bridge-wss' ||
+    rawEnvProtocol === 'mqtt-wss' ||
+    rawEnvProtocol === 'electronova_cloud' ||
+    rawEnvProtocol === 'smartnest'
+      ? rawEnvProtocol
+      : 'smartnest';
   const envTopicPrefix =
     (typeof process !== 'undefined' &&
       process.env?.EXPO_PUBLIC_IOT_TOPIC_PREFIX) ||
@@ -111,7 +409,7 @@ export function getDefaultHardwareConnectionConfig(): HardwareConnectionConfig {
     topicPrefix: envTopicPrefix.trim(),
     smartnestOutletDeviceIds: { ...SMARTNEST_DEFAULT_OUTLET_IDS },
     connectTimeoutMs: 15000,
-    commandTimeoutMs: 5000,
+    commandTimeoutMs: DEFAULT_COMMAND_TIMEOUT_MS,
     autoReconnect: true,
   };
 }
@@ -170,18 +468,43 @@ export class CredentialStorageService implements ICredentialStorage {
     config: Partial<HardwareConnectionConfig>
   ): HardwareConnectionConfig {
     const defaults = getDefaultHardwareConnectionConfig();
-    const deviceId = (config.deviceId ?? defaults.deviceId).trim() || 'sp-strip-s4-01';
+    const protocol = config.protocol ?? defaults.protocol;
+    const normalizedOutletMap = normalizeSmartnestOutletMap(
+      config.smartnestOutletDeviceIds
+    );
+    const dynamicPrimary = getPrimarySmartnestDeviceId(normalizedOutletMap);
+    const rawCandidateId = (config.deviceId ?? defaults.deviceId).trim();
+
+    let deviceId: string;
+    if (protocol === 'smartnest') {
+      if (dynamicPrimary) {
+        deviceId = dynamicPrimary;
+      } else if (config.smartnestOutletDeviceIds !== undefined) {
+        // Explicit Smartnest slot map with all 4 slots empty: never retain a deleted Smartnest ID
+        deviceId = isElectroNovaStripSerial(rawCandidateId)
+          ? rawCandidateId
+          : '';
+      } else {
+        deviceId = rawCandidateId || 'sp-strip-s4-01';
+      }
+    } else {
+      deviceId = rawCandidateId || 'sp-strip-s4-01';
+    }
+
+    const topicAnchor = deviceId || 'sp-strip-s4-01';
+    const resolvedTopicPrefix =
+      protocol === 'smartnest' && dynamicPrimary
+        ? `smartpower/${dynamicPrimary}`
+        : (config.topicPrefix ?? defaults.topicPrefix).trim() ||
+          `smartpower/${topicAnchor}`;
+
     return {
-      protocol: config.protocol ?? defaults.protocol,
+      protocol,
       endpointUrl: (config.endpointUrl ?? defaults.endpointUrl).trim(),
       restBaseUrl: config.restBaseUrl?.trim() || undefined,
       deviceId,
-      topicPrefix:
-        (config.topicPrefix ?? defaults.topicPrefix).trim() ||
-        `smartpower/${deviceId}`,
-      smartnestOutletDeviceIds: normalizeSmartnestOutletMap(
-        config.smartnestOutletDeviceIds
-      ),
+      topicPrefix: resolvedTopicPrefix,
+      smartnestOutletDeviceIds: normalizedOutletMap,
       connectTimeoutMs: Math.max(
         1000,
         Math.min(30000, config.connectTimeoutMs ?? defaults.connectTimeoutMs)
@@ -236,6 +559,10 @@ export class CredentialStorageService implements ICredentialStorage {
             15000,
             parsed.connectTimeoutMs ?? defaults.connectTimeoutMs
           ),
+          commandTimeoutMs: Math.max(
+            DEFAULT_COMMAND_TIMEOUT_MS,
+            parsed.commandTimeoutMs ?? defaults.commandTimeoutMs
+          ),
         };
       } else {
         this.memoryConfig = defaults;
@@ -285,7 +612,7 @@ export class CredentialStorageService implements ICredentialStorage {
         const parsed = JSON.parse(raw) as HardwareCredentials;
         this.memoryCredentials = {
           username: parsed.username?.trim() || undefined,
-          passwordOrToken: parsed.passwordOrToken || undefined,
+          passwordOrToken: parsed.passwordOrToken?.trim() || undefined,
           clientId: parsed.clientId?.trim() || undefined,
         };
       }
@@ -303,7 +630,7 @@ export class CredentialStorageService implements ICredentialStorage {
   ): Promise<void> {
     const cleaned: HardwareCredentials = {
       username: credentials.username?.trim() || undefined,
-      passwordOrToken: credentials.passwordOrToken || undefined,
+      passwordOrToken: credentials.passwordOrToken?.trim() || undefined,
       clientId: credentials.clientId?.trim() || undefined,
     };
 
@@ -328,8 +655,41 @@ export class CredentialStorageService implements ICredentialStorage {
     await persistentStorage.removeItem(LEGACY_PLAINTEXT_CREDENTIALS_KEY);
   }
 
+  async hasPersistedCredentials(): Promise<boolean> {
+    try {
+      const raw = await secureVault.getItem(
+        buildScopedSecretKey(this.activeScope)
+      );
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as HardwareCredentials;
+      return Boolean(
+        parsed.username?.trim() ||
+          parsed.passwordOrToken?.trim() ||
+          parsed.clientId?.trim()
+      );
+    } catch {
+      return false;
+    }
+  }
+
   async hasConfiguredEndpoint(): Promise<boolean> {
     const cfg = await this.getConnectionConfig();
+    if (cfg.protocol === 'smartnest') {
+      if (cfg.endpointUrl.trim().length > 0) {
+        return true;
+      }
+      const creds = await this.getCredentials();
+      return Boolean(
+        creds.username?.trim() && creds.passwordOrToken?.trim()
+      );
+    }
+    if (cfg.protocol === 'electronova_cloud') {
+      const hiveMq = getHiveMqCloudConfig();
+      return (
+        cfg.deviceId.trim().length > 0 &&
+        (cfg.endpointUrl.trim().length > 0 || hiveMq.url.length > 0)
+      );
+    }
     return cfg.endpointUrl.length > 0;
   }
 }

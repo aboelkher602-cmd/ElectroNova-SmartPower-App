@@ -6,22 +6,24 @@
     "scheme": "com.smartpower.stripmobile",
     "description": "Electronova SmartPower S4 — Engineering The Next Generation of 4-channel smart power control.",
     "orientation": "portrait",
-    "icon": "./assets/electronova-logo.jpg",
+    "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
-    "backgroundColor": "#06070A",
+    "backgroundColor": "#07101F",
     "splash": {
-      "image": "./assets/electronova-logo.jpg",
+      "image": "./assets/splash-icon.png",
+      "imageWidth": 220,
       "resizeMode": "contain",
-      "backgroundColor": "#06070A"
+      "backgroundColor": "#07101F"
     },
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.smartpower.stripmobile",
       "userInterfaceStyle": "automatic",
       "splash": {
-        "image": "./assets/electronova-logo.jpg",
+        "image": "./assets/splash-icon.png",
+        "imageWidth": 220,
         "resizeMode": "contain",
-        "backgroundColor": "#06070A"
+        "backgroundColor": "#07101F"
       }
     },
     "android": {
@@ -29,16 +31,25 @@
       "versionCode": 1,
       "userInterfaceStyle": "automatic",
       "splash": {
-        "image": "./assets/electronova-logo.jpg",
+        "image": "./assets/splash-icon.png",
+        "imageWidth": 220,
         "resizeMode": "contain",
-        "backgroundColor": "#06070A"
+        "backgroundColor": "#07101F"
       },
       "adaptiveIcon": {
-        "backgroundColor": "#06070A",
+        "backgroundColor": "#07101F",
         "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
+        "backgroundImage": "./assets/android-icon-background.png"
       },
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.CHANGE_NETWORK_STATE",
+        "android.permission.ACCESS_WIFI_STATE",
+        "android.permission.CHANGE_WIFI_STATE",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION"
+      ],
       "predictiveBackGestureEnabled": false
     },
     "web": {
@@ -46,15 +57,9 @@
       "favicon": "./assets/favicon.png"
     },
     "plugins": [
-      [
-        "expo-speech-recognition",
-        {
-          "microphonePermission": "Allow Electronova SmartPower to use the microphone for Arabic & English voice control. (السماح بالوصول للميكروفون للتحكم الصوتي)",
-          "speechRecognitionPermission": "Allow Electronova SmartPower to recognize spoken commands to control your outlets. (السماح بالتعرف على الصوت للتحكم بالمقابس)"
-        }
-      ],
       "expo-web-browser",
-      "expo-secure-store"
+      "expo-secure-store",
+      "./plugins/withNativeMqttTcp"
     ],
     "extra": {
       "productModel": "SmartPower S4 Matte",

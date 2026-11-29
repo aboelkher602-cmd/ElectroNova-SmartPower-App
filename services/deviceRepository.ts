@@ -1,3 +1,4 @@
+import { normalizeSmartnestOutletMap } from '../constants/smartnest';
 import { translate } from '../i18n';
 import type {
   CommandResult,
@@ -6,14 +7,19 @@ import type {
   HardwareConnectionConfig,
   HardwareCredentials,
   HardwareInboundMessage,
+  HardwareSafetyAlert,
+  PortTelemetry,
+  SmartnestOutletMap,
 } from '../types';
 import { createId } from '../utils/format';
 import {
   credentialStorage,
+  getPrimarySmartnestDeviceId,
   type ICredentialStorage,
 } from './credentialStorage';
 import {
   deviceConnectionService,
+  type EspOnlineListener,
   type IDeviceConnectionService,
 } from './deviceConnectionService';
 import type { OutletSyncSnapshot } from './deviceService.interface';
@@ -22,6 +28,31 @@ export interface HardwareStateUpdateEvent {
   outletStates: Partial<Record<string, boolean>>;
   origin: 'physical_button' | 'remote_command' | 'boot_restore' | 'telemetry_sync';
   changedChannel?: 1 | 2 | 3 | 4;
+  temp?: number;
+  tempExt?: number;
+  tempEsp?: number;
+  tempDanger?: number;
+  thermalCut?: boolean;
+  thermalCooldownSec?: number;
+  sensorsReady?: boolean;
+  sensorFault?: boolean;
+  lastTrip?: string;
+  uptime?: number;
+  online?: boolean;
+  ports?: Partial<PortTelemetry>[];
+  amps?: number;
+  watts?: number;
+  voltage?: number;
+  overcurrentCut?: boolean;
+  alert?: HardwareSafetyAlert;
+  firmwareVersion?: string;
+  ipAddress?: string;
+  networkName?: string;
+  signalStrength?: DeviceInfo['signalStrength'];
+  topic?: string;
+  rawPayload?: string;
+  retained?: boolean;
+  isLiveHeartbeat?: boolean;
   timestamp: string;
 }
 
@@ -81,12 +112,10 @@ export class DeviceRepository {
     (state: ConnectionLifecycleState, detail?: string) => void
   >();
 
-  private lastKnownChannelStates: Record<1 | 2 | 3 | 4, boolean> = {
-    1: false,
-    2: false,
-    3: false,
-    4: false,
-  };
+  private lastKnownChannelStates: Partial<Record<1 | 2 | 3 | 4, boolean>> = {};
+  private hasLiveHardwareTruth = false;
+  private lastHardwareSyncedAt: string | null = null;
+  private reportedDisconnectedByLwt = false;
 
   private lastHardwareMetadata: Partial<
     Pick<
@@ -112,6 +141,11 @@ export class DeviceRepository {
         state === 'error' ||
         state === 'unconfigured'
       ) {
+        if (state === 'unconfigured') {
+          this.lastKnownChannelStates = {};
+          this.hasLiveHardwareTruth = false;
+          this.lastHardwareSyncedAt = null;
+        }
         this.rejectAllPendingCommands(
           'OFFLINE',
           detail ?? translate('common:errors.hwDisconnectedBeforeAck')
@@ -127,8 +161,105 @@ export class DeviceRepository {
     });
   }
 
+  getLastKnownChannelStates(): Partial<Record<1 | 2 | 3 | 4, boolean>> {
+    return { ...this.lastKnownChannelStates };
+  }
+
+  hasReceivedLiveHardwareState(): boolean {
+    return (
+      this.hasLiveHardwareTruth ||
+      Object.keys(this.lastKnownChannelStates).length > 0
+    );
+  }
+
+  getLastHardwareSyncedAt(): string | null {
+    return this.lastHardwareSyncedAt;
+  }
+
   getConnectionLifecycle(): ConnectionLifecycleState {
     return this.connection.getLifecycleState();
+  }
+
+  isMqttConnected(): boolean {
+    return this.connection.isMqttConnected();
+  }
+
+  isEspOnline(): boolean {
+    return this.connection.isEspOnline();
+  }
+
+  getLastEspHeartbeatMs(): number | null {
+    return this.connection.getLastEspHeartbeatMs();
+  }
+
+  hasRecentTelemetry(nowMs?: number): boolean {
+    return this.connection.hasRecentTelemetry(nowMs);
+  }
+
+  getHardwareOfflineReason(): string | null {
+    return this.connection.getHardwareOfflineReason();
+  }
+
+  markEspHeartbeat(nowMs?: number): void {
+    this.connection.markEspHeartbeat(nowMs);
+  }
+
+  setEspOnline(online: boolean, reason?: string): void {
+    this.connection.setEspOnline(online, reason);
+  }
+
+  checkEspHeartbeatWatchdog(nowMs?: number): boolean {
+    return this.connection.checkEspHeartbeatWatchdog(nowMs);
+  }
+
+  evaluateCommandReadiness(nowMs?: number) {
+    return this.connection.canSendCommandWithGrace(nowMs);
+  }
+
+  onEspOnlineChange(listener: EspOnlineListener): () => void {
+    return this.connection.onEspOnlineChange(listener);
+  }
+
+  async publishPortLimits(
+    limits: [number, number, number, number]
+  ): Promise<CommandResult<void>> {
+    return this.connection.publishCommand({
+      commandId: createId('cmd_limits'),
+      targetType: 'set_limits',
+      portLimits: limits,
+    });
+  }
+
+  async publishUnlockPort(
+    portIndex: 0 | 1 | 2 | 3
+  ): Promise<CommandResult<void>> {
+    return this.connection.publishCommand({
+      commandId: createId('cmd_unlock'),
+      targetType: 'unlock_port',
+      portIndex,
+    });
+  }
+
+  async publishSmartnestSetDevices(
+    deviceIds:
+      | readonly (string | null | undefined)[]
+      | Partial<SmartnestOutletMap>
+  ): Promise<CommandResult<void>> {
+    return this.connection.publishCommand({
+      commandId: createId('cmd_set_devices'),
+      targetType: 'set_devices',
+      smartnestDeviceIds: deviceIds,
+    });
+  }
+
+  async publishStatusCheck(options?: {
+    force?: boolean;
+  }): Promise<CommandResult<void>> {
+    return this.connection.publishCommand({
+      commandId: createId('cmd_status'),
+      targetType: 'status_check',
+      manual: Boolean(options?.force),
+    });
   }
 
   getLastConnectionError(): string | null {
@@ -186,6 +317,9 @@ export class DeviceRepository {
   }
 
   disconnectHardware(reason?: string): void {
+    this.lastKnownChannelStates = {};
+    this.hasLiveHardwareTruth = false;
+    this.lastHardwareSyncedAt = null;
     this.rejectAllPendingCommands(
       'OFFLINE',
       reason ?? translate('common:errors.hwDisconnected')
@@ -302,12 +436,49 @@ export class DeviceRepository {
     }
 
     const config = await this.credentials.getConnectionConfig();
+    if (
+      config.protocol === 'smartnest' &&
+      !getPrimarySmartnestDeviceId(config.smartnestOutletDeviceIds) &&
+      !config.deviceId.trim()
+    ) {
+      return {
+        ok: false,
+        errorCode: 'UNCONFIGURED',
+        errorMessage: translate('common:errors.smartnestOutletRequired'),
+        timestamp,
+      };
+    }
+
+    const normalizedSmartnestSlots = normalizeSmartnestOutletMap(
+      config.smartnestOutletDeviceIds
+    );
+    const hasBoundSmartnestSlots =
+      config.protocol === 'smartnest' &&
+      Boolean(getPrimarySmartnestDeviceId(normalizedSmartnestSlots));
+    const activeChannels = hasBoundSmartnestSlots
+      ? channels.filter((ch) => {
+          const key = String(ch) as '1' | '2' | '3' | '4';
+          return normalizedSmartnestSlots[key].length > 0;
+        })
+      : channels;
+    const activeEligibleIds = hasBoundSmartnestSlots
+      ? activeChannels.map((ch) => channelToOutletId(ch))
+      : eligibleOutletIds;
+
+    if (activeChannels.length === 0) {
+      return {
+        ok: true,
+        data: { updatedOutletIds: [], isOn: targetState },
+        timestamp,
+      };
+    }
+
     const commandId = createId('cmd_master');
 
     const ackPromise = this.registerPendingCommand({
       commandId,
       targetType: 'master',
-      expectedChannels: channels,
+      expectedChannels: activeChannels,
       targetState,
       timeoutMs: config.commandTimeoutMs,
     });
@@ -315,7 +486,7 @@ export class DeviceRepository {
     const pubResult = await this.connection.publishCommand({
       commandId,
       targetType: 'master',
-      channelNumbers: channels,
+      channelNumbers: activeChannels,
       targetState,
     });
 
@@ -340,21 +511,24 @@ export class DeviceRepository {
       };
     }
 
-    for (const ch of channels) {
+    for (const ch of activeChannels) {
       this.lastKnownChannelStates[ch] = targetState;
     }
 
     return {
       ok: true,
       data: {
-        updatedOutletIds: eligibleOutletIds,
+        updatedOutletIds: activeEligibleIds,
         isOn: targetState,
       },
       timestamp: ack.timestamp,
     };
   }
 
-  async syncDeviceState(): Promise<CommandResult<OutletSyncSnapshot>> {
+  async syncDeviceState(
+    currentStates?: Record<string, boolean>,
+    options?: { manual?: boolean }
+  ): Promise<CommandResult<OutletSyncSnapshot>> {
     const timestamp = new Date().toISOString();
     const readyCheck = await this.ensureConnectedOrExplain();
     if (!readyCheck.ok) {
@@ -378,6 +552,7 @@ export class DeviceRepository {
     const pubResult = await this.connection.publishCommand({
       commandId,
       targetType: 'sync',
+      manual: options?.manual,
     });
 
     if (!pubResult.ok) {
@@ -403,10 +578,17 @@ export class DeviceRepository {
 
     const outletStates: Record<string, boolean> = {};
     for (const ch of [1, 2, 3, 4] as const) {
-      const stateVal =
+      const outletId = channelToOutletId(ch);
+      const liveVal =
         ack.data?.channelStates?.[ch] ?? this.lastKnownChannelStates[ch];
-      this.lastKnownChannelStates[ch] = stateVal;
-      outletStates[channelToOutletId(ch)] = stateVal;
+      if (liveVal !== undefined) {
+        this.lastKnownChannelStates[ch] = liveVal;
+        outletStates[outletId] = liveVal;
+      } else if (currentStates && currentStates[outletId] !== undefined) {
+        outletStates[outletId] = currentStates[outletId];
+      } else {
+        outletStates[outletId] = false;
+      }
     }
 
     return {
@@ -424,13 +606,16 @@ export class DeviceRepository {
     const config = await this.credentials.getConnectionConfig();
     const lifecycle = this.connection.getLifecycleState();
 
-    const transportMode: DeviceInfo['transportMode'] = !config.endpointUrl
+    const hasEndpoint = await this.credentials.hasConfiguredEndpoint();
+    const transportMode: DeviceInfo['transportMode'] = !hasEndpoint
       ? 'production-unconfigured'
-      : config.protocol === 'smartnest'
-        ? 'hardware-smartnest'
-        : config.protocol === 'mqtt-wss'
-          ? 'hardware-mqtt-wss'
-          : 'hardware-bridge';
+      : config.protocol === 'electronova_cloud'
+        ? 'hardware-electronova-cloud'
+        : config.protocol === 'smartnest'
+          ? 'hardware-smartnest'
+          : config.protocol === 'mqtt-wss'
+            ? 'hardware-mqtt-wss'
+            : 'hardware-bridge';
 
     return {
       ok: true,
@@ -573,8 +758,22 @@ export class DeviceRepository {
     }
 
     if (msg.type === 'device_offline') {
+      this.reportedDisconnectedByLwt = true;
       this.lastHardwareMetadata.signalStrength = 'Offline';
-      const offlineMsg = translate('common:errors.hwReportedOffline');
+      if (msg.authFailed) {
+        const authMsg =
+          msg.errorMessage ?? translate('common:errors.hwAuthFailed');
+        this.rejectAllPendingCommands('AUTH_FAILED', authMsg);
+        for (const listener of this.lifecycleListeners) {
+          listener('error', authMsg);
+        }
+        return;
+      }
+      const offlineMsg =
+        msg.errorMessage ?? translate('common:errors.hwReportedOffline');
+      if (msg.retained === true && this.connection.isMqttConnected()) {
+        return;
+      }
       this.rejectAllPendingCommands('OFFLINE', offlineMsg);
       for (const listener of this.lifecycleListeners) {
         listener('disconnected', offlineMsg);
@@ -583,17 +782,85 @@ export class DeviceRepository {
     }
 
     if (msg.type === 'device_online') {
+      this.reportedDisconnectedByLwt = false;
       this.lastHardwareMetadata.signalStrength =
         msg.signalStrength ?? 'Excellent';
+      const onlineOutletUpdates: Partial<Record<string, boolean>> = {};
+      if (msg.channelStates) {
+        for (const ch of [1, 2, 3, 4] as const) {
+          const val = msg.channelStates[ch];
+          if (val !== undefined) {
+            this.lastKnownChannelStates[ch] = val;
+            onlineOutletUpdates[channelToOutletId(ch)] = val;
+          }
+        }
+      }
+      if (Object.keys(onlineOutletUpdates).length > 0) {
+        this.hasLiveHardwareTruth = true;
+        this.lastHardwareSyncedAt = msg.timestamp;
+      }
       for (const listener of this.lifecycleListeners) {
         listener('connected');
+      }
+      if (
+        Object.keys(onlineOutletUpdates).length > 0 ||
+        msg.networkName !== undefined ||
+        msg.ipAddress !== undefined ||
+        msg.firmwareVersion !== undefined ||
+        msg.signalStrength !== undefined ||
+        msg.temp !== undefined ||
+        msg.tempExt !== undefined ||
+        msg.tempEsp !== undefined ||
+        msg.thermalCut !== undefined ||
+        msg.sensorsReady !== undefined ||
+        msg.sensorFault !== undefined ||
+        msg.ports !== undefined ||
+        msg.amps !== undefined ||
+        msg.watts !== undefined ||
+        msg.voltage !== undefined ||
+        msg.overcurrentCut !== undefined ||
+        msg.alert !== undefined
+      ) {
+        const metaEvent: HardwareStateUpdateEvent = {
+          outletStates: onlineOutletUpdates,
+          origin: 'telemetry_sync',
+          temp: msg.temp,
+          tempExt: msg.tempExt,
+          tempEsp: msg.tempEsp,
+          tempDanger: msg.tempDanger,
+          thermalCut: msg.thermalCut,
+          thermalCooldownSec: msg.thermalCooldownSec,
+          sensorsReady: msg.sensorsReady,
+          sensorFault: msg.sensorFault,
+          lastTrip: msg.lastTrip,
+          uptime: msg.uptime,
+          online: msg.online,
+          ports: msg.ports,
+          amps: msg.amps,
+          watts: msg.watts,
+          voltage: msg.voltage,
+          overcurrentCut: msg.overcurrentCut,
+          alert: msg.alert,
+          firmwareVersion: msg.firmwareVersion,
+          ipAddress: msg.ipAddress,
+          networkName: msg.networkName,
+          signalStrength: msg.signalStrength,
+          topic: msg.topic,
+          rawPayload: msg.rawPayload,
+          retained: msg.retained,
+          isLiveHeartbeat: msg.isLiveHeartbeat,
+          timestamp: msg.timestamp,
+        };
+        for (const listener of this.stateListeners) {
+          listener(metaEvent);
+        }
       }
       return;
     }
 
     if (msg.type === 'command_nack') {
-      const matched = this.findMatchingPendingCommand(msg);
-      if (matched) {
+      const matchedEntries = this.findMatchingPendingCommands(msg);
+      for (const matched of matchedEntries) {
         matched.resolve(null, {
           code: 'HARDWARE_REJECTED',
           message:
@@ -619,19 +886,121 @@ export class DeviceRepository {
       }
     }
 
-    // Check if this message satisfies a pending in-flight command
-    const matchedPending = this.findMatchingPendingCommand(msg);
-    if (matchedPending) {
-      matchedPending.resolve(msg);
+    const isAuthoritativeReport =
+      Object.keys(outletUpdates).length > 0 &&
+      (msg.type !== 'command_ack' || msg.origin !== 'remote_command');
+    if (isAuthoritativeReport) {
+      this.hasLiveHardwareTruth = true;
+      this.lastHardwareSyncedAt = msg.timestamp;
+    }
+
+    const hasTelemetry =
+      msg.temp !== undefined ||
+      msg.tempExt !== undefined ||
+      msg.tempEsp !== undefined ||
+      msg.thermalCut !== undefined ||
+      msg.sensorsReady !== undefined ||
+      msg.sensorFault !== undefined ||
+      msg.ports !== undefined ||
+      msg.amps !== undefined ||
+      msg.watts !== undefined ||
+      msg.voltage !== undefined ||
+      msg.overcurrentCut !== undefined ||
+      msg.alert !== undefined ||
+      msg.networkName !== undefined ||
+      msg.ipAddress !== undefined ||
+      msg.firmwareVersion !== undefined ||
+      msg.signalStrength !== undefined;
+
+    // If LWT previously reported disconnected, any live state/telemetry recovery restores connected lifecycle
+    if (this.reportedDisconnectedByLwt && this.connection.isEspOnline()) {
+      this.reportedDisconnectedByLwt = false;
+      for (const listener of this.lifecycleListeners) {
+        listener('connected');
+      }
+    }
+
+    // Check if this message satisfies one or more pending in-flight commands (e.g. powerState or report/status ports[i].on)
+    const matchedPendingList = this.findMatchingPendingCommands(msg);
+    if (matchedPendingList.length > 0) {
+      for (const matchedPending of matchedPendingList) {
+        matchedPending.resolve(msg);
+      }
+      if (hasTelemetry || isAuthoritativeReport) {
+        const telemetryEvent: HardwareStateUpdateEvent = {
+          outletStates: outletUpdates,
+          origin:
+            msg.origin ?? (hasTelemetry ? 'telemetry_sync' : 'physical_button'),
+          changedChannel: msg.channelNumber,
+          temp: msg.temp,
+          tempExt: msg.tempExt,
+          tempEsp: msg.tempEsp,
+          tempDanger: msg.tempDanger,
+          thermalCut: msg.thermalCut,
+          thermalCooldownSec: msg.thermalCooldownSec,
+          sensorsReady: msg.sensorsReady,
+          sensorFault: msg.sensorFault,
+          lastTrip: msg.lastTrip,
+          uptime: msg.uptime,
+          online: msg.online,
+          ports: msg.ports,
+          amps: msg.amps,
+          watts: msg.watts,
+          voltage: msg.voltage,
+          overcurrentCut: msg.overcurrentCut,
+          alert: msg.alert,
+          firmwareVersion: msg.firmwareVersion,
+          ipAddress: msg.ipAddress,
+          networkName: msg.networkName,
+          signalStrength: msg.signalStrength,
+          topic: msg.topic,
+          rawPayload: msg.rawPayload,
+          retained: msg.retained,
+          isLiveHeartbeat: msg.isLiveHeartbeat,
+          timestamp: msg.timestamp,
+        };
+        for (const listener of this.stateListeners) {
+          listener(telemetryEvent);
+        }
+      }
       return;
     }
 
-    // Unsolicited inbound update (e.g. physical button press on the power strip or external state broadcast)
-    if (Object.keys(outletUpdates).length > 0) {
+    if (msg.type === 'command_ack' && msg.origin === 'remote_command') {
+      return;
+    }
+
+    // Unsolicited inbound update (e.g. physical button press on the power strip, retained state on boot, or telemetry broadcast)
+    if (Object.keys(outletUpdates).length > 0 || hasTelemetry) {
       const event: HardwareStateUpdateEvent = {
         outletStates: outletUpdates,
-        origin: msg.origin ?? 'physical_button',
+        origin: msg.origin ?? (hasTelemetry ? 'telemetry_sync' : 'physical_button'),
         changedChannel: msg.channelNumber,
+        temp: msg.temp,
+        tempExt: msg.tempExt,
+        tempEsp: msg.tempEsp,
+        tempDanger: msg.tempDanger,
+        thermalCut: msg.thermalCut,
+        thermalCooldownSec: msg.thermalCooldownSec,
+        sensorsReady: msg.sensorsReady,
+        sensorFault: msg.sensorFault,
+        lastTrip: msg.lastTrip,
+        uptime: msg.uptime,
+        online: msg.online,
+        ports: msg.ports,
+        amps: msg.amps,
+        watts: msg.watts,
+        voltage: msg.voltage,
+        overcurrentCut: msg.overcurrentCut,
+        alert: msg.alert,
+        firmwareVersion: msg.firmwareVersion,
+        ipAddress: msg.ipAddress,
+        networkName: msg.networkName,
+        signalStrength: msg.signalStrength,
+        topic: msg.topic,
+        rawPayload: msg.rawPayload,
+        retained: msg.retained,
+        isLiveHeartbeat: msg.isLiveHeartbeat,
         timestamp: msg.timestamp,
       };
       for (const listener of this.stateListeners) {
@@ -640,14 +1009,26 @@ export class DeviceRepository {
     }
   }
 
-  private findMatchingPendingCommand(
+  private findMatchingPendingCommands(
     msg: HardwareInboundMessage
-  ): PendingCommandEntry | undefined {
+  ): PendingCommandEntry[] {
+    const matches: PendingCommandEntry[] = [];
+    const seen = new Set<string>();
+    const addMatch = (entry: PendingCommandEntry) => {
+      if (!seen.has(entry.commandId)) {
+        seen.add(entry.commandId);
+        matches.push(entry);
+      }
+    };
+
     if (msg.commandId && this.pendingCommands.has(msg.commandId)) {
-      return this.pendingCommands.get(msg.commandId);
+      const exact = this.pendingCommands.get(msg.commandId);
+      if (exact) {
+        addMatch(exact);
+      }
     }
 
-    // Also allow topic-based confirmation where firmware echoes new state on outlet/<ch>/state or /state
+    // Allow topic-based or report/status (ports[i].on) confirmation to resolve pending toggles immediately
     for (const entry of this.pendingCommands.values()) {
       if (
         entry.targetType === 'outlet' &&
@@ -661,21 +1042,50 @@ export class DeviceRepository {
           entry.targetState === undefined ||
           msg.isOn === entry.targetState
         ) {
-          return entry;
+          addMatch(entry);
+        }
+      }
+
+      if (
+        entry.targetType === 'outlet' &&
+        entry.channelNumber !== undefined &&
+        (msg.type === 'full_state_snapshot' ||
+          msg.type === 'command_ack' ||
+          msg.type === 'device_online') &&
+        msg.channelStates?.[entry.channelNumber] !== undefined
+      ) {
+        if (
+          entry.targetState === undefined ||
+          msg.channelStates[entry.channelNumber] === entry.targetState
+        ) {
+          addMatch(entry);
         }
       }
 
       if (
         entry.targetType === 'master' &&
-        (msg.type === 'command_ack' || msg.type === 'full_state_snapshot') &&
-        msg.channelStates &&
         entry.expectedChannels
       ) {
-        const allMatch = entry.expectedChannels.every(
-          (ch) => msg.channelStates?.[ch] === entry.targetState
-        );
-        if (allMatch) {
-          return entry;
+        if (
+          (msg.type === 'command_ack' ||
+            msg.type === 'full_state_snapshot' ||
+            msg.type === 'device_online') &&
+          msg.channelStates
+        ) {
+          const allMatch = entry.expectedChannels.every(
+            (ch) => msg.channelStates?.[ch] === entry.targetState
+          );
+          if (allMatch) {
+            addMatch(entry);
+          }
+        }
+        if (msg.type === 'outlet_state_changed') {
+          const allKnownMatch = entry.expectedChannels.every(
+            (ch) => this.lastKnownChannelStates[ch] === entry.targetState
+          );
+          if (allKnownMatch) {
+            addMatch(entry);
+          }
         }
       }
 
@@ -683,11 +1093,11 @@ export class DeviceRepository {
         entry.targetType === 'sync' &&
         (msg.type === 'full_state_snapshot' || msg.type === 'command_ack')
       ) {
-        return entry;
+        addMatch(entry);
       }
     }
 
-    return undefined;
+    return matches;
   }
 }
 

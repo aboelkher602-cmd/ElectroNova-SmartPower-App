@@ -3,6 +3,7 @@
     "lastSeen": "Last seen {{time}} · {{mode}}",
     "synced": "Updated {{time}} · {{mode}}",
     "demoMode": "Demo Mode",
+    "electronovaCloud": "ElectroNova Cloud",
     "mqttWss": "Direct Secure Link",
     "secureBridge": "Cloud Bridge",
     "smartnestCloud": "Smartnest Cloud",
@@ -21,17 +22,29 @@
   },
   "updateBanner": {
     "title": "Your SmartPower Strip is up to date (v{{version}})",
-    "subtitle": "3D hardware strip view, ESP32/Smartnest pairing, and RTL polish are live.",
+    "subtitle": "3D hardware strip view, direct ESP32 pairing via ElectroNova Cloud, and Quick Scenes are live.",
     "whatsNew": "What's New"
   },
   "trustCard": {
-    "title": "Safety & Connection Health",
+    "title": "Safety & Connection Status",
     "healthyStatus": "Connection is healthy — all outlets respond instantly",
     "offlineStatus": "Currently offline — your appliances safely keep their power state",
+    "connectionLabel": "Connection",
+    "connectedBadge": "Ready & Online",
+    "offlineBadge": "Offline",
+    "demoBadge": "Demo Mode",
+    "wifiLabel": "Wi-Fi Network",
+    "wifiCloudConnected": "Cloud Connected",
+    "protectedLabel": "Protected Devices",
+    "protectedVal": "{{count}} of 4 outlets",
+    "safetyCheckLabel": "Electrical Safety · Last Check",
+    "safeNormal": "Safe • Normal",
+    "alertOverheat": "Overheat Alert",
+    "alertOverload": "Overload Alert",
     "protectedSummary": "{{count}} essential device protected from accidental shutoff",
     "noProtectedSummary": "You can protect critical gear like your Wi-Fi router in any outlet's settings",
     "recentActivityTitle": "Recent Activity",
-    "viewAllActivity": "View Full Timeline"
+    "viewAllActivity": "View Log"
   },
   "deviceRenameSheet": {
     "title": "Name Your Power Strip & Room",
@@ -85,6 +98,22 @@
     "hostIp": "Local Address",
     "firmware": "System Version"
   },
+  "liveTelemetry": {
+    "tempTitle": "Strip Temp",
+    "tempSafeBadge": "Safe",
+    "tempWarnBadge": "High",
+    "tempCutoutBadge": "Critical",
+    "tempThresholdsSub": "Safe < 58°C · Cutout ≥ 65°C",
+    "currentTitle": "Current Draw",
+    "currentSafeBadge": "Safe",
+    "currentWarnBadge": "High",
+    "currentOverloadBadge": "Critical",
+    "currentTapHint": "Tap for live current & protection",
+    "overcurrentBannerTitle": "Circuit Automatically Disconnected — Current Exceeded 10A Safe Limit",
+    "overcurrentBannerMsg": "Outlet switching is locked to protect the strip ({{amps}} A / 10 A). Unplug high-draw appliances first.",
+    "thermalLockBannerTitle": "Automatic Thermal Cutout — Temperature Reached 65.0°C",
+    "thermalLockBannerMsg": "Outlet switching is locked until strip temperature ({{temp}}°C) cools below the safe limit."
+  },
   "confirmDialogs": {
     "outletOffTitle": "Turn off {{name}}?",
     "outletOffMessage": "{{channel}} is currently on{{protectedClause}}. Would you like to turn it off now?",
@@ -135,8 +164,10 @@
   "editorSheet": {
     "title": "Personalize {{channel}}",
     "subtitle": "Pick a familiar name, icon, and indicator color for this appliance.",
+    "addTitle": "Add Device — {{channel}}",
+    "addSubtitle": "Enter your appliance name, pick an icon, and choose an indicator color.",
     "outletNameLabel": "APPLIANCE NAME",
-    "outletNamePlaceholder": "e.g., Studio Display or Coffee Maker",
+    "outletNamePlaceholder": "e.g., Fan, Monitor, Charger",
     "categoryLabel": "ROOM CATEGORY",
     "accentLabel": "INDICATOR GLOW COLOR",
     "iconLabel": "APPLIANCE ICON"
@@ -158,14 +189,16 @@
   },
   "automation": {
     "kicker": "DAILY COMFORT",
-    "previewBadge": "Interactive Preview",
+    "previewBadge": "Auto-Active",
     "title": "Daily Routines",
     "subtitle": "Set automatic times to warm up your desk in the morning or power down unused gear at night.",
-    "previewBannerTitle": "Smart Routines Preview",
-    "previewBannerMsg": "Design and save your routines right on your phone. Autonomous strip-side scheduling activates with the upcoming firmware release.",
-    "routinesHeader": "Your Routines ({{count}})",
+    "previewBannerTitle": "Auto-Execution Active",
+    "previewBannerMsg": "Enabled routines execute automatically at their scheduled times and are logged in Home Activity.",
+    "routinesHeader": "Your Routines ({{count}} / {{max}})",
     "routinesSub": "Saved on your phone and ready to customize",
     "newRoutineBtn": "Add Routine",
+    "limitReachedTitle": "Routine Limit Reached",
+    "limitReachedMsg": "Maximum limit of 10 routines reached. Delete one to add a new routine.",
     "emptyTitle": "No Daily Routines Yet",
     "emptyDesc": "Create a morning warmup or bedtime shutoff routine in seconds.",
     "restoreSampleBtn": "Load Suggested Routines",
@@ -175,7 +208,7 @@
     "editSheetTitle": "Edit Routine",
     "sheetSub": "Pick which appliance to switch, when, and on which days.",
     "routineNameLabel": "ROUTINE NAME",
-    "routineNamePlaceholder": "e.g., Morning Desk Warmup",
+    "routineNamePlaceholder": "e.g., Morning Workday Start",
     "targetScopeLabel": "WHAT TO SWITCH",
     "singleOutlet": "Single Appliance",
     "masterBus": "Whole Power Strip",
@@ -195,7 +228,7 @@
     "saveScheduleBtn": "Save Routine",
     "updateScheduleBtn": "Update Routine",
     "sample1Name": "Morning Workday Start",
-    "sample1Desc": "Turn on Studio Display for the workday",
+    "sample1Desc": "Turn on Desk Lamp for the workday",
     "sample2Name": "Evening Ambient Light",
     "sample2Desc": "Turn on Task Lamp at sunset",
     "sample3Name": "Bedtime Energy Saver",
@@ -225,6 +258,21 @@
     "clearDemoBtn": "Clear Demo History",
     "resetSampleLogBtn": "Restore Sample Timeline",
     "systemBus": "Whole Power Strip",
+    "electricalProtection": {
+      "sectionTitle": "Live Current & Circuit Protection",
+      "sectionSubtitle": "Real-time current, power, voltage, and thermal monitoring with automatic safety cutout",
+      "statusSafeBadge": "Protection Active · Safe",
+      "statusOvercurrentBadge": "Overcurrent > 10A",
+      "statusOverheatBadge": "Thermal Cut ≥ 65°C",
+      "totalCurrentLabel": "Total Current",
+      "instantPowerLabel": "Instant Power",
+      "voltageLabel": "Line Voltage",
+      "stripTempLabel": "Strip Temperature",
+      "overcurrentThresholdLabel": "Overcurrent Cutout Limit",
+      "overcurrentThresholdVal": "10.0 A",
+      "thermalThresholdLabel": "Thermal Cutout Limit",
+      "thermalThresholdVal": "65.0 °C"
+    },
     "events": {
       "outletTurnedOnTitle": "{{name}} turned on",
       "outletTurnedOffTitle": "{{name}} turned off",
@@ -256,29 +304,37 @@
       "hwDisconnectedDesc": "Connection to the power strip was lost."
     }
   },
-  "voice": {
-    "headerBtn": "Voice",
-    "title": "ElectroNova Voice AI",
-    "subtitle": "Speak or type naturally in Arabic or English — ElectroNova understands context and replies aloud.",
-    "micBtn": "Voice Command Microphone",
-    "listening": "Listening now... speak",
-    "tapToSpeak": "Tap the microphone to speak or choose a live command below",
-    "unavailableTitle": "Live Mic Unavailable in Expo Go",
-    "permissionDenied": "Microphone or speech recognition permission was denied. Enable it in device settings or use text commands below.",
-    "expoGoFallbackHint": "Live microphone speech recognition requires a Development Build (npx expo run:android). Type any command or tap a quick chip below to test live execution and spoken feedback.",
-    "inputPlaceholder": "e.g. It's dark in here, going to sleep, or turn on display",
-    "sendBtn": "Ask Assistant",
-    "quickCommandsLabel": "Quick Commands From Your Live Outlets",
-    "tapToStop": "Tap to stop voice",
-    "muteBtn": "Mute Assistant Voice",
-    "unmuteBtn": "Unmute Assistant Voice",
-    "replayBtn": "Replay",
-    "confirmCriticalBtn": "Confirm Shutoff",
-    "cancelCriticalBtn": "Keep On",
-    "idleStatus": "Ready",
-    "processingStatus": "Thinking...",
-    "successStatus": "Executed",
-    "warningStatus": "Confirm",
-    "errorStatus": "Failed"
+  "quickScenes": {
+    "headerBtn": "Quick Scenes",
+    "title": "Quick Scenes",
+    "subtitle": "Apply an instant 1-tap power preset while keeping protected devices safe.",
+    "protectedNote": "Protected critical gear stays safely on during Sleep and Eco presets.",
+    "readyTag": "Apply",
+    "activeTag": "Already active",
+    "noMatchTag": "No matching outlets",
+    "willSwitchCount": "Updates {{count}} outlet(s)",
+    "appliedTitle": "{{scene}} activated",
+    "appliedDesc": "Updated {{count}} outlet(s) cleanly.",
+    "alreadyActiveDesc": "Matching outlets are already in this state.",
+    "noMatchingDesc": "No configured outlets match this preset yet.",
+    "partialErrorTitle": "Some outlets didn't respond",
+    "presets": {
+      "work": {
+        "title": "Work Mode",
+        "desc": "Turns ON work & lighting outlets and turns OFF entertainment & audio."
+      },
+      "sleep": {
+        "title": "Sleep Mode",
+        "desc": "Turns OFF all non-protected outlets while keeping critical gear ON."
+      },
+      "entertainment": {
+        "title": "Gaming / Media",
+        "desc": "Turns ON configured entertainment, gaming, and audio outlets."
+      },
+      "eco": {
+        "title": "Eco Mode",
+        "desc": "Turns OFF all outlets except the primary protected device."
+      }
+    }
   }
 }

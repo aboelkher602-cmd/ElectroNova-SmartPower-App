@@ -48,12 +48,19 @@ interface PreferencesState {
   nativeRtlReloadSuggested: boolean;
   themeMode: ThemeMode;
   accentColor: AccentColorId;
+  /** True once the user has explicitly modified themeMode or accentColor locally */
+  hasLocalOverride: boolean;
+  /** ISO timestamp of the latest explicit local preference modification */
+  updatedAt: string | null;
   haptics: HapticPreference;
   confirmations: ConfirmationPreferences;
   profile: UserProfilePreferences;
   profileAvatar: ProfileAvatarId;
   dismissedReleaseVersion: string | null;
-  voiceFeedbackEnabled: boolean;
+  /** Gates all Demo / Simulation controls, mock device IDs, and diagnostics (off by default) */
+  developerMode: boolean;
+  /** True once unlocked via the Settings version tap gesture in production/presentation builds */
+  developerModeUnlocked: boolean;
 
   setHasHydrated: (hydrated: boolean) => void;
   setLanguage: (language: AppLanguage) => void;
@@ -67,7 +74,9 @@ interface PreferencesState {
   updateProfile: (patch: Partial<UserProfilePreferences>) => void;
   setProfileAvatar: (avatar: ProfileAvatarId) => void;
   dismissReleaseVersion: (version: string) => void;
-  setVoiceFeedbackEnabled: (enabled: boolean) => void;
+  setDeveloperMode: (enabled: boolean) => void;
+  unlockDeveloperMode: () => void;
+  lockDeveloperMode: () => void;
   resetPreferences: () => void;
   applyAccountPreferences: (prefs: AccountAppPreferences) => void;
 }
@@ -78,6 +87,8 @@ const INITIAL_PREFERENCES = {
   nativeRtlReloadSuggested: false,
   themeMode: 'dark' as ThemeMode,
   accentColor: 'amber' as AccentColorId,
+  hasLocalOverride: false,
+  updatedAt: null as string | null,
   haptics: 'crisp' as HapticPreference,
   confirmations: {
     confirmMasterOff: true,
@@ -90,7 +101,8 @@ const INITIAL_PREFERENCES = {
   },
   profileAvatar: 'smart-home' as ProfileAvatarId,
   dismissedReleaseVersion: null as string | null,
-  voiceFeedbackEnabled: true,
+  developerMode: false,
+  developerModeUnlocked: false,
 };
 
 // Apply Arabic RTL immediately at module load before first render
@@ -118,9 +130,19 @@ export const usePreferencesStore = create<PreferencesState>()(
 
       resetOnboarding: () => set({ hasCompletedOnboarding: false }),
 
-      setThemeMode: (themeMode) => set({ themeMode }),
+      setThemeMode: (themeMode) =>
+        set({
+          themeMode,
+          hasLocalOverride: true,
+          updatedAt: new Date().toISOString(),
+        }),
 
-      setAccentColor: (accentColor) => set({ accentColor }),
+      setAccentColor: (accentColor) =>
+        set({
+          accentColor,
+          hasLocalOverride: true,
+          updatedAt: new Date().toISOString(),
+        }),
 
       setHaptics: (haptics) => set({ haptics }),
 
@@ -139,8 +161,24 @@ export const usePreferencesStore = create<PreferencesState>()(
       dismissReleaseVersion: (version) =>
         set({ dismissedReleaseVersion: version }),
 
-      setVoiceFeedbackEnabled: (voiceFeedbackEnabled) =>
-        set({ voiceFeedbackEnabled }),
+      setDeveloperMode: (enabled) =>
+        set((state) => ({
+          developerMode: Boolean(enabled),
+          developerModeUnlocked:
+            Boolean(enabled) || state.developerModeUnlocked,
+        })),
+
+      unlockDeveloperMode: () =>
+        set({
+          developerModeUnlocked: true,
+          developerMode: true,
+        }),
+
+      lockDeveloperMode: () =>
+        set({
+          developerMode: false,
+          developerModeUnlocked: false,
+        }),
 
       resetPreferences: () => {
         const currentLanguage = get().language;
@@ -149,18 +187,60 @@ export const usePreferencesStore = create<PreferencesState>()(
           ...INITIAL_PREFERENCES,
           language: currentLanguage,
           hasCompletedOnboarding: true,
+          hasLocalOverride: false,
+          updatedAt: null,
         });
       },
 
       applyAccountPreferences: (prefs) => {
+        const current = get();
         const nextLang = prefs.language ?? 'ar';
         const { nativeReloadSuggested } = applyPlatformDirection(nextLang);
+
+        const incomingHasCustomTheme =
+          Boolean(prefs.hasLocalOverride) ||
+          (prefs.themeMode !== undefined &&
+            prefs.themeMode !== INITIAL_PREFERENCES.themeMode) ||
+          (prefs.accentColor !== undefined &&
+            prefs.accentColor !== INITIAL_PREFERENCES.accentColor);
+
+        const localMs = current.updatedAt
+          ? Date.parse(current.updatedAt) || 0
+          : 0;
+        const incomingMs = prefs.updatedAt
+          ? Date.parse(prefs.updatedAt) || 0
+          : 0;
+
+        // Never overwrite valid local themeMode / accentColor override with empty or default server values,
+        // or with an older cloud preference timestamp.
+        const preserveLocalTheme =
+          current.hasLocalOverride &&
+          (!incomingHasCustomTheme ||
+            (localMs > 0 && incomingMs > 0 && localMs >= incomingMs));
+
+        const resolvedThemeMode = preserveLocalTheme
+          ? current.themeMode
+          : (prefs.themeMode ?? INITIAL_PREFERENCES.themeMode);
+        const resolvedAccentColor = preserveLocalTheme
+          ? current.accentColor
+          : (prefs.accentColor ?? INITIAL_PREFERENCES.accentColor);
+        const resolvedHasLocalOverride =
+          preserveLocalTheme ||
+          Boolean(prefs.hasLocalOverride) ||
+          incomingHasCustomTheme;
+        const resolvedUpdatedAt = preserveLocalTheme
+          ? current.updatedAt
+          : (prefs.updatedAt ??
+            (incomingHasCustomTheme ? new Date().toISOString() : null));
+
         set({
           hasCompletedOnboarding: Boolean(prefs.hasCompletedOnboarding),
           language: nextLang,
           nativeRtlReloadSuggested: nativeReloadSuggested,
-          themeMode: prefs.themeMode ?? INITIAL_PREFERENCES.themeMode,
-          accentColor: prefs.accentColor ?? INITIAL_PREFERENCES.accentColor,
+          themeMode: resolvedThemeMode,
+          accentColor: resolvedAccentColor,
+          hasLocalOverride: resolvedHasLocalOverride,
+          updatedAt: resolvedUpdatedAt,
           haptics: prefs.haptics ?? INITIAL_PREFERENCES.haptics,
           confirmations: {
             ...INITIAL_PREFERENCES.confirmations,
@@ -172,10 +252,9 @@ export const usePreferencesStore = create<PreferencesState>()(
           },
           profileAvatar: prefs.profileAvatar ?? INITIAL_PREFERENCES.profileAvatar,
           dismissedReleaseVersion: prefs.dismissedReleaseVersion ?? null,
-          voiceFeedbackEnabled:
-            prefs.voiceFeedbackEnabled !== undefined
-              ? Boolean(prefs.voiceFeedbackEnabled)
-              : INITIAL_PREFERENCES.voiceFeedbackEnabled,
+          // Preserve local Developer Mode state across account switches & cloud sync
+          developerMode: current.developerMode,
+          developerModeUnlocked: current.developerModeUnlocked,
         });
       },
     }),
@@ -199,16 +278,23 @@ export const usePreferencesStore = create<PreferencesState>()(
         language: state.language,
         themeMode: state.themeMode,
         accentColor: state.accentColor,
+        hasLocalOverride: state.hasLocalOverride,
+        updatedAt: state.updatedAt,
         haptics: state.haptics,
         confirmations: state.confirmations,
         profile: state.profile,
         profileAvatar: state.profileAvatar,
         dismissedReleaseVersion: state.dismissedReleaseVersion,
-        voiceFeedbackEnabled: state.voiceFeedbackEnabled,
+        developerMode: state.developerMode,
+        developerModeUnlocked: state.developerModeUnlocked,
       }),
       onRehydrateStorage: () => (state) => {
-        const lang = state?.language ?? 'ar';
-        applyPlatformDirection(lang);
+        try {
+          const lang = state?.language ?? 'ar';
+          applyPlatformDirection(lang);
+        } catch {
+          // Ignore platform direction errors during rehydration
+        }
         state?.setHasHydrated(true);
       },
     }

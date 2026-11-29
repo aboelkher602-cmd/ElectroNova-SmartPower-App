@@ -24,6 +24,8 @@ import { useDeviceController } from '../hooks/useDeviceController';
 import { useHaptics } from '../hooks/useHaptics';
 import { useTheme } from '../hooks/useTheme';
 import { useTranslation } from '../i18n';
+import { deviceConnectionService } from '../services/deviceConnectionService';
+import { isNativeMqttTcpAvailable } from '../services/nativeMqttTcpTransport';
 import { formatRelativeTime } from '../utils/format';
 
 export default function DiagnosticsScreen() {
@@ -56,6 +58,13 @@ export default function DiagnosticsScreen() {
   const protectedCount = controller.outlets.filter(
     (o) => o.settings.protectedFromMasterOff
   ).length;
+  const activeTransportKind = deviceConnectionService.getActiveTransportKind();
+  const resolvedEndpoint = deviceConnectionService.getResolvedEndpointUrl();
+  const transportChannelLabel =
+    activeTransportKind === 'native-tcp' ||
+    (activeTransportKind === 'none' && isNativeMqttTcpAvailable())
+      ? t('settings:diagnostics.transportNativeTcp')
+      : resolvedEndpoint || t('settings:diagnostics.transportWsFallback');
 
   return (
     <ScreenContainer>
@@ -89,7 +98,11 @@ export default function DiagnosticsScreen() {
       {/* Interactive Connection Topology & Health Check Runner */}
       <Surface variant="default" padding="md" radius="xl" style={styles.card}>
         <ConnectionStateIllustration
-          transportEnvironment={controller.transportEnvironment}
+          transportEnvironment={
+            controller.developerMode
+              ? controller.transportEnvironment
+              : 'hardware'
+          }
           lifecycle={controller.connectionLifecycle}
         />
 
@@ -220,7 +233,13 @@ export default function DiagnosticsScreen() {
             {t('dashboard:telemetry.network')}
           </Typography>
           <Typography variant="mono">
-            {controller.deviceInfo.networkName}
+            {controller.deviceInfo.networkName?.trim() ||
+              (isOnline
+                ? controller.connectionMode === 'smartnest' ||
+                  controller.deviceInfo.transportMode === 'hardware-smartnest'
+                  ? 'Wokwi-GUEST'
+                  : t('dashboard:trustCard.wifiCloudConnected')
+                : '—')}
           </Typography>
         </View>
         <View style={[styles.row, { flexDirection: rowDirection }]}>
@@ -228,7 +247,15 @@ export default function DiagnosticsScreen() {
             {t('dashboard:telemetry.hostIp')}
           </Typography>
           <Typography variant="mono">
-            {controller.deviceInfo.ipAddress}
+            {controller.deviceInfo.ipAddress || '—'}
+          </Typography>
+        </View>
+        <View style={[styles.row, { flexDirection: rowDirection }]}>
+          <Typography variant="small" tone="secondary">
+            {t('settings:diagnostics.transportChannel')}
+          </Typography>
+          <Typography variant="mono" tone="accent">
+            {transportChannelLabel}
           </Typography>
         </View>
         <View style={[styles.row, { flexDirection: rowDirection }]}>

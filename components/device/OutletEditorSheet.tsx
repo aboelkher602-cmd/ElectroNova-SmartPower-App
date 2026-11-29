@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Pressable, StyleSheet, TextInput, View } from 'react-native';
 import { APPLIANCE_CATEGORIES } from '../../constants/defaults';
 import { useHaptics } from '../../hooks/useHaptics';
@@ -12,7 +12,11 @@ import type {
   ApplianceIconId,
   Outlet,
 } from '../../types';
-import { formatChannelCode, localizeDefaultLabel } from '../../utils/format';
+import {
+  formatChannelCode,
+  isOutletConfigured,
+  localizeDefaultLabel,
+} from '../../utils/format';
 import { AccentColorPicker } from '../ui/AccentColorPicker';
 import { BottomSheet } from '../ui/BottomSheet';
 import { Button } from '../ui/Button';
@@ -38,24 +42,29 @@ export function OutletEditorSheet({
   const updateOutletCategory = useDeviceStore((s) => s.updateOutletCategory);
   const updateOutletIcon = useDeviceStore((s) => s.updateOutletIcon);
   const updateOutletAccent = useDeviceStore((s) => s.updateOutletAccent);
-  const showNotice = useDeviceStore((s) => s.showNotice);
 
+  const syncKey = visible && outlet ? outlet.id : null;
+  const [prevSyncKey, setPrevSyncKey] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [category, setCategory] = useState<ApplianceCategory>('General');
   const [icon, setIcon] = useState<ApplianceIconId>('plug');
   const [accentColor, setAccentColor] = useState<AccentColorId>('cyan');
 
-  useEffect(() => {
+  if (syncKey !== prevSyncKey) {
+    setPrevSyncKey(syncKey);
     if (outlet && visible) {
-      setName(localizeDefaultLabel(outlet.name));
+      setName(
+        isOutletConfigured(outlet) ? localizeDefaultLabel(outlet.name) : ''
+      );
       setCategory(outlet.category);
       setIcon(outlet.icon);
       setAccentColor(outlet.accentColor);
     }
-  }, [outlet, visible]);
+  }
 
   if (!outlet) return null;
 
+  const configured = isOutletConfigured(outlet);
   const resolvedAccent = resolveAccentColor(accentColor, theme.mode);
 
   const handleSave = () => {
@@ -74,10 +83,19 @@ export function OutletEditorSheet({
     <BottomSheet
       visible={visible}
       onClose={onClose}
-      title={t('dashboard:editorSheet.title', {
-        channel: formatChannelCode(outlet.channelNumber),
-      })}
-      subtitle={t('dashboard:editorSheet.subtitle')}
+      title={t(
+        configured
+          ? 'dashboard:editorSheet.title'
+          : 'dashboard:editorSheet.addTitle',
+        {
+          channel: formatChannelCode(outlet.channelNumber),
+        }
+      )}
+      subtitle={t(
+        configured
+          ? 'dashboard:editorSheet.subtitle'
+          : 'dashboard:editorSheet.addSubtitle'
+      )}
     >
       <View style={styles.section}>
         <Typography variant="overline" tone="secondary" style={styles.label}>

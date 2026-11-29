@@ -1,5 +1,5 @@
 import * as Haptics from 'expo-haptics';
-import { useCallback } from 'react';
+import { useCallback, useMemo } from 'react';
 import { Platform } from 'react-native';
 import { usePreferencesStore } from '../store/usePreferencesStore';
 
@@ -9,6 +9,11 @@ export function useHaptics() {
   const triggerSelection = useCallback(() => {
     if (Platform.OS === 'web' || preference === 'off') return;
     Haptics.selectionAsync().catch(() => {});
+  }, [preference]);
+
+  const triggerLightImpact = useCallback(() => {
+    if (Platform.OS === 'web' || preference === 'off') return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
   }, [preference]);
 
   const triggerToggle = useCallback(
@@ -50,12 +55,24 @@ export function useHaptics() {
     );
   }, [preference]);
 
-  return {
-    preference,
-    triggerSelection,
-    triggerToggle,
-    triggerHeavy,
-    triggerSuccess,
-    triggerError,
-  };
+  return useMemo(
+    () => ({
+      preference,
+      triggerSelection,
+      triggerLightImpact,
+      triggerToggle,
+      triggerHeavy,
+      triggerSuccess,
+      triggerError,
+    }),
+    [
+      preference,
+      triggerSelection,
+      triggerLightImpact,
+      triggerToggle,
+      triggerHeavy,
+      triggerSuccess,
+      triggerError,
+    ]
+  );
 }
