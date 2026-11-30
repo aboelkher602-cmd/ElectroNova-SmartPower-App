@@ -80,6 +80,7 @@ import {
   buildSmartnestSetLimitsDirective,
   buildSmartnestStatusCheckDirective,
   buildSmartnestSubscriptionTopics,
+  buildSmartnestUnlockAllDirective,
   buildSmartnestUnlockPortDirective,
   channelToRelayIndex,
   createInitialSmartnestPendingCapture,
@@ -119,9 +120,14 @@ import {
   accumulatePortDailyEnergySync,
   calculatePortPowerWatts,
   clampPortLimitAmps,
+  computeStripTotals,
+  DEFAULT_PORT_LIMIT_AMPS,
   getLocalDateKey,
+  MAX_PORT_LIMIT_AMPS,
+  MAX_TOTAL_STRIP_AMPS,
   normalizePortLimitsTuple,
   resolvePortLoadBarStatus,
+  resolveTotalStripLoadStatus,
 } from '../services/dailyEnergyService';
 import {
   ANDROID_INTERNET_PANEL_ACTION,
@@ -4660,9 +4666,10 @@ async function runAllTests(): Promise<void> {
           calculatePortPowerWatts(2.0, 220) === 440 &&
           fallbackKwh >= 0.03 &&
           clampPortLimitAmps(0.1) === 0.5 &&
-          clampPortLimitAmps(15.0) === 10.0 &&
+          clampPortLimitAmps(15.0) === 9.0 &&
+          normalizePortLimitsTuple([10, 5, 3, 2])[0] === 9.0 &&
           normalizePortLimitsTuple([10, 5, 3, 2])[1] === 5,
-        'Per-port power (W), 3px load bar thresholds (green <70%, amber 70-89%, red >=90%), limit clamping (0.5A..10.0A), and local daily kWh accumulator work accurately'
+        'Per-port power (W), 3px load bar thresholds (green <70%, amber 70-89%, red >=90%), limit clamping (0.5A..9.0A), and local daily kWh accumulator work accurately'
       );
 
       // Requirement 1 & 3: Individual Per-Port Overcurrent Trip (ONLY the tripped port turns OFF and locks; other 3 ports continue operating normally)
@@ -4725,7 +4732,7 @@ async function runAllTests(): Promise<void> {
         'unlockTrippedPort(1) clears the port lock and publishes UNLOCK_PORT:1 to deviceIds[0]/directive/status'
       );
 
-      // Updating per-port limits sends SET_LIMITS:10.0,6.5,3.0,2.0 to <deviceIds[0]>/directive/status
+      // Updating per-port limits clamps 10.0A -> 9.0A and sends SET_LIMITS:9.0,6.5,3.0,2.0 to <deviceIds[0]>/directive/status
       const setLimitsRes = await useDeviceStore
         .getState()
         .setAllPortCurrentLimits([10.0, 6.5, 3.0, 2.0]);
@@ -4735,9 +4742,9 @@ async function runAllTests(): Promise<void> {
           publishCalls.some(
             (p) =>
               p.topic === '64f900000000000000000001/directive/status' &&
-              p.payload === 'SET_LIMITS:10.0,6.5,3.0,2.0'
+              p.payload === 'SET_LIMITS:9.0,6.5,3.0,2.0'
           ),
-        'setAllPortCurrentLimits publishes compact SET_LIMITS:10.0,6.5,3.0,2.0 on deviceIds[0]/directive/status'
+        'setAllPortCurrentLimits clamps >9A to 9.0A and publishes compact SET_LIMITS:9.0,6.5,3.0,2.0 on deviceIds[0]/directive/status'
       );
 
       // Requirement 6: Instant Optimistic Socket Switching with Live Hardware ACK Verification
@@ -4756,12 +4763,24 @@ async function runAllTests(): Promise<void> {
         'Instant Optimistic Switching: Socket flips isOn=true synchronously on tap while commandStatus is pending'
       );
       await new Promise((r) => setTimeout(r, 30));
-      // Now ESP32 confirms via <deviceIds[0]>/report/powerState -> "ON"
+      // Now ESP32 confirms via authoritative <deviceIds[0]>/report/status (`ports[0].on = true`)
+      // (while any out-of-order <deviceId>/report/powerState frame is ignored once structured ports telemetry is active)
       for (const listener of nativeListeners) {
         listener({
           type: 'message',
-          topic: '64f900000000000000000001/report/powerState',
-          payload: 'ON',
+          topic: '64f900000000000000000001/report/status',
+          payload: JSON.stringify({
+            online: true,
+            sensorsReady: true,
+            temp: 42.0,
+            voltage: 220,
+            ports: [
+              { i: 0, on: true, a: 1.8, w: 396, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 1, on: false, a: 0, w: 0, maxA: 6.5, tripped: false, sensorOk: true },
+              { i: 2, on: true, a: 0.5, w: 110, maxA: 3.0, tripped: false, sensorOk: true },
+              { i: 3, on: true, a: 0.4, w: 88, maxA: 2.0, tripped: false, sensorOk: true },
+            ],
+          }),
           qos: 1,
         });
       }
@@ -4770,7 +4789,7 @@ async function runAllTests(): Promise<void> {
         ackToggleRes.ok &&
           useDeviceStore.getState().outlets[0].isOn === true &&
           useDeviceStore.getState().outlets[0].commandStatus === 'success',
-        'Instant Optimistic Switching: Socket preserves isOn=true and transitions commandStatus to success when <deviceIds[0]>/report/powerState arrives'
+        'Instant Optimistic Switching: Socket preserves isOn=true and transitions commandStatus to success when authoritative report/status ports[0].on arrives'
       );
 
       // Requirement 4: Over-Temperature Protection (> 65°C) turns ALL 4 sockets OFF immediately with 3-second mandatory cooldown
@@ -4896,7 +4915,8 @@ async function runAllTests(): Promise<void> {
           buildSmartnestDirectiveStatusTopic('dev1') === 'dev1/directive/status' &&
           buildSmartnestStatusCheckDirective(undefined, 'dev1')?.payload === 'STATUS' &&
           buildSmartnestSetLimitsDirective([10, 5, 3, 2], undefined, 'dev1')?.payload ===
-            'SET_LIMITS:10.0,5.0,3.0,2.0' &&
+            'SET_LIMITS:9.0,5.0,3.0,2.0' &&
+          buildSmartnestUnlockAllDirective(undefined, 'dev1')?.payload === 'UNLOCK' &&
           buildSmartnestUnlockPortDirective(2, undefined, 'dev1')?.payload ===
             'UNLOCK_PORT:2' &&
           getLocalDateKey(Date.UTC(2026, 10, 27, 12, 0, 0)).startsWith('2026-11-'),
@@ -5397,7 +5417,7 @@ async function runAllTests(): Promise<void> {
         'Suite 14i: Fallback RELAY:0:ON toggle resolves immediately via report/status ports[0].on'
       );
 
-      // Bound socket ('outlet-2', deviceIds[1] populated) continues dispatching ON to <deviceIds[1]>/directive/powerState
+      // Bound socket ('outlet-2', deviceIds[1] populated) dispatches RELAY:1:ON and reconciles strictly via authoritative report/status ports[1].on
       const boundTogglePromise = useDeviceStore
         .getState()
         .toggleOutlet('outlet-2', true);
@@ -5405,8 +5425,17 @@ async function runAllTests(): Promise<void> {
       for (const listener of nativeListeners) {
         listener({
           type: 'message',
-          topic: '64f900000000000000000002/report/powerState',
-          payload: 'ON',
+          topic: '64f900000000000000000002/report/status',
+          payload: JSON.stringify({
+            online: true,
+            temp: 35.7,
+            ports: [
+              { i: 0, on: true, a: 0.5, w: 110 },
+              { i: 1, on: true, a: 0.3, w: 66 },
+              { i: 2, on: false, a: 0, w: 0 },
+              { i: 3, on: false, a: 0, w: 0 },
+            ],
+          }),
           qos: 1,
           retained: false,
         });
@@ -5420,7 +5449,7 @@ async function runAllTests(): Promise<void> {
               p.topic === '64f900000000000000000002/directive/status' &&
               p.payload === 'RELAY:1:ON'
           ),
-        'Suite 14i: Bound sockets also dispatch deterministic RELAY:1:ON to <primaryId>/directive/status and reconcile via mirrored <deviceIds[1]>/report/powerState'
+        'Suite 14i: Bound sockets dispatch deterministic RELAY:1:ON to <primaryId>/directive/status and reconcile via authoritative report/status ports[1].on'
       );
 
       // Suite 14j: Hide Unbound Sockets on Home & Keep Exact Channel Mapping + Instant Optimistic Toggle & Rollback
@@ -6018,7 +6047,8 @@ async function runAllTests(): Promise<void> {
 
       await new Promise((r) => setTimeout(r, 25));
 
-      // Inject stale retained OFF on ID2/report/powerState + independent ON on ID3/report/powerState
+      // Inject out-of-order / stale report/powerState frames while structured report/status ports[0..3] is active:
+      // Neither ID2/report/powerState OFF nor ID3/report/powerState ON may mutate any outlet state!
       for (const listener of s15Listeners) {
         listener({
           type: 'message',
@@ -6038,17 +6068,27 @@ async function runAllTests(): Promise<void> {
       const guardedOutlets = useDeviceStore.getState().outlets;
       assert(
         guardedOutlets.find((o) => o.id === 'outlet-3')?.isOn === true &&
-          guardedOutlets.find((o) => o.id === 'outlet-4')?.isOn === true &&
+          guardedOutlets.find((o) => o.id === 'outlet-4')?.isOn === false &&
           guardedOutlets.find((o) => o.id === 'outlet-1')?.isOn === false,
-        'Suite 15 E2E: Optimistic RELAY:2 guard blocks stale report/powerState OFF on outlet-3 while allowing ID3/report/powerState ON to update outlet-4'
+        'Suite 15 E2E: Once structured report/status ports[0..3] is active, incoming report/powerState frames never mutate outlet states'
       );
 
-      // Deliver matching confirmation on ID2/report/powerState
+      // Deliver authoritative confirmation via ID0/report/status ports[2].on = true
       for (const listener of s15Listeners) {
         listener({
           type: 'message',
-          topic: `${ID2}/report/powerState`,
-          payload: 'ON',
+          topic: `${ID0}/report/status`,
+          payload: JSON.stringify({
+            online: true,
+            firmwareVersion: 'v3.2.0-esp32',
+            temp: 33.8,
+            ports: [
+              { i: 0, on: false, a: 0, w: 0 },
+              { i: 1, on: false, a: 0, w: 0 },
+              { i: 2, on: true, a: 0.7, w: 154 },
+              { i: 3, on: false, a: 0, w: 0 },
+            ],
+          }),
           qos: 1,
           retained: false,
         });
@@ -6068,6 +6108,572 @@ async function runAllTests(): Promise<void> {
     }
 
     pass('15. Deterministic RELAY:<0..3> Addressing, Fixed 4-Slot Mapping & clientId Isolation');
+  }
+
+  // ==========================================================================
+  // SUITE 16: 9.0A Per-Port Cap, 16.0A Total Strip Aggregation & OVERLOAD_16A Protection
+  // ==========================================================================
+  {
+    // 16a. Per-port max current limit strictly clamped to [0.5A, 9.0A] everywhere
+    assert(
+      MAX_PORT_LIMIT_AMPS === 9.0 &&
+        DEFAULT_PORT_LIMIT_AMPS === 9.0 &&
+        MAX_TOTAL_STRIP_AMPS === 16.0 &&
+        clampPortLimitAmps(-3) === 0.5 &&
+        clampPortLimitAmps(0.2) === 0.5 &&
+        clampPortLimitAmps(6.44) === 6.4 &&
+        clampPortLimitAmps(9.0) === 9.0 &&
+        clampPortLimitAmps(9.5) === 9.0 &&
+        clampPortLimitAmps(12.0) === 9.0 &&
+        clampPortLimitAmps(NaN) === 9.0 &&
+        JSON.stringify(normalizePortLimitsTuple([0.1, 5.0, 9.8, 14.0])) ===
+          JSON.stringify([0.5, 5.0, 9.0, 9.0]),
+      'Suite 16a: Per-port current limit constants and clamp helpers strictly enforce [0.5A, 9.0A]'
+    );
+
+    const clampedDirective = buildSmartnestSetLimitsDirective(
+      [12.0, 9.2, 5.0, 0.2],
+      { '1': '64fb00000000000000000b01', '2': '', '3': '', '4': '' }
+    );
+    assert(
+      clampedDirective?.topic === '64fb00000000000000000b01/directive/status' &&
+        clampedDirective?.payload === 'SET_LIMITS:9.0,9.0,5.0,0.5',
+      'Suite 16a: buildSmartnestSetLimitsDirective clamps out-of-range values strictly to [0.5, 9.0]'
+    );
+
+    // 16b. Fallback total aggregation (sum of 4 ports) + dynamic 16A load zones (<12A green, 12-14.5A amber, >14.5A red)
+    const fallbackTotals = computeStripTotals(
+      [
+        { i: 0, a: 3.2, w: 704, kwh: 0.21 },
+        { i: 1, a: 4.5, w: 990, kwh: 0.34 },
+        { i: 2, a: 2.3, w: 506, kwh: 0.15 },
+        { i: 3, a: 1.5, w: 330, kwh: 0.1 },
+      ],
+      { voltage: 220 }
+    );
+    assert(
+      fallbackTotals.totalA === 11.5 &&
+        fallbackTotals.totalW === 2530 &&
+        fallbackTotals.totalKwh === 0.8 &&
+        fallbackTotals.maxTotalA === 16.0 &&
+        fallbackTotals.headroomA === 4.5 &&
+        fallbackTotals.totalOverload === false,
+      'Suite 16b: computeStripTotals accurately sums all 4 ports (A, W, kWh, headroom) when v3.2.0 fields are absent'
+    );
+
+    const safeZone = resolveTotalStripLoadStatus(11.9, 16.0, false);
+    const warnZoneLow = resolveTotalStripLoadStatus(12.0, 16.0, false);
+    const warnZoneHigh = resolveTotalStripLoadStatus(14.5, 16.0, false);
+    const dangerZone = resolveTotalStripLoadStatus(14.6, 16.0, false);
+    const trippedZone = resolveTotalStripLoadStatus(0, 16.0, true);
+    assert(
+      safeZone.tone === 'green' &&
+        warnZoneLow.tone === 'amber' &&
+        warnZoneHigh.tone === 'amber' &&
+        dangerZone.tone === 'red' &&
+        trippedZone.tone === 'red' &&
+        trippedZone.percentage === 100,
+      'Suite 16b: 16A hero gauge thresholds classify Safe (<12A), Warning (12A-14.5A), and Danger (>14.5A or tripped)'
+    );
+
+    // 16c. Live Hardware v3.2.0-esp32 report/status + OVERLOAD_16A lockout + UNLOCK directive recovery
+    const s16Listeners = new Set<(e: NativeMqttTcpEvent) => void>();
+    const s16Publishes: { topic: string; payload: string }[] = [];
+    let s16Connected = false;
+    const S16_ID0 = '64fb00000000000000000b01';
+    const S16_ID1 = '64fb00000000000000000b02';
+
+    const s16Native: NativeMqttTcpModuleSpec = {
+      async connect(opts) {
+        s16Connected = true;
+        return {
+          ok: true,
+          returnCode: 0,
+          brokerUrl: opts.brokerUrl,
+          clientId: opts.clientId,
+        };
+      },
+      async subscribe() {
+        return true;
+      },
+      async publish(topic, payload) {
+        s16Publishes.push({ topic, payload });
+        return true;
+      },
+      async ping() {
+        return s16Connected;
+      },
+      async isConnected() {
+        return s16Connected;
+      },
+      async disconnect() {
+        s16Connected = false;
+        return true;
+      },
+    };
+
+    try {
+      setNativeMqttTcpModuleOverride(s16Native, (listener) => {
+        s16Listeners.add(listener);
+        return () => {
+          s16Listeners.delete(listener);
+        };
+      });
+
+      const s16Map = { '1': S16_ID0, '2': S16_ID1, '3': '', '4': '' };
+      const connRes = await useDeviceStore.getState().connectHardware(
+        {
+          ...buildSmartnestConnectionConfig({
+            deviceId: S16_ID0,
+            smartnestOutletDeviceIds: s16Map,
+          }),
+          publishSpacingMs: 0,
+          commandTimeoutMs: 1200,
+        },
+        { username: 's16_user', passwordOrToken: 'b'.repeat(32) },
+        false
+      );
+      assert(connRes.ok, 'Suite 16c: Hardware session connected');
+
+      // Deliver healthy v3.2.0-esp32 report/status (also verifying incoming maxA=10.0 clamps to 9.0)
+      for (const listener of s16Listeners) {
+        listener({
+          type: 'message',
+          topic: `${S16_ID0}/report/status`,
+          payload: JSON.stringify({
+            online: true,
+            firmwareVersion: 'v3.2.0-esp32',
+            sensorsReady: true,
+            temp: 37.0,
+            voltage: 220,
+            totalA: 12.8,
+            totalW: 2816,
+            totalKwh: 1.24,
+            maxTotalA: 16.0,
+            totalOverload: false,
+            lastTrip: 'NONE',
+            ports: [
+              { i: 0, on: true, a: 4.2, w: 924, kwh: 0.4, maxA: 10.0, tripped: false, sensorOk: true },
+              { i: 1, on: true, a: 4.6, w: 1012, kwh: 0.44, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 2, on: true, a: 2.0, w: 440, kwh: 0.2, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 3, on: true, a: 2.0, w: 440, kwh: 0.2, maxA: 9.0, tripped: false, sensorOk: true },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+      const healthyS16 = useDeviceStore.getState();
+      assert(
+        healthyS16.ports[0].maxA === 9.0 &&
+          healthyS16.totalAmps === 12.8 &&
+          healthyS16.totalWatts === 2816 &&
+          healthyS16.totalKwh === 1.24 &&
+          healthyS16.maxTotalAmps === 16.0 &&
+          healthyS16.totalOverload === false &&
+          healthyS16.outlets.every((o) => o.isOn === true),
+        'Suite 16c: v3.2.0-esp32 report/status populates totalAmps/W/kWh, clamps incoming maxA 10.0->9.0, and keeps all 4 sockets ON'
+      );
+
+      // Deliver 16A Master Overload trip (`totalOverload: true`, `lastTrip: "OVERLOAD_16A"`)
+      for (const listener of s16Listeners) {
+        listener({
+          type: 'message',
+          topic: `${S16_ID0}/report/status`,
+          payload: JSON.stringify({
+            online: true,
+            firmwareVersion: 'v3.2.0-esp32',
+            sensorsReady: true,
+            temp: 43.0,
+            voltage: 220,
+            totalA: 16.8,
+            totalW: 3696,
+            totalKwh: 1.3,
+            maxTotalA: 16.0,
+            totalOverload: true,
+            lastTrip: 'OVERLOAD_16A',
+            ports: [
+              { i: 0, on: true, a: 5.2, w: 1144, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 1, on: true, a: 5.4, w: 1188, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 2, on: true, a: 3.2, w: 704, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 3, on: true, a: 3.0, w: 660, maxA: 9.0, tripped: false, sensorOk: true },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+      const trippedS16 = useDeviceStore.getState();
+      assert(
+        trippedS16.totalOverload === true &&
+          trippedS16.safetyAlert === 'OVERLOAD' &&
+          trippedS16.telemetry.lastTrip === 'OVERLOAD_16A' &&
+          trippedS16.outlets.every((o) => o.isOn === false),
+        'Suite 16c: totalOverload=true (OVERLOAD_16A) immediately cuts off all 4 sockets and sets OVERLOAD alert'
+      );
+
+      // Attempting to toggle a socket or Master Power ON while totalOverload is active MUST be blocked
+      s16Publishes.length = 0;
+      const blockedSingle = await useDeviceStore
+        .getState()
+        .toggleOutlet('outlet-1', true);
+      const blockedMaster = await useDeviceStore.getState().setMasterPower(true);
+      assert(
+        !blockedSingle.ok &&
+          blockedSingle.errorCode === 'HARDWARE_REJECTED' &&
+          !blockedMaster.ok &&
+          blockedMaster.errorCode === 'HARDWARE_REJECTED' &&
+          !s16Publishes.some((p) => p.payload.startsWith('RELAY:')),
+        'Suite 16c: Both single-socket and Master Power turn-on commands are blocked while 16A totalOverload is active'
+      );
+
+      // Unlocking 16A overload publishes `UNLOCK` to <primaryDeviceId>/directive/status and re-enables switching
+      for (const listener of s16Listeners) {
+        listener({
+          type: 'message',
+          topic: `${S16_ID0}/report/status`,
+          payload: JSON.stringify({
+            online: true,
+            firmwareVersion: 'v3.2.0-esp32',
+            sensorsReady: true,
+            temp: 39.0,
+            voltage: 220,
+            totalA: 0,
+            totalW: 0,
+            maxTotalA: 16.0,
+            totalOverload: true,
+            lastTrip: 'OVERLOAD_16A',
+            ports: [
+              { i: 0, on: false, a: 0, w: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 1, on: false, a: 0, w: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 2, on: false, a: 0, w: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 3, on: false, a: 0, w: 0, maxA: 9.0, tripped: false, sensorOk: true },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+      s16Publishes.length = 0;
+      const unlockAllRes = await useDeviceStore.getState().unlockTotalOverload();
+      assert(
+        unlockAllRes.ok &&
+          useDeviceStore.getState().totalOverload === false &&
+          useDeviceStore.getState().safetyAlert === 'OK' &&
+          s16Publishes.some(
+            (p) => p.topic === `${S16_ID0}/directive/status` && p.payload === 'UNLOCK'
+          ),
+        'Suite 16c: unlockTotalOverload() clears totalOverload and publishes UNLOCK to <primaryDeviceId>/directive/status'
+      );
+
+      const postUnlockToggle = useDeviceStore
+        .getState()
+        .toggleOutlet('outlet-1', true);
+      await new Promise((r) => setTimeout(r, 25));
+      for (const listener of s16Listeners) {
+        listener({
+          type: 'message',
+          topic: `${S16_ID0}/report/status`,
+          payload: JSON.stringify({
+            online: true,
+            firmwareVersion: 'v3.2.0-esp32',
+            sensorsReady: true,
+            temp: 38.5,
+            voltage: 220,
+            totalA: 1.5,
+            totalW: 330,
+            maxTotalA: 16.0,
+            totalOverload: false,
+            lastTrip: 'NONE',
+            ports: [
+              { i: 0, on: true, a: 1.5, w: 330, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 1, on: false, a: 0, w: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 2, on: false, a: 0, w: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 3, on: false, a: 0, w: 0, maxA: 9.0, tripped: false, sensorOk: true },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+      const postUnlockRes = await postUnlockToggle;
+      assert(
+        postUnlockRes.ok &&
+          useDeviceStore.getState().outlets[0].isOn === true,
+        'Suite 16c: Sockets can be switched ON cleanly again after UNLOCK clears 16A overload'
+      );
+
+      deviceConnectionService.disconnect('Suite 16 hardware cleanup');
+    } finally {
+      setNativeMqttTcpModuleOverride(undefined);
+    }
+
+    // 16d. Demo Mode 16A overload cut-off & unlock verification (`sum(ports) > 16.0A`)
+    await useDeviceStore.getState().setTransportEnvironment('mock');
+    await useDeviceStore.getState().toggleOutlet('outlet-1', true);
+    useDeviceStore.getState().setDemoPortCurrents([5.0, 5.0, 4.0, 3.0]); // 17.0A > 16.0A (each <= 9.0A)
+    const demoOverloadState = useDeviceStore.getState();
+    assert(
+      demoOverloadState.totalAmps === 17.0 &&
+        demoOverloadState.totalOverload === true &&
+        demoOverloadState.outlets.every((o) => o.isOn === false),
+      'Suite 16d: Demo Mode cuts off all 4 sockets when sum of port currents (17.0A) exceeds 16.0A even when each port <= 9.0A'
+    );
+    const demoBlocked = await useDeviceStore
+      .getState()
+      .toggleOutlet('outlet-1', true);
+    assert(
+      !demoBlocked.ok && demoBlocked.errorCode === 'HARDWARE_REJECTED',
+      'Suite 16d: Demo Mode blocks turning sockets ON while 16A overload is active'
+    );
+    await useDeviceStore.getState().unlockTotalOverload();
+    const demoAfterUnlock = await useDeviceStore
+      .getState()
+      .toggleOutlet('outlet-1', true);
+    assert(
+      demoAfterUnlock.ok && useDeviceStore.getState().totalOverload === false,
+      'Suite 16d: Demo Mode unlockTotalOverload() resets overload and restores socket switching'
+    );
+
+    pass('16. 9.0A Per-Port Cap, 16.0A Total Strip Current Aggregation & OVERLOAD_16A Protection');
+  }
+
+  // ==========================================================================
+  // SUITE 17: Single-Source-of-Truth report/status (ports[0..3]) Anti-Ghost-Flicker Regression
+  // ==========================================================================
+  {
+    // Reproduce exact user scenario:
+    // - App slot map has swapped secondary IDs: { '1': GF_ID0, '2': GF_ID2, '3': GF_ID1, '4': GF_ID3 }
+    // - ESP32/Wokwi firmware has:              [GF_ID0, GF_ID1, GF_ID2, GF_ID3]
+    // - All 4 sockets start ON via `v3.2.0-esp32` `report/status` (`ports[0..3]`).
+    // - User taps OFF on `outlet-2` (`RELAY:1:OFF`).
+    // - ESP32 publishes `<GF_ID1>/report/powerState = "OFF"` *before* `report/status` (which maps to `outlet-3` in app!).
+    // - Assert ZERO other sockets (`outlet-1`, `outlet-3`, `outlet-4`) ever flicker or change `isOn`.
+    const GF_ID0 = '64fc00000000000000000c01';
+    const GF_ID1 = '64fc00000000000000000c02';
+    const GF_ID2 = '64fc00000000000000000c03';
+    const GF_ID3 = '64fc00000000000000000c04';
+
+    const gfListeners = new Set<(e: NativeMqttTcpEvent) => void>();
+    const gfPublishes: { topic: string; payload: string }[] = [];
+    let gfConnected = false;
+
+    const gfNative: NativeMqttTcpModuleSpec = {
+      async connect(opts) {
+        gfConnected = true;
+        return {
+          ok: true,
+          returnCode: 0,
+          brokerUrl: opts.brokerUrl,
+          clientId: opts.clientId,
+        };
+      },
+      async subscribe() {
+        return true;
+      },
+      async publish(topic, payload) {
+        gfPublishes.push({ topic, payload });
+        return true;
+      },
+      async ping() {
+        return gfConnected;
+      },
+      async isConnected() {
+        return gfConnected;
+      },
+      async disconnect() {
+        gfConnected = false;
+        return true;
+      },
+    };
+
+    try {
+      setNativeMqttTcpModuleOverride(gfNative, (listener) => {
+        gfListeners.add(listener);
+        return () => {
+          gfListeners.delete(listener);
+        };
+      });
+
+      // Swapped slot 2 <-> slot 3 relative to ESP32 firmware array
+      const mismatchedAppMap = {
+        '1': GF_ID0,
+        '2': GF_ID2,
+        '3': GF_ID1,
+        '4': GF_ID3,
+      };
+      const gfConnRes = await useDeviceStore.getState().connectHardware(
+        {
+          ...buildSmartnestConnectionConfig({
+            deviceId: GF_ID0,
+            smartnestOutletDeviceIds: mismatchedAppMap,
+          }),
+          publishSpacingMs: 0,
+          commandTimeoutMs: 1200,
+        },
+        { username: 'gf_user', passwordOrToken: 'c'.repeat(32) },
+        false
+      );
+      assert(gfConnRes.ok, 'Suite 17: Connected with swapped Smartnest slot map');
+
+      // 1) Legacy fallback check BEFORE any structured `ports` telemetry has ever arrived:
+      assert(
+        deviceConnectionService.hasReceivedStructuredPortsTelemetry() === false &&
+          useDeviceStore.getState().hasStructuredPortsTelemetry === false,
+        'Suite 17: hasStructuredPortsTelemetry starts false before first v3.x report/status'
+      );
+      for (const listener of gfListeners) {
+        listener({
+          type: 'message',
+          topic: `${GF_ID2}/report/powerState`,
+          payload: 'ON',
+          qos: 1,
+          retained: false,
+        });
+      }
+      assert(
+        useDeviceStore
+          .getState()
+          .outlets.find((o) => o.id === 'outlet-2')?.isOn === true,
+        'Suite 17: Legacy v2.x devices that never send structured ports still accept report/powerState fallback'
+      );
+
+      // 2) Activate structured `v3.2.0-esp32` `report/status` (`ports[0..3]`, all 4 sockets ON)
+      for (const listener of gfListeners) {
+        listener({
+          type: 'message',
+          topic: `${GF_ID0}/report/status`,
+          payload: JSON.stringify({
+            online: true,
+            firmwareVersion: 'v3.2.0-esp32',
+            sensorsReady: true,
+            temp: 35.0,
+            voltage: 220,
+            totalA: 3.6,
+            totalW: 792,
+            maxTotalA: 16.0,
+            totalOverload: false,
+            ports: [
+              { i: 0, on: true, a: 0.9, w: 198, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 1, on: true, a: 0.9, w: 198, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 2, on: true, a: 0.9, w: 198, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 3, on: true, a: 0.9, w: 198, maxA: 9.0, tripped: false, sensorOk: true },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+      assert(
+        deviceConnectionService.hasReceivedStructuredPortsTelemetry() === true &&
+          useDeviceStore.getState().hasStructuredPortsTelemetry === true &&
+          useDeviceStore.getState().outlets.every((o) => o.isOn === true),
+        'Suite 17: Structured report/status ports[0..3] activates single-source-of-truth mode with all 4 sockets ON'
+      );
+
+      // Watch EVERY intermediate store transition to catch even a 1-frame ghost flicker!
+      let siblingFlickerDetected = false;
+      const unsubFlickerWatch = useDeviceStore.subscribe((st) => {
+        for (const siblingId of ['outlet-1', 'outlet-3', 'outlet-4']) {
+          const sib = st.outlets.find((o) => o.id === siblingId);
+          if (!sib || sib.isOn !== true) {
+            siblingFlickerDetected = true;
+          }
+        }
+      });
+
+      gfPublishes.length = 0;
+      const toggleOffCh2Promise = useDeviceStore
+        .getState()
+        .toggleOutlet('outlet-2', false);
+
+      // Optimistic flip turns ONLY `outlet-2` OFF
+      assert(
+        useDeviceStore
+          .getState()
+          .outlets.find((o) => o.id === 'outlet-2')?.isOn === false &&
+          !siblingFlickerDetected,
+        'Suite 17: Tapping OFF on outlet-2 flips ONLY outlet-2 optimistically'
+      );
+
+      await new Promise((r) => setTimeout(r, 25));
+
+      // ESP32 sends out-of-order `<GF_ID1>/report/powerState = "OFF"` BEFORE `report/status`
+      // (GF_ID1 is bound to `outlet-3` in the app's swapped slot map!)
+      for (const listener of gfListeners) {
+        listener({
+          type: 'message',
+          topic: `${GF_ID1}/report/powerState`,
+          payload: 'OFF',
+          qos: 1,
+          retained: false,
+        });
+      }
+
+      assert(
+        siblingFlickerDetected === false &&
+          useDeviceStore
+            .getState()
+            .outlets.find((o) => o.id === 'outlet-3')?.isOn === true &&
+          useDeviceStore
+            .getState()
+            .outlets.find((o) => o.id === 'outlet-1')?.isOn === true &&
+          useDeviceStore
+            .getState()
+            .outlets.find((o) => o.id === 'outlet-4')?.isOn === true,
+        'Suite 17: Out-of-order <deviceId>/report/powerState=OFF for a mismatched slot causes ZERO ghost flicker on outlet-3 or any other socket'
+      );
+
+      // Now authoritative `report/status` (`ports[1].on = false`) arrives from ESP32
+      for (const listener of gfListeners) {
+        listener({
+          type: 'message',
+          topic: `${GF_ID0}/report/status`,
+          payload: JSON.stringify({
+            online: true,
+            firmwareVersion: 'v3.2.0-esp32',
+            sensorsReady: true,
+            temp: 35.1,
+            voltage: 220,
+            totalA: 2.7,
+            totalW: 594,
+            maxTotalA: 16.0,
+            totalOverload: false,
+            ports: [
+              { i: 0, on: true, a: 0.9, w: 198, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 1, on: false, a: 0.0, w: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 2, on: true, a: 0.9, w: 198, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 3, on: true, a: 0.9, w: 198, maxA: 9.0, tripped: false, sensorOk: true },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+
+      const toggleOffCh2Res = await toggleOffCh2Promise;
+      unsubFlickerWatch();
+
+      const finalOutlets = useDeviceStore.getState().outlets;
+      assert(
+        toggleOffCh2Res.ok &&
+          siblingFlickerDetected === false &&
+          finalOutlets.find((o) => o.id === 'outlet-1')?.isOn === true &&
+          finalOutlets.find((o) => o.id === 'outlet-2')?.isOn === false &&
+          finalOutlets.find((o) => o.id === 'outlet-3')?.isOn === true &&
+          finalOutlets.find((o) => o.id === 'outlet-4')?.isOn === true &&
+          gfPublishes.some(
+            (p) => p.topic === `${GF_ID0}/directive/status` && p.payload === 'RELAY:1:OFF'
+          ),
+        'Suite 17: Authoritative report/status ports[1].on=false settles outlet-2 OFF with zero sibling flicker throughout the entire lifecycle'
+      );
+
+      deviceConnectionService.disconnect('Suite 17 cleanup');
+    } finally {
+      setNativeMqttTcpModuleOverride(undefined);
+    }
+
+    pass('17. Single-Source-of-Truth report/status (ports[0..3]) Anti-Ghost-Flicker Regression');
   }
 
   console.log(`\nALL ${results.length} QA VERIFICATION SUITES PASSED.`);

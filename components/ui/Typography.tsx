@@ -9,6 +9,10 @@ import {
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
 import type { TypographyVariant } from '../../theme/typography';
+import {
+  containsArabicText,
+  localizeDisplayText,
+} from '../../utils/localizeDisplayText';
 
 export type TextTone =
   | 'primary'
@@ -38,6 +42,18 @@ const ANDROID_WEIGHT_FONT_MAP: Record<string, string> = {
   bold: 'IBMPlexSansArabic_700Bold',
 };
 
+function sanitizeEnglishChildren(node: React.ReactNode): React.ReactNode {
+  if (typeof node === 'string') {
+    return containsArabicText(node)
+      ? localizeDisplayText(node, { lang: 'en' })
+      : node;
+  }
+  if (Array.isArray(node)) {
+    return node.map((item) => sanitizeEnglishChildren(item));
+  }
+  return node;
+}
+
 export function Typography({
   variant = 'body',
   tone = 'primary',
@@ -55,6 +71,7 @@ export function Typography({
 }: TypographyProps) {
   const theme = useTheme();
   const { isRTL, textAlign, writingDirection } = useTranslation();
+  const safeChildren = isRTL ? children : sanitizeEnglishChildren(children);
 
   const resolvedColor =
     color ??

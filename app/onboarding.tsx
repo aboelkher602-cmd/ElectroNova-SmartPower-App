@@ -108,8 +108,8 @@ export default function OnboardingScreen() {
   ];
 
   const languageOptions: { value: AppLanguage; label: string }[] = [
-    { value: 'ar', label: 'العربية' },
-    { value: 'en', label: 'English' },
+    { value: 'ar', label: t('settings:settings.arabicOption') },
+    { value: 'en', label: t('settings:settings.englishOption') },
   ];
 
   const NextArrowIcon = isRTL ? ArrowLeft : ArrowRight;
@@ -142,7 +142,7 @@ export default function OnboardingScreen() {
             >
               <Globe size={13} color={theme.colors.electricBlue} />
               <Typography variant="mono" tone="primary" style={{ fontSize: 11 }}>
-                {language === 'ar' ? 'EN' : 'عربي'}
+                {language === 'ar' ? 'EN' : 'AR'}
               </Typography>
             </Pressable>
 

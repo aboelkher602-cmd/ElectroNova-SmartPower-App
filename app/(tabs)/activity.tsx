@@ -472,7 +472,9 @@ export default function ActivityScreen() {
               numberOfLines={1}
               style={styles.shrinkText}
             >
-              {'حد الحماية: \u206610A\u2069 لكل مقبس · \u206665°C\u2069'}
+              {isRTL
+                ? 'حد الحماية: \u20669A\u2069 لكل مقبس · \u206616A\u2069 كلي · \u206665°C\u2069'
+                : 'Protection: \u20669A\u2069/Port · \u206616A\u2069 Total · \u206665°C\u2069'}
             </Typography>
           </View>
 

@@ -30,7 +30,14 @@
     "cutPower": "Turn Off",
     "goOnline": "Reconnect Now",
     "delete": "Delete",
-    "reset": "Reset"
+    "reset": "Reset",
+    "copy": "Copy",
+    "copied": "Copied",
+    "copyDiag": "Copy Diagnostics",
+    "copiedDiag": "Copied ✓",
+    "unlockPort": "Unlock",
+    "saveLimit": "Save Limit",
+    "savedLimitCheck": "Limit Saved ✓"
   },
   "status": {
     "online": "Device ready & connected",
@@ -119,7 +126,9 @@
     "durationMinutes": "{{count}}m",
     "durationHours": "{{count}}h",
     "durationTwoHours": "2h",
-    "durationHoursMinutes": "{{hours}}h {{minutes}}m"
+    "durationHoursMinutes": "{{hours}}h {{minutes}}m",
+    "am": "AM",
+    "pm": "PM"
   },
   "channel": {
     "code": "CH 0{{number}}",
@@ -127,6 +136,7 @@
   },
   "defaults": {
     "deviceName": "Studio Desk Strip",
+    "livingRoomStrip": "Living Room Strip",
     "roomName": "Workspace",
     "displayName": "Primary Account",
     "homeName": "My Smart Home",
@@ -205,7 +215,9 @@
     "smartnestSlotBindPrompt": "Outlet {{channel}} has no Smartnest Device ID bound — please bind or configure it in Settings first.",
     "smartnestSlotUnboundBadge": "Unbound",
     "smartnestBindDialogTitle": "Bind Smartnest Device ID",
-    "smartnestBindDialogCta": "Configure IDs"
+    "smartnestBindDialogCta": "Configure IDs",
+    "stripCurrentlyOffline": "Power strip is currently offline",
+    "stripCurrentlyOfflineSentence": "Power strip is currently offline."
   },
   "notices": {
     "demoModeActiveTitle": "Demo Mode Active",
@@ -242,15 +254,58 @@
     "identitySavedMsg": "Updated your power strip name and room.",
     "credsClearedTitle": "Saved Login Cleared",
     "credsClearedMsg": "Removed saved connection credentials from this device.",
-    "languageChangedTitle": "تم تفعيل اللغة العربية",
+    "languageChangedTitle": "Language Switched to Arabic",
     "languageChangedEnTitle": "Language Switched to English",
     "rtlAppliedMsg": "Right-to-Left layout is now active.",
     "ltrAppliedMsg": "Left-to-Right layout is now active.",
     "safetyOverheatTitle": "Safety Alert: Strip Overheating (OVERHEAT)",
     "safetyOverheatMsg": "High internal strip temperature detected ({{temp}}°C). Check ventilation and connected loads.",
-    "safetyOvercurrentTitle": "Circuit Automatically Disconnected — Current Exceeded 10A Safe Limit",
+    "safetyOvercurrentTitle": "Circuit Automatically Disconnected — Current Exceeded 9A Safe Limit",
     "safetyOvercurrentMsg": "Overcurrent detected ({{amps}}A · {{watts}}W). Disconnect heavy loads before turning outlets back on.",
     "safetyOverloadTitle": "Safety Alert: Electrical Overload (OVERLOAD)",
-    "safetyOverloadMsg": "High electrical load detected ({{watts}}W · {{amps}}A). Disconnect heavy appliances immediately."
+    "safetyOverloadMsg": "High electrical load detected ({{watts}}W · {{amps}}A). Disconnect heavy appliances immediately.",
+    "limitsSendFailedTitle": "Couldn't Send Current Limits",
+    "limitsSavedLocallyMsg": "Limit saved locally and will sync once connected.",
+    "limitsUpdatedTitle": "Per-Socket Current Limits Updated",
+    "limitsUpdatedMsg": "Active limits: {{limits}}",
+    "unlockPortFailedTitle": "Couldn't Send Socket Unlock Command",
+    "portUnlockedTitle": "Unlocked Socket {{number}}",
+    "portUnlockedMsg": "You can safely switch the socket back on after checking the connected load.",
+    "unlockAllFailedTitle": "Couldn't Send Master Unlock Command",
+    "allPortsTrippedTitle": "Sockets Locked for Overcurrent Protection",
+    "allPortsTrippedMsg": "Please unlock the tripped socket first after checking the electrical load."
+  },
+  "errorPresenter": {
+    "protectionTitle": "Electrical Protection Alert",
+    "sensorTitle": "Current Sensor Notice",
+    "provisionTitle": "Strip Provisioning Issue",
+    "wifiTitle": "Wi-Fi Connection Issue",
+    "syncTitle": "Cloud Sync Issue",
+    "protectionFallbackMsg": "Automatic strip protection was activated to safeguard connected appliances.",
+    "sensorFallbackMsg": "Waiting for sensors to initialize or verifying current sensor health.",
+    "provisionFallbackMsg": "Couldn't send setup details to the strip. Make sure you are connected to the strip Wi-Fi and try again.",
+    "wifiFallbackMsg": "Couldn't connect to your home Wi-Fi. Check the network name and password.",
+    "syncFallbackMsg": "Unable to reach the cloud right now. Check your internet connection and try again.",
+    "mqttTimeoutMsg": "Timed out waiting for a response from the power strip. Check its internet connection and try again."
+  },
+  "wifiReconnect": {
+    "reconnectingAuto": "Automatically reconnecting to your home Wi-Fi...",
+    "policyBlockedPanelMsg": "System policy blocked silent Wi-Fi switching — tap below to open the quick Wi-Fi panel.",
+    "timeout15sPanelMsg": "Phone internet didn't reconnect automatically within 15 seconds. Tap to open the Wi-Fi panel.",
+    "internetRestoredVerifyingMsg": "Internet restored — connecting to Smartnest cloud and verifying your power strip...",
+    "verifyingSmartnestMsg": "Verifying power strip connection via Smartnest..."
+  },
+  "pairing": {
+    "autoReconnectTimeout15s": "Couldn't automatically reconnect to your home Wi-Fi within 15 seconds. Tap the button below to open the quick Wi-Fi panel.",
+    "androidSilentSwitchBlocked": "Android prevented silent switching to \"{{ssid}}\". The network name was copied automatically — open the quick Wi-Fi panel and select your network.",
+    "openQuickWifiPanelBtn": "Open Quick Wi-Fi Panel (SSID Copied)",
+    "continueToStep4Btn": "Continue to Step 4 After Joining Wi-Fi",
+    "reconnectingHomeWifi": "Reconnecting to your home Wi-Fi...",
+    "smartnestAutoVerified": "Automatically verified live power strip connection via Smartnest MQTT"
+  },
+  "errorBoundary": {
+    "unexpectedTitle": "Unexpected Error",
+    "unexpectedMessage": "Automatic crash protection kept the app running safely. Please try again.",
+    "tryAgainBtn": "Try Again"
   }
 }

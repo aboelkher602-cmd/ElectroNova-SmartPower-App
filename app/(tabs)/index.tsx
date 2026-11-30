@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Cpu,
   Flame,
+  Gauge,
   Link2,
   Sliders,
   Wifi,
@@ -35,7 +36,13 @@ import { useHaptics } from '../../hooks/useHaptics';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
 import {
+  computeStripTotals,
+  MAX_TOTAL_STRIP_AMPS,
+  resolveTotalStripLoadStatus,
+} from '../../services/dailyEnergyService';
+import {
   formatOvercurrentTripWarning,
+  formatTotalOverloadWarning,
   THERMAL_CUTOUT_WARNING_AR,
   useDeviceStore,
 } from '../../store/useDeviceStore';
@@ -85,6 +92,8 @@ export default function ControlDashboardScreen() {
     telemetry,
     temperatureC,
     voltage,
+    maxTotalAmps,
+    totalOverload,
     ports,
     sensorsReady,
     sensorFault,
@@ -99,6 +108,7 @@ export default function ControlDashboardScreen() {
     executeSync,
     executeSetPortLimit,
     executeUnlockPort,
+    executeUnlockAll,
     clearMasterError,
     clearOutletError,
   } = controller;
@@ -158,6 +168,11 @@ export default function ControlDashboardScreen() {
     safeNavigate(router, '/(tabs)/activity');
   }, [router]);
 
+  const handleOpenTotalCurrent = useCallback(() => {
+    void haptics.triggerSelection();
+    safeNavigate(router, '/total-current');
+  }, [haptics, router]);
+
   const handleOpenPairing = useCallback(() => {
     safeTriggerAction('modal:pairing', () => {
       void haptics.triggerSelection();
@@ -209,6 +224,28 @@ export default function ControlDashboardScreen() {
         : null;
 
   const trippedPorts = ports.filter((p) => p.tripped);
+  const stripTotals = computeStripTotals(ports, {
+    reportedTotalA: telemetry.totalA > 0 ? telemetry.totalA : undefined,
+    reportedTotalW: telemetry.totalW > 0 ? telemetry.totalW : undefined,
+    reportedTotalKwh: telemetry.totalKwh > 0 ? telemetry.totalKwh : undefined,
+    reportedMaxTotalA: maxTotalAmps || MAX_TOTAL_STRIP_AMPS,
+    reportedTotalOverload: totalOverload || telemetry.totalOverload,
+    lastTrip: telemetry.lastTrip,
+    voltage: displayVoltage,
+  });
+  const isTotalOverloadLocked = totalOverload || stripTotals.totalOverload;
+  const totalLoadStatus = resolveTotalStripLoadStatus(
+    stripTotals.totalA,
+    stripTotals.maxTotalA,
+    isTotalOverloadLocked
+  );
+  const totalLoadBg =
+    totalLoadStatus.tone === 'red'
+      ? 'rgba(239, 68, 68, 0.16)'
+      : totalLoadStatus.tone === 'amber'
+        ? 'rgba(245, 158, 11, 0.16)'
+        : 'rgba(16, 185, 129, 0.16)';
+
   const isThermalLocked =
     thermalCut ||
     thermalCooldownSec > 0 ||
@@ -216,7 +253,9 @@ export default function ControlDashboardScreen() {
       ((rawTempC !== null && rawTempC > 65.0) ||
         (safetyAlert === 'OVERHEAT' && (rawTempC === null || rawTempC > 65.0))));
   const isOutletToggleLocked =
-    masterCommandStatus === 'pending' || isThermalLocked;
+    masterCommandStatus === 'pending' ||
+    isThermalLocked ||
+    isTotalOverloadLocked;
 
   const isTempCutout =
     isThermalLocked || (displayTempC !== null && displayTempC > 65.0);
@@ -358,6 +397,19 @@ export default function ControlDashboardScreen() {
           }
           style={styles.banner}
         />
+      ) : isTotalOverloadLocked ? (
+        <StatusBanner
+          tone="error"
+          title={t('dashboard:totalCurrent.overloadBannerTitle', {
+            maxAmps: stripTotals.maxTotalA.toFixed(0),
+          })}
+          message={formatTotalOverloadWarning(stripTotals.maxTotalA)}
+          actionLabel={t('dashboard:totalCurrent.unlockAllBtn')}
+          onAction={() => {
+            void executeUnlockAll();
+          }}
+          style={styles.banner}
+        />
       ) : trippedPorts.length > 0 ? (
         <StatusBanner
           tone="error"
@@ -431,10 +483,98 @@ export default function ControlDashboardScreen() {
         connectivity={connectivity}
         status={masterCommandStatus}
         error={masterError}
-        disabled={isThermalLocked}
+        disabled={isThermalLocked || isTotalOverloadLocked}
         onPressToggle={handleMasterToggleRequest}
         onDismissError={clearMasterError}
       />
+
+      {/* Compact Live Total Strip Current Entry Card -> /total-current */}
+      <Pressable
+        onPress={handleOpenTotalCurrent}
+        unstable_pressDelay={0}
+        accessibilityRole="button"
+        accessibilityLabel={t('dashboard:totalCurrent.homeCardTitle')}
+        style={({ pressed }) => [
+          styles.totalCurrentEntryWrap,
+          { opacity: pressed ? 0.84 : 1 },
+        ]}
+      >
+        <Surface
+          variant="default"
+          padding="sm"
+          radius="lg"
+          style={[
+            styles.totalCurrentCard,
+            {
+              backgroundColor: theme.colors.surface,
+              borderColor: isTotalOverloadLocked
+                ? 'rgba(239, 68, 68, 0.5)'
+                : theme.colors.borderDefault,
+            },
+          ]}
+        >
+          <View style={[styles.totalCurrentTopRow, { flexDirection: rowDirection }]}>
+            <View style={[styles.totalCurrentTitleGroup, { flexDirection: rowDirection }]}>
+              <View style={[styles.thermalIconCircle, { backgroundColor: totalLoadBg }]}>
+                <Gauge size={15} color={totalLoadStatus.color} strokeWidth={1.85} />
+              </View>
+              <View style={[styles.thermalTitleCol, { alignItems: alignStart }]}>
+                <Typography variant="subheadline" numberOfLines={1} style={styles.fullWidth}>
+                  {t('dashboard:totalCurrent.homeCardTitle')}
+                </Typography>
+                <Typography
+                  variant="caption"
+                  color={isTotalOverloadLocked ? '#EF4444' : theme.colors.textSecondary}
+                  numberOfLines={1}
+                >
+                  {isTotalOverloadLocked
+                    ? t('dashboard:totalCurrent.homeCardTrippedSub')
+                    : t('dashboard:totalCurrent.homeCardSub')}
+                </Typography>
+              </View>
+            </View>
+
+            <View style={[styles.thermalReadoutGroup, { flexDirection: rowDirection }]}>
+              <Typography
+                variant="mono"
+                color={
+                  isTotalOverloadLocked
+                    ? theme.colors.statusError
+                    : theme.colors.textPrimary
+                }
+                allowFontScaling={false}
+                style={styles.tabularTempText}
+              >
+                {`\u2066${stripTotals.totalA.toFixed(1)}A / ${stripTotals.maxTotalA.toFixed(0)}A\u2069`}
+              </Typography>
+              <ChevronIcon size={16} color={theme.colors.textTertiary} />
+            </View>
+          </View>
+
+          <View
+            style={[
+              styles.thermalProgressTrack,
+              {
+                backgroundColor: theme.isDark
+                  ? 'rgba(255, 255, 255, 0.07)'
+                  : theme.colors.surfaceRecessed,
+              },
+            ]}
+          >
+            {totalLoadStatus.percentage > 0 ? (
+              <View
+                style={[
+                  styles.thermalProgressFill,
+                  {
+                    width: `${totalLoadStatus.percentage}%`,
+                    backgroundColor: totalLoadStatus.color,
+                  },
+                ]}
+              />
+            ) : null}
+          </View>
+        </Surface>
+      </Pressable>
 
       {/* 2. Realistic 2x2 Tactile Socket Grid with 3D Appliance Showcases */}
       {isSyncing ? (
@@ -700,8 +840,16 @@ export default function ControlDashboardScreen() {
         <BottomSheet
           visible={quickLimitsOpen}
           onClose={() => setQuickLimitsOpen(false)}
-          title={`ضبط حدود حماية التيار (1–${visibleSocketCount})`}
-          subtitle="يفصل كل مقبس بشكل مستقل عند تجاوز الحد المحدد (\u20660.5A – 10.0A\u2069)"
+          title={
+            isRTL
+              ? `ضبط حدود حماية التيار (1–${visibleSocketCount})`
+              : `Per-Socket Current Limits (1–${visibleSocketCount})`
+          }
+          subtitle={
+            isRTL
+              ? 'يفصل كل مقبس بشكل مستقل عند تجاوز الحد المحدد (\u20660.5A – 9.0A\u2069)'
+              : 'Independently cuts off each socket if current exceeds its limit (\u20660.5A – 9.0A\u2069)'
+          }
         >
           <View style={styles.quickLimitsStack}>
             {visiblePorts.map((port) => {
@@ -754,7 +902,7 @@ export default function ControlDashboardScreen() {
                       { flexDirection: rowDirection },
                     ]}
                   >
-                    {[2.0, 3.0, 5.0, 7.5, 10.0].map((preset) => {
+                    {[2.0, 3.0, 5.0, 7.5, 9.0].map((preset) => {
                       const isSelected = Math.abs(port.maxA - preset) < 0.08;
                       return (
                         <Pressable
@@ -978,6 +1126,26 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 10,
     marginBottom: 12,
+  },
+  totalCurrentEntryWrap: {
+    width: '100%',
+    marginBottom: 12,
+  },
+  totalCurrentCard: {
+    borderWidth: 1,
+    gap: 8,
+  },
+  totalCurrentTopRow: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  totalCurrentTitleGroup: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: 'center',
+    gap: 10,
   },
   thermalSafetyCard: {
     borderWidth: 1,

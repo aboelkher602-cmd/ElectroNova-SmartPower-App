@@ -12,6 +12,7 @@ import { useTranslation } from '../../i18n';
 import { usePreferencesStore } from '../../store/usePreferencesStore';
 import type { DeveloperDiagnosticInfo } from '../../types';
 import { copyTextToClipboard } from '../../utils/errorPresenter';
+import { localizeDisplayText } from '../../utils/localizeDisplayText';
 import { Typography } from './Typography';
 
 export type BannerTone = 'info' | 'warning' | 'error' | 'offline';
@@ -36,9 +37,17 @@ export function StatusBanner({
   style,
 }: StatusBannerProps) {
   const theme = useTheme();
-  const { rowDirection } = useTranslation();
+  const { t, language, rowDirection } = useTranslation();
   const developerMode = usePreferencesStore((s) => s.developerMode);
   const [copied, setCopied] = useState(false);
+  const safeTitle = localizeDisplayText(title, { lang: language, kind: 'error' });
+  const safeMessage = localizeDisplayText(message, {
+    lang: language,
+    kind: 'error',
+  });
+  const safeActionLabel = actionLabel
+    ? localizeDisplayText(actionLabel, { lang: language })
+    : undefined;
 
   const config = {
     info: {
@@ -88,13 +97,13 @@ export function StatusBanner({
         </View>
         <View style={styles.textCol}>
           <Typography variant="bodyMedium" color={config.color}>
-            {title}
+            {safeTitle}
           </Typography>
           <Typography variant="caption" tone="secondary" style={styles.message}>
-            {message}
+            {safeMessage}
           </Typography>
         </View>
-        {actionLabel && onAction ? (
+        {safeActionLabel && onAction ? (
           <Pressable
             onPress={onAction}
             hitSlop={8}
@@ -107,7 +116,7 @@ export function StatusBanner({
             ]}
           >
             <Typography variant="mono" color={config.color} align="center">
-              {actionLabel}
+              {safeActionLabel}
             </Typography>
           </Pressable>
         ) : null}
@@ -145,7 +154,7 @@ export function StatusBanner({
             >
               <Copy size={11} color={theme.colors.accent} />
               <Typography variant="caption" tone="accent">
-                {copied ? 'تم النسخ ✓' : 'نسخ التشخيص'}
+                {t(copied ? 'common:actions.copiedDiag' : 'common:actions.copyDiag')}
               </Typography>
             </Pressable>
           </View>

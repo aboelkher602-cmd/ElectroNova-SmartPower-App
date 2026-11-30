@@ -1,11 +1,13 @@
 import { useEffect } from 'react';
 import { AppState, type AppStateStatus } from 'react-native';
+import { translate } from '../i18n';
 import { useActivityStore } from '../store/useActivityStore';
 import { useAutomationStore } from '../store/useAutomationStore';
 import { useDeviceStore } from '../store/useDeviceStore';
 import { usePreferencesStore } from '../store/usePreferencesStore';
 import type { AutomationRule, Weekday } from '../types';
 import { formatTime12Hour, getOutletDisplayName } from '../utils/format';
+import { localizeDisplayText } from '../utils/localizeDisplayText';
 
 export const SCHEDULER_POLL_INTERVAL_MS = 5000;
 
@@ -52,7 +54,7 @@ export function isRuleScheduledForWeekday(
   rule: AutomationRule,
   weekday: Weekday
 ): boolean {
-  // Empty `days` represents a one-time ("مرة واحدة") routine — eligible today
+  // Empty `days` represents a one-time routine — eligible today
   if (!Array.isArray(rule.days) || rule.days.length === 0) {
     return true;
   }
@@ -169,7 +171,6 @@ export async function runDueAutomations(
   pruneLastTriggeredMap(lastTriggeredMap);
 
   const lang = usePreferencesStore.getState().language;
-  const isAr = lang === 'ar';
 
   for (const trigger of dueTriggers) {
     const { rule, targetState, phase } = trigger;
@@ -186,25 +187,34 @@ export async function runDueAutomations(
           overrideProtected: false,
         });
 
+        const localizedRuleName = localizeDisplayText(rule.name, {
+          lang,
+          kind: 'routine',
+        });
+
         useActivityStore.getState().recordEvent({
           source: activitySource,
           type: targetState ? 'master_on' : 'master_off',
           outcome: res.ok ? 'success' : 'failure',
-          title: isAr
-            ? `روتين تلقائي · ${rule.name}`
-            : `Auto Routine · ${rule.name}`,
+          title: translate(
+            'dashboard:automation.autoRoutineTitle',
+            { name: localizedRuleName },
+            lang
+          ),
           description: res.ok
-            ? isAr
-              ? targetState
-                ? `تم تشغيل المشترك بالكامل تلقائياً الساعة ${formattedTime}`
-                : `تم إيقاف المقابس غير المحمية تلقائياً الساعة ${formattedTime}`
-              : targetState
-                ? `Automatically powered on all outlets at ${formattedTime}`
-                : `Automatically turned off unprotected outlets at ${formattedTime}`
+            ? translate(
+                targetState
+                  ? 'dashboard:automation.autoMasterOnDesc'
+                  : 'dashboard:automation.autoMasterOffDesc',
+                { time: formattedTime },
+                lang
+              )
             : (res.errorMessage ??
-              (isAr
-                ? `تعذر تنفيذ الروتين التلقائي الساعة ${formattedTime}`
-                : `Failed to execute scheduled routine at ${formattedTime}`)),
+              translate(
+                'dashboard:automation.autoMasterFailedDesc',
+                { time: formattedTime },
+                lang
+              )),
         });
       } else if (rule.targetOutletId) {
         const targetOutlet = deviceState.outlets.find(
@@ -212,9 +222,11 @@ export async function runDueAutomations(
         );
         const outletDisplayName = targetOutlet
           ? getOutletDisplayName(targetOutlet, lang)
-          : isAr
-            ? 'المقبس'
-            : 'Outlet';
+          : translate('dashboard:automation.autoOutletFallbackName', undefined, lang);
+        const localizedRuleName = localizeDisplayText(rule.name, {
+          lang,
+          kind: 'routine',
+        });
 
         const res = await deviceState.toggleOutlet(
           rule.targetOutletId,
@@ -225,27 +237,31 @@ export async function runDueAutomations(
           source: activitySource,
           type: targetState ? 'outlet_on' : 'outlet_off',
           outcome: res.ok ? 'success' : 'failure',
-          title: isAr
-            ? `روتين تلقائي · ${rule.name}`
-            : `Auto Routine · ${rule.name}`,
+          title: translate(
+            'dashboard:automation.autoRoutineTitle',
+            { name: localizedRuleName },
+            lang
+          ),
           description: res.ok
-            ? isAr
-              ? targetState
-                ? `تم تشغيل ${outletDisplayName} تلقائياً الساعة ${formattedTime}`
-                : `تم إيقاف ${outletDisplayName} تلقائياً الساعة ${formattedTime}`
-              : targetState
-                ? `Automatically turned on ${outletDisplayName} at ${formattedTime}`
-                : `Automatically turned off ${outletDisplayName} at ${formattedTime}`
+            ? translate(
+                targetState
+                  ? 'dashboard:automation.autoOutletOnDesc'
+                  : 'dashboard:automation.autoOutletOffDesc',
+                { name: outletDisplayName, time: formattedTime },
+                lang
+              )
             : (res.errorMessage ??
-              (isAr
-                ? `تعذر تنفيذ الروتين على ${outletDisplayName}`
-                : `Failed to execute routine on ${outletDisplayName}`)),
+              translate(
+                'dashboard:automation.autoOutletFailedDesc',
+                { name: outletDisplayName },
+                lang
+              )),
           outletId: targetOutlet?.id ?? rule.targetOutletId,
           channelNumber: targetOutlet?.channelNumber,
         });
       }
 
-      // Automatically disable one-time ("مرة واحدة") routines once finished
+      // Automatically disable one-time routines once finished
       const isOneTime = !Array.isArray(rule.days) || rule.days.length === 0;
       const shouldDisableOneTime =
         isOneTime &&

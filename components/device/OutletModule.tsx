@@ -4,7 +4,7 @@ import {
   Power,
   Shield,
 } from 'lucide-react-native';
-import React, { memo, useRef } from 'react';
+import React, { memo, useEffect, useRef } from 'react';
 import {
   Platform,
   Pressable,
@@ -23,6 +23,8 @@ import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
 import {
   calculatePortPowerWatts,
+  clampPortLimitAmps,
+  DEFAULT_PORT_LIMIT_AMPS,
   resolvePortLoadBarStatus,
 } from '../../services/dailyEnergyService';
 import type { ConnectivityState, Outlet, PortTelemetry } from '../../types';
@@ -76,6 +78,12 @@ export const OutletModule = memo(function OutletModule({
   const actuatorScale = useSharedValue(1);
   const lastOpenTapAtRef = useRef(0);
 
+  // Strictly scope press/spring/tap-debounce state per `outlet.id` so sibling cards can never share transient state
+  useEffect(() => {
+    actuatorScale.value = 1;
+    lastOpenTapAtRef.current = 0;
+  }, [outlet.id, actuatorScale]);
+
   const handleOpenTile = () => {
     const now = Date.now();
     if (now - lastOpenTapAtRef.current < 550) return;
@@ -103,7 +111,9 @@ export const OutletModule = memo(function OutletModule({
     Boolean(portTelemetry) && sensorsReady && !hasPortSensorFault;
   const isOffline = connectivity === 'offline' && !canShowLivePortMetrics;
   const portAmps = portTelemetry?.a ?? 0;
-  const portMaxAmps = portTelemetry?.maxA ?? 10.0;
+  const portMaxAmps = clampPortLimitAmps(
+    portTelemetry?.maxA ?? DEFAULT_PORT_LIMIT_AMPS
+  );
   const portWatts = portTelemetry
     ? calculatePortPowerWatts(portAmps, voltage, portTelemetry.w)
     : 0;
@@ -125,7 +135,7 @@ export const OutletModule = memo(function OutletModule({
   const limitDisplay = Number.isInteger(portMaxAmps)
     ? `${portMaxAmps}A`
     : `${portMaxAmps.toFixed(1)}A`;
-  const backlightGradId = `iconBacklight_${outlet.channelNumber}_${theme.accentId}`;
+  const backlightGradId = `iconBacklight_${outlet.id}_${theme.accentId}`;
 
   // Empty Socket Tile (Ports 02–04 when unassigned):
   // Adapts cleanly across Dark (#11151E) and Light (#FFFFFF) presets with zero green/teal cast.
@@ -296,7 +306,7 @@ export const OutletModule = memo(function OutletModule({
               size={62}
               isOn={isEnergized}
               accentColor={glowStopColor}
-              instanceId={`tile3d_${outlet.channelNumber}_${theme.accentId}`}
+              instanceId={`tile3d_${outlet.id}_${theme.accentId}`}
             />
           </View>
         </View>
@@ -436,7 +446,7 @@ export const OutletModule = memo(function OutletModule({
             style={styles.portStateText}
           >
             {isTripped
-              ? 'مفصول'
+              ? t('dashboard:outletCard.trippedShort')
               : isSlotUnbound
                 ? t('common:errors.smartnestSlotUnboundBadge')
                 : outlet.isOn
@@ -482,7 +492,9 @@ export const OutletModule = memo(function OutletModule({
               numberOfLines={1}
               style={styles.trippedBadgeText}
             >
-              {`تم الفصل (\u2066> ${limitDisplay}\u2069)`}
+              {t('dashboard:outletCard.trippedOverLimit', {
+                limit: `\u2066${limitDisplay}\u2069`,
+              })}
             </Typography>
             {onUnlockPort && portTelemetry ? (
               <Pressable
@@ -500,7 +512,7 @@ export const OutletModule = memo(function OutletModule({
                   allowFontScaling={false}
                   style={styles.unlockLinkText}
                 >
-                  فك القفل
+                  {t('common:actions.unlockPort')}
                 </Typography>
               </Pressable>
             ) : null}
@@ -527,7 +539,7 @@ export const OutletModule = memo(function OutletModule({
               {canShowLivePortMetrics
                 ? `\u2066${portAmps.toFixed(1)}A · ${portWatts}W\u2069`
                 : hasPortSensorFault
-                  ? 'عطل حساس'
+                  ? t('dashboard:outletCard.sensorFaultShort')
                   : '\u2066-- A · -- W\u2069'}
             </Typography>
 
@@ -540,7 +552,9 @@ export const OutletModule = memo(function OutletModule({
             >
               {canShowLivePortMetrics
                 ? `\u2066${portKwh.toFixed(2)} kWh\u2069`
-                : `حد \u2066${limitDisplay}\u2069`}
+                : t('dashboard:outletCard.portLimitShort', {
+                    limit: `\u2066${limitDisplay}\u2069`,
+                  })}
             </Typography>
           </View>
 
@@ -575,13 +589,32 @@ export const OutletModule = memo(function OutletModule({
                 allowFontScaling={false}
                 style={styles.limitMicroLabel}
               >
-                {`حد \u2066${limitDisplay}\u2069`}
+                {t('dashboard:outletCard.portLimitShort', {
+                  limit: `\u2066${limitDisplay}\u2069`,
+                })}
               </Typography>
             ) : null}
           </View>
         </View>
       )}
     </Pressable>
+  );
+}, function areOutletModulePropsEqual(prev, next) {
+  return (
+    prev.outlet === next.outlet &&
+    prev.connectivity === next.connectivity &&
+    prev.locked === next.locked &&
+    prev.isSlotUnbound === next.isSlotUnbound &&
+    prev.portTelemetry === next.portTelemetry &&
+    prev.sensorsReady === next.sensorsReady &&
+    prev.sensorFault === next.sensorFault &&
+    prev.voltage === next.voltage &&
+    prev.onToggle === next.onToggle &&
+    prev.onOpenDetails === next.onOpenDetails &&
+    prev.onConfigure === next.onConfigure &&
+    prev.onBindSlot === next.onBindSlot &&
+    prev.onDismissError === next.onDismissError &&
+    prev.onUnlockPort === next.onUnlockPort
   );
 });
 

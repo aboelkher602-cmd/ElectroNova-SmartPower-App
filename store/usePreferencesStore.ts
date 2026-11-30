@@ -1,6 +1,7 @@
 import { I18nManager, Platform } from 'react-native';
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import { translate } from '../i18n';
 import { persistentStorage } from '../services/storage';
 import type {
   AccentColorId,
@@ -96,8 +97,8 @@ const INITIAL_PREFERENCES = {
     confirmProtectedOverride: true,
   },
   profile: {
-    displayName: 'حساب رئيسي',
-    homeName: 'منزلي الذكي',
+    displayName: translate('common:defaults.displayName', undefined, 'ar'),
+    homeName: translate('common:defaults.homeName', undefined, 'ar'),
   },
   profileAvatar: 'smart-home' as ProfileAvatarId,
   dismissedReleaseVersion: null as string | null,

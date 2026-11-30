@@ -25,15 +25,21 @@ import {
   accumulatePortDailyEnergySync,
   calculatePortPowerWatts,
   clampPortLimitAmps,
+  computeStripTotals,
   createInitialPortsTelemetry,
   DEFAULT_LINE_VOLTAGE,
   DEFAULT_PORT_LIMIT_AMPS,
   loadDailyEnergyRecord,
   loadPersistedPortLimits,
+  MAX_PORT_LIMIT_AMPS,
+  MAX_TOTAL_STRIP_AMPS,
   normalizePortLimitsTuple,
   savePersistedPortLimits,
 } from '../services/dailyEnergyService';
-import { deviceConnectionService } from '../services/deviceConnectionService';
+import {
+  deviceConnectionService,
+  isSmartnestPowerStateTopic,
+} from '../services/deviceConnectionService';
 import { deviceRepository } from '../services/deviceRepository';
 import {
   getDeviceService,
@@ -127,6 +133,11 @@ interface DeviceState {
   thermalCooldownSec: number;
   currentAmps: number | null;
   powerWatts: number | null;
+  totalAmps: number;
+  totalWatts: number;
+  totalKwh: number;
+  maxTotalAmps: number;
+  totalOverload: boolean;
   temperatureC: number | null;
   voltage: number;
   overcurrentCut: boolean;
@@ -134,6 +145,8 @@ interface DeviceState {
   lastPresentedError: PresentedError | null;
   /** True once at least one authoritative hardware state report has arrived in this session */
   hasLiveHardwareTruth: boolean;
+  /** True once structured `report/status` (`ports[0..3]`) telemetry has arrived (`v3.x`), making `ports` sole source of truth */
+  hasStructuredPortsTelemetry: boolean;
   /** ISO timestamp of the latest authoritative hardware state report */
   hardwareSyncedAt: string | null;
   /** Persisted backup of real hardware outlet states while temporarily browsing Demo Mode */
@@ -172,6 +185,8 @@ interface DeviceState {
     portIndex: 0 | 1 | 2 | 3,
     options?: { turnOnAfterUnlock?: boolean }
   ) => Promise<CommandResult<void>>;
+  unlockTotalOverload: () => Promise<CommandResult<void>>;
+  setDemoPortCurrents: (currents: [number, number, number, number]) => void;
   clearOutletError: (outletId: string) => void;
   clearMasterError: () => void;
   showNotice: (
@@ -290,6 +305,11 @@ const INITIAL_TELEMETRY: HardwareTelemetrySnapshot = {
   ports: createInitialPortsTelemetry(DEFAULT_PORT_LIMITS),
   amps: null,
   watts: null,
+  totalA: 0,
+  totalW: 0,
+  totalKwh: 0,
+  maxTotalA: MAX_TOTAL_STRIP_AMPS,
+  totalOverload: false,
   voltage: DEFAULT_LINE_VOLTAGE,
   overcurrentCut: false,
   alert: 'OK',
@@ -299,14 +319,50 @@ const INITIAL_TELEMETRY: HardwareTelemetrySnapshot = {
 let silentSyncInFlight = false;
 let thermalCooldownInterval: ReturnType<typeof setInterval> | null = null;
 
-export function formatOvercurrentTripWarning(maxAmps: number): string {
+export function formatOvercurrentTripWarning(
+  maxAmps: number,
+  lang?: 'ar' | 'en'
+): string {
   const formattedLimit =
     maxAmps % 1 === 0 ? maxAmps.toFixed(0) : maxAmps.toFixed(1);
-  return `تم فصل المقبس لتجاوز التيار المسموح (${formattedLimit} أمبير) — افحص الحمل ثم أعد التشغيل`;
+  return translate(
+    'dashboard:liveTelemetry.portTripWarning',
+    { limit: formattedLimit },
+    lang
+  );
 }
 
-export const THERMAL_CUTOUT_WARNING_AR =
-  'تحذير: درجة الحرارة تجاوزت الحد المسموح (65°C) — تم فصل جميع المقابس للحماية';
+export const TOTAL_OVERLOAD_16A_WARNING_AR = translate(
+  'dashboard:totalCurrent.overloadBannerMsg',
+  { maxAmps: '16' },
+  'ar'
+);
+
+export function formatTotalOverloadWarning(
+  maxTotalAmps: number = MAX_TOTAL_STRIP_AMPS,
+  lang?: 'ar' | 'en'
+): string {
+  const formattedMax =
+    maxTotalAmps % 1 === 0 ? maxTotalAmps.toFixed(0) : maxTotalAmps.toFixed(1);
+  const localized = translate(
+    'dashboard:totalCurrent.overloadBannerMsg',
+    { maxAmps: formattedMax },
+    lang
+  );
+  return localized && !localized.includes('totalCurrent.overloadBannerMsg')
+    ? localized
+    : `All 4 sockets were automatically turned OFF because total current exceeded ${formattedMax}A — unplug excess loads, then tap Unlock All`;
+}
+
+export const THERMAL_CUTOUT_WARNING_AR = translate(
+  'dashboard:liveTelemetry.thermalCutoutWarning',
+  undefined,
+  'ar'
+);
+
+export function getThermalCutoutWarning(lang?: 'ar' | 'en'): string {
+  return translate('dashboard:liveTelemetry.thermalCutoutWarning', undefined, lang);
+}
 
 /**
  * In-flight window (2500ms) guarding optimistic outlet toggles against stale
@@ -673,7 +729,10 @@ export const useDeviceStore = create<DeviceState>()(
               errCode === 'OFFLINE' ||
               errCode === 'MQTT_DISCONNECTED' ||
               (state.lastPresentedError?.subsystem === 'MQTT' &&
-                (state.notice?.message ?? '').includes('المشترك غير متصل')));
+                ((state.notice?.message ?? '').includes(
+                  translate('common:errors.stripCurrentlyOffline', undefined, 'ar')
+                ) ||
+                  (state.notice?.message ?? '').toLowerCase().includes('offline'))));
           return {
             mqttConnected,
             espOnline,
@@ -706,6 +765,27 @@ export const useDeviceStore = create<DeviceState>()(
       deviceRepository.onHardwareStateSync((event) => {
         const curr = get();
         if (curr.transportEnvironment !== 'hardware') return;
+
+        const incomingHasStructuredPorts =
+          Array.isArray(event.ports) &&
+          event.ports.length > 0 &&
+          (Boolean(event.topic && /\/status$/i.test(event.topic)) ||
+            event.ports.length >= 2);
+        const structuredPortsActive =
+          curr.hasStructuredPortsTelemetry ||
+          incomingHasStructuredPorts ||
+          deviceConnectionService.hasReceivedStructuredPortsTelemetry();
+
+        // Single Source of Truth (`v3.x`): Once structured `report/status` (`ports[0..3]`) telemetry
+        // is active, never allow `<deviceId>/report/powerState` to mutate `outlets[slot].isOn` or
+        // ghost-flicker a sibling socket when Device ID slot ordering differs between app and ESP32.
+        if (
+          structuredPortsActive &&
+          !incomingHasStructuredPorts &&
+          isSmartnestPowerStateTopic(event.topic)
+        ) {
+          return;
+        }
 
         let changedOutlet: Outlet | undefined;
         let changedNewState: boolean | undefined;
@@ -802,10 +882,11 @@ export const useDeviceStore = create<DeviceState>()(
           });
 
           const exceededPortLimit =
+            incomingPort !== undefined &&
             nextSensorsReady &&
             sensorOk &&
             effectiveAmps !== null &&
-            (effectiveAmps > maxA || effectiveAmps > 10.0);
+            (effectiveAmps > maxA || effectiveAmps > MAX_PORT_LIMIT_AMPS);
 
           const isTripped =
             incomingPort?.tripped === true ||
@@ -832,13 +913,37 @@ export const useDeviceStore = create<DeviceState>()(
           };
         }) as [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry];
 
+        const computedTotals = computeStripTotals(nextPorts, {
+          reportedTotalA: event.totalA,
+          reportedTotalW: event.totalW,
+          reportedTotalKwh: event.totalKwh,
+          reportedMaxTotalA: event.maxTotalA ?? curr.maxTotalAmps,
+          reportedTotalOverload: event.totalOverload,
+          lastTrip: event.lastTrip,
+          voltage: nextVoltage,
+        });
+        const explicitOverloadCleared =
+          event.totalOverload === false &&
+          (event.lastTrip ?? '').trim().toUpperCase() !== 'OVERLOAD_16A' &&
+          computedTotals.totalA <= computedTotals.maxTotalA;
+        const isTotalOverloadNow = computedTotals.totalOverload
+          ? true
+          : explicitOverloadCleared
+            ? false
+            : curr.totalOverload;
+        const prevTotalOverload = curr.totalOverload;
+        const totalOverloadMsg = formatTotalOverloadWarning(
+          computedTotals.maxTotalA
+        );
+
         const hasAuthoritativeOutletReport =
           Object.keys(event.outletStates).length > 0 ||
           isOverTempNow ||
+          isTotalOverloadNow ||
           newlyTrippedPortIndex !== null;
         const releasedPendingIds = hasAuthoritativeOutletReport
           ? curr.pendingOutletIds.filter((id) => {
-              if (isOverTempNow) return false;
+              if (isOverTempNow || isTotalOverloadNow) return false;
               const ch = Number(id.replace('outlet-', '')) - 1;
               if (ch >= 0 && ch <= 3 && nextPorts[ch as 0 | 1 | 2 | 3].tripped) {
                 return false;
@@ -865,7 +970,23 @@ export const useDeviceStore = create<DeviceState>()(
               ...o,
               isOn: false,
               commandStatus: 'idle' as CommandStatus,
-              lastError: THERMAL_CUTOUT_WARNING_AR,
+              lastError: getThermalCutoutWarning(),
+              lastChangedAt: o.isOn ? event.timestamp : o.lastChangedAt,
+            };
+          }
+
+          // 16A Master Strip Overload (`v3.2.0-esp32` totalOverload / OVERLOAD_16A): ALL 4 sockets turned OFF immediately
+          if (isTotalOverloadNow) {
+            clearOptimisticOutletGuard(o.id);
+            if (o.isOn) {
+              changedOutlet = o;
+              changedNewState = false;
+            }
+            return {
+              ...o,
+              isOn: false,
+              commandStatus: 'error' as CommandStatus,
+              lastError: totalOverloadMsg,
               lastChangedAt: o.isOn ? event.timestamp : o.lastChangedAt,
             };
           }
@@ -920,24 +1041,30 @@ export const useDeviceStore = create<DeviceState>()(
         const nextThermalCut = isOverTempNow || curr.thermalCooldownSec > 0;
         const resolvedAlert: HardwareSafetyAlert = nextThermalCut
           ? 'OVERHEAT'
-          : anyPortTripped
-            ? 'OVERCURRENT'
-            : event.alert && event.alert !== 'OK'
-              ? event.alert
-              : 'OK';
+          : isTotalOverloadNow
+            ? 'OVERLOAD'
+            : anyPortTripped
+              ? 'OVERCURRENT'
+              : event.alert && event.alert !== 'OK'
+                ? event.alert
+                : 'OK';
 
         const nextAmps =
           event.amps !== undefined && event.amps !== null
             ? event.amps
-            : nextPorts[0].a !== null
-              ? nextPorts[0].a
-              : curr.telemetry.amps;
+            : computedTotals.totalA > 0
+              ? computedTotals.totalA
+              : nextPorts[0].a !== null
+                ? nextPorts[0].a
+                : curr.telemetry.amps;
         const nextWatts =
           event.watts !== undefined && event.watts !== null
             ? event.watts
-            : nextPorts[0].w !== null
-              ? nextPorts[0].w
-              : curr.telemetry.watts;
+            : computedTotals.totalW > 0
+              ? computedTotals.totalW
+              : nextPorts[0].w !== null
+                ? nextPorts[0].w
+                : curr.telemetry.watts;
 
         const nextTelemetry: HardwareTelemetrySnapshot = {
           sensorsReady: nextSensorsReady,
@@ -954,16 +1081,23 @@ export const useDeviceStore = create<DeviceState>()(
             event.lastTrip ??
             (isOverTempNow
               ? 'THERMAL_65C'
-              : newlyTrippedPortIndex !== null
-                ? `OVERCURRENT_P${newlyTrippedPortIndex + 1}`
-                : curr.telemetry.lastTrip),
+              : isTotalOverloadNow
+                ? 'OVERLOAD_16A'
+                : newlyTrippedPortIndex !== null
+                  ? `OVERCURRENT_P${newlyTrippedPortIndex + 1}`
+                  : curr.telemetry.lastTrip),
           uptime: event.uptime ?? curr.telemetry.uptime,
           online: true,
           ports: nextPorts,
           amps: nextAmps,
           watts: nextWatts,
+          totalA: computedTotals.totalA,
+          totalW: computedTotals.totalW,
+          totalKwh: computedTotals.totalKwh,
+          maxTotalA: computedTotals.maxTotalA,
+          totalOverload: isTotalOverloadNow,
           voltage: nextVoltage,
-          overcurrentCut: anyPortTripped,
+          overcurrentCut: anyPortTripped || isTotalOverloadNow,
           alert: resolvedAlert,
           updatedAt: event.timestamp,
         };
@@ -1001,7 +1135,10 @@ export const useDeviceStore = create<DeviceState>()(
             errCode === 'OFFLINE' ||
             errCode === 'MQTT_DISCONNECTED' ||
             (curr.lastPresentedError?.subsystem === 'MQTT' &&
-              (curr.notice?.message ?? '').includes('المشترك غير متصل')));
+              ((curr.notice?.message ?? '').includes(
+                translate('common:errors.stripCurrentlyOffline', undefined, 'ar')
+              ) ||
+                (curr.notice?.message ?? '').toLowerCase().includes('offline'))));
 
         set({
           mqttConnected,
@@ -1018,6 +1155,7 @@ export const useDeviceStore = create<DeviceState>()(
           lastSyncedAt: event.timestamp,
           hasLiveHardwareTruth:
             curr.hasLiveHardwareTruth || hasAuthoritativeOutletReport,
+          hasStructuredPortsTelemetry: structuredPortsActive,
           hardwareSyncedAt: hasAuthoritativeOutletReport
             ? event.timestamp
             : curr.hardwareSyncedAt,
@@ -1037,9 +1175,14 @@ export const useDeviceStore = create<DeviceState>()(
           thermalCut: nextThermalCut,
           currentAmps: nextTelemetry.amps,
           powerWatts: nextTelemetry.watts,
+          totalAmps: computedTotals.totalA,
+          totalWatts: computedTotals.totalW,
+          totalKwh: computedTotals.totalKwh,
+          maxTotalAmps: computedTotals.maxTotalA,
+          totalOverload: isTotalOverloadNow,
           temperatureC: nextTelemetry.temp,
           voltage: nextTelemetry.voltage,
-          overcurrentCut: anyPortTripped,
+          overcurrentCut: anyPortTripped || isTotalOverloadNow,
           safetyAlert: resolvedAlert,
         });
         if (hasAuthoritativeOutletReport) {
@@ -1051,10 +1194,14 @@ export const useDeviceStore = create<DeviceState>()(
             Math.max(3, event.thermalCooldownSec ?? 3)
           );
           if (!prevThermalCut) {
+            const thermalTitle = translate(
+              'dashboard:liveTelemetry.thermalEmergencyTitle'
+            );
+            const thermalMsg = getThermalCutoutWarning();
             pushPresentedError({
               subsystem: 'Protection',
-              userTitle: 'فصل حراري طارئ (> 65°C)',
-              userMessage: THERMAL_CUTOUT_WARNING_AR,
+              userTitle: thermalTitle,
+              userMessage: thermalMsg,
               rawError: `Over-temperature cutout triggered at ${nextTemp ?? 65}°C`,
               code: 'THERMAL_CUT_65C',
               topic: event.topic,
@@ -1066,17 +1213,50 @@ export const useDeviceStore = create<DeviceState>()(
               source: 'hardware',
               type: 'command_failed',
               outcome: 'failure',
-              title: 'فصل حراري طارئ (> 65°C)',
-              description: THERMAL_CUTOUT_WARNING_AR,
+              title: thermalTitle,
+              description: thermalMsg,
               timestamp: event.timestamp,
             });
           }
+        } else if (isTotalOverloadNow && !prevTotalOverload) {
+          const overloadTitle = translate(
+            'dashboard:totalCurrent.overloadBannerTitle',
+            { maxAmps: computedTotals.maxTotalA.toFixed(0) }
+          );
+          const safeTitle =
+            overloadTitle &&
+            !overloadTitle.includes('totalCurrent.overloadBannerTitle')
+              ? overloadTitle
+              : 'Master Strip Trip — Total Current > 16A';
+          pushPresentedError({
+            subsystem: 'Protection',
+            userTitle: safeTitle,
+            userMessage: totalOverloadMsg,
+            rawError: `Total strip current overload (${computedTotals.totalA}A > ${computedTotals.maxTotalA}A)`,
+            code: 'OVERLOAD_16A',
+            topic: event.topic,
+            payload: event.rawPayload,
+            lastTrip: nextTelemetry.lastTrip,
+            timestamp: event.timestamp,
+          });
+          useActivityStore.getState().recordEvent({
+            source: 'hardware',
+            type: 'command_failed',
+            outcome: 'failure',
+            title: safeTitle,
+            description: totalOverloadMsg,
+            timestamp: event.timestamp,
+          });
         } else if (newlyTrippedPortIndex !== null) {
           const tripChannel = (newlyTrippedPortIndex + 1) as 1 | 2 | 3 | 4;
+          const tripTitle = translate(
+            'dashboard:liveTelemetry.portTripCutoutTitle',
+            { number: tripChannel }
+          );
           const tripMsg = formatOvercurrentTripWarning(newlyTrippedPortLimit);
           pushPresentedError({
             subsystem: 'Protection',
-            userTitle: `فصل المقبس ${tripChannel} لتجاوز التيار`,
+            userTitle: tripTitle,
             userMessage: tripMsg,
             rawError: `Port ${newlyTrippedPortIndex} overcurrent trip (${newlyTrippedPortAmps ?? newlyTrippedPortLimit}A > ${newlyTrippedPortLimit}A)`,
             code: `OVERCURRENT_PORT_${newlyTrippedPortIndex}`,
@@ -1089,7 +1269,7 @@ export const useDeviceStore = create<DeviceState>()(
             source: 'hardware',
             type: 'command_failed',
             outcome: 'failure',
-            title: `فصل المقبس ${tripChannel} لتجاوز التيار`,
+            title: tripTitle,
             description: tripMsg,
             outletId: `outlet-${tripChannel}`,
             channelNumber: tripChannel,
@@ -1171,6 +1351,8 @@ export const useDeviceStore = create<DeviceState>()(
               connectionDetail: null,
               mqttConnected,
               espOnline,
+              hasStructuredPortsTelemetry:
+                deviceConnectionService.hasReceivedStructuredPortsTelemetry(),
               lastEspHeartbeatMs: deviceRepository.getLastEspHeartbeatMs(),
               connectivity: mqttConnected && espOnline ? 'online' : 'syncing',
               pairedDeviceId: activeCfg?.deviceId || state.pairedDeviceId,
@@ -1319,12 +1501,18 @@ export const useDeviceStore = create<DeviceState>()(
         thermalCooldownSec: 0,
         currentAmps: null,
         powerWatts: null,
+        totalAmps: 0,
+        totalWatts: 0,
+        totalKwh: 0,
+        maxTotalAmps: MAX_TOTAL_STRIP_AMPS,
+        totalOverload: false,
         temperatureC: null,
         voltage: DEFAULT_LINE_VOLTAGE,
         overcurrentCut: false,
         safetyAlert: 'OK',
         lastPresentedError: null,
         hasLiveHardwareTruth: false,
+        hasStructuredPortsTelemetry: false,
         hardwareSyncedAt: null,
         savedHardwareOutletsBackup: null,
 
@@ -1880,6 +2068,8 @@ export const useDeviceStore = create<DeviceState>()(
               autoFallbackActive: false,
               mqttConnected,
               espOnline,
+              hasStructuredPortsTelemetry:
+                deviceConnectionService.hasReceivedStructuredPortsTelemetry(),
               lastEspHeartbeatMs: deviceRepository.getLastEspHeartbeatMs(),
               connectivity: mqttConnected && espOnline ? 'online' : 'syncing',
               connectionLifecycle: 'connected',
@@ -2167,6 +2357,11 @@ export const useDeviceStore = create<DeviceState>()(
             telemetry: { ...INITIAL_TELEMETRY },
             currentAmps: null,
             powerWatts: null,
+            totalAmps: 0,
+            totalWatts: 0,
+            totalKwh: 0,
+            maxTotalAmps: MAX_TOTAL_STRIP_AMPS,
+            totalOverload: false,
             temperatureC: null,
             voltage: 220,
             overcurrentCut: false,
@@ -2186,6 +2381,7 @@ export const useDeviceStore = create<DeviceState>()(
           set((state) => ({
             connectionLifecycle: 'disconnected',
             connectionDetail: translate('common:status.disconnected'),
+            hasStructuredPortsTelemetry: false,
             connectivity:
               state.transportEnvironment === 'hardware'
                 ? 'offline'
@@ -2225,6 +2421,65 @@ export const useDeviceStore = create<DeviceState>()(
           const service = getDeviceService();
           const source = service.mode === 'mock' ? 'demo' : 'hardware';
           const portIdx = (outlet.channelNumber - 1) as 0 | 1 | 2 | 3;
+
+          // 16A Master Strip Overload Gate (`v3.2.0-esp32` & Demo Mode): block turning ON sockets while `totalOverload` or `totalA > 16.0A` is active
+          const liveStripTotals = computeStripTotals(state.ports, {
+            reportedTotalA: state.telemetry.totalA > 0 ? state.telemetry.totalA : undefined,
+            reportedMaxTotalA: state.maxTotalAmps,
+            reportedTotalOverload: state.totalOverload,
+            lastTrip: state.telemetry.lastTrip,
+            voltage: state.voltage,
+          });
+          if (targetState && (state.totalOverload || liveStripTotals.totalOverload)) {
+            const overloadMsg = formatTotalOverloadWarning(liveStripTotals.maxTotalA);
+            const overloadTitle = translate(
+              'dashboard:totalCurrent.overloadBannerTitle',
+              { maxAmps: liveStripTotals.maxTotalA.toFixed(0) }
+            );
+            const safeTitle =
+              overloadTitle &&
+              !overloadTitle.includes('totalCurrent.overloadBannerTitle')
+                ? overloadTitle
+                : 'فصل تلقائي للمشترك — تجاوز إجمالي التيار 16A';
+            const overloadPresented = pushPresentedError({
+              subsystem: 'Protection',
+              userTitle: safeTitle,
+              userMessage: overloadMsg,
+              rawError: `Total strip overload lockout active (${liveStripTotals.totalA}A / ${liveStripTotals.maxTotalA}A)`,
+              code: 'OVERLOAD_16A',
+              lastTrip: 'OVERLOAD_16A',
+            });
+            if (!state.totalOverload) {
+              set((curr) => ({
+                totalOverload: true,
+                totalAmps: liveStripTotals.totalA,
+                totalWatts: liveStripTotals.totalW,
+                overcurrentCut: true,
+                safetyAlert: 'OVERLOAD',
+                telemetry: {
+                  ...curr.telemetry,
+                  totalA: liveStripTotals.totalA,
+                  totalW: liveStripTotals.totalW,
+                  totalOverload: true,
+                  lastTrip: 'OVERLOAD_16A',
+                  overcurrentCut: true,
+                  alert: 'OVERLOAD',
+                },
+                outlets: curr.outlets.map((o) => ({
+                  ...o,
+                  isOn: false,
+                  commandStatus: 'error',
+                  lastError: overloadMsg,
+                })),
+              }));
+            }
+            return {
+              ok: false,
+              errorCode: 'HARDWARE_REJECTED',
+              errorMessage: overloadPresented.userMessage,
+              timestamp: new Date().toISOString(),
+            };
+          }
 
           if (service.mode === 'hardware') {
             // In Smartnest mode, all 4 relays remain controllable as long as at least 1 primary Device ID exists
@@ -2653,6 +2908,31 @@ export const useDeviceStore = create<DeviceState>()(
 
           const service = getDeviceService();
           const source = service.mode === 'mock' ? 'demo' : 'hardware';
+
+          const masterLiveTotals = computeStripTotals(state.ports, {
+            reportedTotalA: state.telemetry.totalA > 0 ? state.telemetry.totalA : undefined,
+            reportedMaxTotalA: state.maxTotalAmps,
+            reportedTotalOverload: state.totalOverload,
+            lastTrip: state.telemetry.lastTrip,
+            voltage: state.voltage,
+          });
+          if (targetState && (state.totalOverload || masterLiveTotals.totalOverload)) {
+            const overloadMsg = formatTotalOverloadWarning(masterLiveTotals.maxTotalA);
+            const overloadPresented = pushPresentedError({
+              subsystem: 'Protection',
+              userTitle: 'فصل تلقائي للمشترك — تجاوز إجمالي التيار 16A',
+              userMessage: overloadMsg,
+              rawError: `Master turn-on blocked by 16A total strip overload (${masterLiveTotals.totalA}A)`,
+              code: 'OVERLOAD_16A',
+              lastTrip: 'OVERLOAD_16A',
+            });
+            return {
+              ok: false,
+              errorCode: 'HARDWARE_REJECTED',
+              errorMessage: overloadPresented.userMessage,
+              timestamp: new Date().toISOString(),
+            };
+          }
 
           if (service.mode === 'hardware') {
             const readiness = deviceRepository.evaluateCommandReadiness();
@@ -3106,6 +3386,197 @@ export const useDeviceStore = create<DeviceState>()(
           return { ok: true, timestamp };
         },
 
+        unlockTotalOverload: async () => {
+          const timestamp = new Date().toISOString();
+          set((state) => {
+            const resetDemoCurrents = state.isDemoMode || state.transportEnvironment === 'mock';
+            const nextPorts = state.ports.map((p) =>
+              resetDemoCurrents && (p.a ?? 0) > 0 && state.outlets.every((o) => !o.isOn)
+                ? { ...p, a: 0, w: 0, tripped: false, tripAmps: null }
+                : p
+            ) as [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry];
+            const recomputed = computeStripTotals(nextPorts, {
+              reportedMaxTotalA: state.maxTotalAmps,
+              reportedTotalOverload: false,
+              lastTrip: 'NONE',
+              voltage: state.voltage,
+            });
+            const anyPortStillTripped = nextPorts.some((p) => p.tripped);
+            const nextAlert: HardwareSafetyAlert = state.thermalCut
+              ? 'OVERHEAT'
+              : anyPortStillTripped
+                ? 'OVERCURRENT'
+                : 'OK';
+            const nextLastTrip =
+              (state.telemetry.lastTrip ?? '').toUpperCase() === 'OVERLOAD_16A'
+                ? 'NONE'
+                : state.telemetry.lastTrip;
+
+            return {
+              ports: nextPorts,
+              totalOverload: false,
+              totalAmps: recomputed.totalA,
+              totalWatts: recomputed.totalW,
+              totalKwh: recomputed.totalKwh,
+              overcurrentCut: anyPortStillTripped,
+              safetyAlert: nextAlert,
+              masterError: null,
+              telemetry: {
+                ...state.telemetry,
+                ports: nextPorts,
+                totalA: recomputed.totalA,
+                totalW: recomputed.totalW,
+                totalKwh: recomputed.totalKwh,
+                totalOverload: false,
+                lastTrip: nextLastTrip,
+                overcurrentCut: anyPortStillTripped,
+                alert: nextAlert,
+              },
+              outlets: state.outlets.map((o) => {
+                const pIdx = (o.channelNumber - 1) as 0 | 1 | 2 | 3;
+                if (nextPorts[pIdx]?.tripped) return o;
+                return { ...o, commandStatus: 'idle', lastError: null };
+              }),
+            };
+          });
+
+          const curr = get();
+          if (
+            curr.transportEnvironment === 'hardware' &&
+            !curr.isDemoMode &&
+            deviceRepository.isMqttConnected()
+          ) {
+            const unlockRes = await deviceRepository.publishUnlockAll();
+            if (!unlockRes.ok) {
+              pushPresentedError({
+                subsystem: 'Protection',
+                userTitle: 'تعذر إرسال أمر إعادة التفعيل',
+                userMessage:
+                  unlockRes.errorMessage ?? 'المشترك غير متصل حالياً.',
+                rawError: unlockRes.errorMessage,
+                code: unlockRes.errorCode,
+              });
+              return unlockRes;
+            }
+          }
+
+          const unlockedTitle = translate(
+            'dashboard:totalCurrent.unlockedNoticeTitle'
+          );
+          const unlockedMsg = translate(
+            'dashboard:totalCurrent.unlockedNoticeMsg'
+          );
+          pushNotice(
+            'success',
+            unlockedTitle &&
+              !unlockedTitle.includes('totalCurrent.unlockedNoticeTitle')
+              ? unlockedTitle
+              : 'تمت إعادة تفعيل حماية المشترك (16A)',
+            unlockedMsg &&
+              !unlockedMsg.includes('totalCurrent.unlockedNoticeMsg')
+              ? unlockedMsg
+              : 'تم فك قفل الحماية الكلية — يمكنك تشغيل المقابس بأمان.'
+          );
+
+          return { ok: true, timestamp };
+        },
+
+        setDemoPortCurrents: (currents) => {
+          const timestamp = new Date().toISOString();
+          set((state) => {
+            const v = state.voltage || DEFAULT_LINE_VOLTAGE;
+            const nextPorts = state.ports.map((p, idx) => {
+              const rawA = currents[idx as 0 | 1 | 2 | 3];
+              const a =
+                typeof rawA === 'number' && Number.isFinite(rawA)
+                  ? Math.max(0, Math.round(rawA * 100) / 100)
+                  : 0;
+              const maxA = clampPortLimitAmps(p.maxA);
+              const w = Math.round(a * v);
+              const portTripped = a > maxA;
+              return {
+                ...p,
+                a,
+                w,
+                maxA,
+                tripped: portTripped,
+                tripAmps: portTripped ? a : null,
+                sensorOk: true,
+              };
+            }) as [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry];
+
+            const totals = computeStripTotals(nextPorts, {
+              reportedMaxTotalA: state.maxTotalAmps,
+              voltage: v,
+            });
+            const overloadTriggered = totals.totalOverload;
+            const overloadMsg = formatTotalOverloadWarning(totals.maxTotalA);
+            const anyPortTripped = nextPorts.some((p) => p.tripped);
+            const nextAlert: HardwareSafetyAlert = state.thermalCut
+              ? 'OVERHEAT'
+              : overloadTriggered
+                ? 'OVERLOAD'
+                : anyPortTripped
+                  ? 'OVERCURRENT'
+                  : 'OK';
+
+            const nextOutlets = state.outlets.map((o) => {
+              const pIdx = (o.channelNumber - 1) as 0 | 1 | 2 | 3;
+              if (overloadTriggered) {
+                return {
+                  ...o,
+                  isOn: false,
+                  commandStatus: 'error' as CommandStatus,
+                  lastError: overloadMsg,
+                  lastChangedAt: o.isOn ? timestamp : o.lastChangedAt,
+                };
+              }
+              if (nextPorts[pIdx].tripped) {
+                return {
+                  ...o,
+                  isOn: false,
+                  commandStatus: 'error' as CommandStatus,
+                  lastError: formatOvercurrentTripWarning(nextPorts[pIdx].maxA),
+                  lastChangedAt: o.isOn ? timestamp : o.lastChangedAt,
+                };
+              }
+              return o;
+            });
+
+            return {
+              sensorsReady: true,
+              ports: nextPorts,
+              currentAmps: totals.totalA,
+              powerWatts: totals.totalW,
+              totalAmps: totals.totalA,
+              totalWatts: totals.totalW,
+              totalKwh: totals.totalKwh,
+              totalOverload: overloadTriggered,
+              overcurrentCut: anyPortTripped || overloadTriggered,
+              safetyAlert: nextAlert,
+              outlets: nextOutlets,
+              telemetry: {
+                ...state.telemetry,
+                sensorsReady: true,
+                ports: nextPorts,
+                amps: totals.totalA,
+                watts: totals.totalW,
+                totalA: totals.totalA,
+                totalW: totals.totalW,
+                totalKwh: totals.totalKwh,
+                maxTotalA: totals.maxTotalA,
+                totalOverload: overloadTriggered,
+                lastTrip: overloadTriggered
+                  ? 'OVERLOAD_16A'
+                  : state.telemetry.lastTrip,
+                overcurrentCut: anyPortTripped || overloadTriggered,
+                alert: nextAlert,
+                updatedAt: timestamp,
+              },
+            };
+          });
+        },
+
         syncDevice: async (options) => {
           const isSilent = Boolean(options?.silent);
           const state = get();
@@ -3431,6 +3902,11 @@ export const useDeviceStore = create<DeviceState>()(
             thermalCooldownSec: 0,
             currentAmps: null,
             powerWatts: null,
+            totalAmps: 0,
+            totalWatts: 0,
+            totalKwh: 0,
+            maxTotalAmps: MAX_TOTAL_STRIP_AMPS,
+            totalOverload: false,
             temperatureC: null,
             voltage: DEFAULT_LINE_VOLTAGE,
             overcurrentCut: false,
@@ -3817,7 +4293,29 @@ export const useDeviceStore = create<DeviceState>()(
         state?.setHasHydrated(true);
       },
       merge: (persistedState, currentState) => {
-        const persisted = (persistedState ?? {}) as Partial<DeviceState>;
+        const rawPersisted = (persistedState ?? {}) as Partial<DeviceState>;
+        const clampedPersistedPorts = Array.isArray(rawPersisted.telemetry?.ports)
+          ? (rawPersisted.telemetry.ports.map((p) => ({
+              ...p,
+              maxA: clampPortLimitAmps(p?.maxA ?? DEFAULT_PORT_LIMIT_AMPS),
+            })) as [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry])
+          : undefined;
+        const persisted: Partial<DeviceState> = {
+          ...rawPersisted,
+          ...(rawPersisted.telemetry && clampedPersistedPorts
+            ? {
+                telemetry: {
+                  ...INITIAL_TELEMETRY,
+                  ...rawPersisted.telemetry,
+                  ports: clampedPersistedPorts,
+                },
+                ports: clampedPersistedPorts,
+                portLimits: normalizePortLimitsTuple(
+                  clampedPersistedPorts.map((p) => p.maxA)
+                ),
+              }
+            : {}),
+        };
         const liveRepoStates = deviceRepository.getLastKnownChannelStates();
         const hasLiveTruth =
           currentState.hasLiveHardwareTruth ||

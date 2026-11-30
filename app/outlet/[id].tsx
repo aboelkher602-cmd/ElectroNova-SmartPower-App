@@ -116,7 +116,9 @@ export default function OutletDetailScreen() {
   const dialScale = useSharedValue(1);
 
   const BackArrowIcon = isRTL ? ArrowRight : ArrowLeft;
-  const portMaxAmps = portTelemetry?.maxA ?? storePortLimit ?? 10.0;
+  const portMaxAmps = clampPortLimitAmps(
+    portTelemetry?.maxA ?? storePortLimit ?? PORT_MAX_LIMIT_AMPS
+  );
 
   const [draftLimitOverride, setDraftLimitOverride] = useState<number | null>(
     null
@@ -885,10 +887,14 @@ export default function OutletDetailScreen() {
       {/* Secondary below-the-fold controls deferred until navigation transition completes */}
       {secondarySectionsReady ? (
         <>
-          {/* Interactive Per-Port Amp Limit Selector (0.5A – 10.0A) driven by theme.accent */}
+          {/* Interactive Per-Port Amp Limit Selector (0.5A – 9.0A) driven by theme.accent */}
           <SectionHeader
-            title="حد الفصل الآمن لتيار المقبس"
-            subtitle="يفصل هذا المقبس تلقائياً عند تجاوز الحد المحدد (0.5 – 10.0 أمبير)"
+            title={isRTL ? 'حد الفصل الآمن لتيار المقبس' : 'Per-Socket Current Limit'}
+            subtitle={
+              isRTL
+                ? 'يفصل هذا المقبس تلقائياً عند تجاوز الحد المحدد (0.5 – 9.0 أمبير)'
+                : 'Automatically cuts off this socket if current exceeds the set limit (0.5 – 9.0 A)'
+            }
           />
 
           <Surface variant="default" padding="md" radius="lg" style={styles.card}>
@@ -989,7 +995,7 @@ export default function OutletDetailScreen() {
                     tone="tertiary"
                     style={styles.tabularSmall}
                   >
-                    {'\u206610.0 A\u2069'}
+                    {'\u20669.0 A\u2069'}
                   </Typography>
                 </View>
               </View>
@@ -1018,9 +1024,9 @@ export default function OutletDetailScreen() {
               </Pressable>
             </View>
 
-            {/* Quick Preset Chips (2A, 3A, 5A, 7.5A, 10A) driven by theme.accent */}
+            {/* Quick Preset Chips (2A, 3A, 5A, 7.5A, 9A) driven by theme.accent */}
             <View style={[styles.limitPresetRow, { flexDirection: rowDirection }]}>
-              {[2.0, 3.0, 5.0, 7.5, 10.0].map((preset) => {
+              {[2.0, 3.0, 5.0, 7.5, 9.0].map((preset) => {
                 const selected = Math.abs(draftLimitAmps - preset) < 0.05;
                 return (
                   <Pressable

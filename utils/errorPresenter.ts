@@ -72,9 +72,9 @@ export function sanitizeUserFacingErrorText(
   for (const pattern of TECHNICAL_PATTERNS) {
     cleaned = cleaned.replace(pattern, '');
   }
-  // Remove leftover empty parentheses like `(رمز 5)` or `(rc=5)` or `(code 5)`
+  // Remove leftover empty parentheses like `(rc=5)` or `(code 5)`
   cleaned = cleaned
-    .replace(/\(\s*(?:رمز|code|rc|state)?\s*[-:=]?\s*\d*\s*\)/gi, '')
+    .replace(/\(\s*(?:\u0631\u0645\u0632|code|rc|state)?\s*[-:=]?\s*\d*\s*\)/gi, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
 
@@ -90,15 +90,15 @@ export function getDefaultUserTitleForSubsystem(
 ): string {
   switch (subsystem) {
     case 'Protection':
-      return 'تنبيه الحماية الكهربائية';
+      return translate('common:errorPresenter.protectionTitle');
     case 'Sensor':
-      return 'تنبيه حساس القياس';
+      return translate('common:errorPresenter.sensorTitle');
     case 'Provisioning':
-      return 'تعذر إعداد المشترك';
+      return translate('common:errorPresenter.provisionTitle');
     case 'WiFi':
-      return 'تعذر الاتصال بشبكة الواي فاي';
+      return translate('common:errorPresenter.wifiTitle');
     case 'Supabase':
-      return 'تعذر المزامنة السحابية';
+      return translate('common:errorPresenter.syncTitle');
     case 'MQTT':
     default:
       return translate('common:notices.hwConnectFailedTitle');
@@ -110,18 +110,18 @@ export function getDefaultUserMessageForSubsystem(
 ): string {
   switch (subsystem) {
     case 'Protection':
-      return 'تم تفعيل الحماية التلقائية للمشترك للحفاظ على سلامة الأجهزة المتصلة.';
+      return translate('common:errorPresenter.protectionFallbackMsg');
     case 'Sensor':
-      return 'بانتظار تفعيل الحساسات أو التحقق من سلامة حساس التيار.';
+      return translate('common:errorPresenter.sensorFallbackMsg');
     case 'Provisioning':
-      return 'تعذر إرسال بيانات الإعداد إلى المشترك. تأكد من اتصالك بشبكة المشترك وحاول مرة أخرى.';
+      return translate('common:errorPresenter.provisionFallbackMsg');
     case 'WiFi':
-      return 'تعذر الاتصال بشبكة الواي فاي المنزلية. تحقق من اسم الشبكة وكلمة المرور.';
+      return translate('common:errorPresenter.wifiFallbackMsg');
     case 'Supabase':
-      return 'تعذر الاتصال بالسحابة حالياً. يرجى التحقق من اتصال الإنترنت والمحاولة مجدداً.';
+      return translate('common:errorPresenter.syncFallbackMsg');
     case 'MQTT':
     default:
-      return 'المشترك غير متصل حالياً.';
+      return translate('common:errors.stripCurrentlyOfflineSentence');
   }
 }
 
@@ -145,7 +145,7 @@ function mapRawErrorToFriendlyMessage(
     lower.includes('timed out') ||
     lower.includes('etimedout')
   ) {
-    return 'انتهت مهلة انتظار استجابة المشترك. تأكد من اتصاله بالإنترنت وحاول مرة أخرى.';
+    return translate('common:errorPresenter.mqttTimeoutMsg');
   }
   if (
     lower.includes('wifi_auth_failed') ||
@@ -162,7 +162,7 @@ function mapRawErrorToFriendlyMessage(
   ) {
     return subsystem === 'Provisioning'
       ? translate('settings:pairing.errors.softApUnreachable')
-      : 'المشترك غير متصل حالياً.';
+      : translate('common:errors.stripCurrentlyOfflineSentence');
   }
   return getDefaultUserMessageForSubsystem(subsystem);
 }

@@ -1,4 +1,5 @@
 import { Linking, NativeModules, Platform } from 'react-native';
+import { translate } from '../i18n';
 import { copyTextToClipboard } from '../utils/errorPresenter';
 import { credentialStorage } from './credentialStorage';
 import { deviceConnectionService } from './deviceConnectionService';
@@ -23,8 +24,11 @@ export const HOME_WIFI_RECONNECT_TIMEOUT_MS = 15_000;
 
 export const HOME_WIFI_RECONNECT_POLL_INTERVAL_MS = 750;
 
-export const AUTO_RECONNECT_PROGRESS_MESSAGE_AR =
-  'جارٍ إعادة الاتصال بشبكة المنزل تلقائياً...';
+export const AUTO_RECONNECT_PROGRESS_MESSAGE_AR = translate(
+  'common:wifiReconnect.reconnectingAuto',
+  undefined,
+  'ar'
+);
 
 export interface PhoneNetworkState {
   isConnected: boolean;
@@ -408,7 +412,7 @@ export async function openAndroidInternetConnectivityPanel(
  * Complete Requirement 5 orchestrator after `/provision` returns HTTP 200 OK:
  * 1. Immediately releases/unbinds any SoftAP network binding (`ConnectivityManager.bindProcessToNetwork(null)`).
  * 2. Programmatically triggers reconnection to the submitted home Wi-Fi SSID & password.
- * 3. Polls NetInfo + internet reachability (up to 15 seconds) while reporting `"جارٍ إعادة الاتصال بشبكة المنزل تلقائياً..."`.
+ * 3. Polls NetInfo + internet reachability (up to 15 seconds) while reporting localized reconnect status.
  * 4. If timeout expires without internet, returns `requiresManualPanelFallback: true` with SSID copied.
  * 5. Once internet is restored, automatically initializes/reconnects MQTT to Smartnest and confirms ESP32 online status.
  */
@@ -420,11 +424,12 @@ export async function autoReconnectToHomeWifiAfterProvision(
   const timeoutMs = params.timeoutMs ?? HOME_WIFI_RECONNECT_TIMEOUT_MS;
   const pollIntervalMs =
     params.pollIntervalMs ?? HOME_WIFI_RECONNECT_POLL_INTERVAL_MS;
+  const reconnectProgressMsg = translate('common:wifiReconnect.reconnectingAuto');
 
   params.onProgress?.({
     stage: 'unbinding_softap',
     elapsedMs: 0,
-    messageAr: AUTO_RECONNECT_PROGRESS_MESSAGE_AR,
+    messageAr: reconnectProgressMsg,
   });
 
   // 1. Immediately unbind SoftAP network
@@ -434,7 +439,7 @@ export async function autoReconnectToHomeWifiAfterProvision(
   params.onProgress?.({
     stage: 'connecting_wifi',
     elapsedMs: Date.now() - startMs,
-    messageAr: AUTO_RECONNECT_PROGRESS_MESSAGE_AR,
+    messageAr: reconnectProgressMsg,
   });
   await connectToHomeWifiProgrammatically(cleanSsid, params.password ?? '');
 
@@ -449,7 +454,7 @@ export async function autoReconnectToHomeWifiAfterProvision(
     params.onProgress?.({
       stage: 'completed',
       elapsedMs: Date.now() - startMs,
-      messageAr: AUTO_RECONNECT_PROGRESS_MESSAGE_AR,
+      messageAr: reconnectProgressMsg,
     });
     return {
       ok: true,
@@ -469,7 +474,7 @@ export async function autoReconnectToHomeWifiAfterProvision(
     params.onProgress?.({
       stage: 'polling_internet',
       elapsedMs: Date.now() - startMs,
-      messageAr: AUTO_RECONNECT_PROGRESS_MESSAGE_AR,
+      messageAr: reconnectProgressMsg,
     });
 
     const netState = await checkPhoneInternetReachability();
@@ -488,8 +493,7 @@ export async function autoReconnectToHomeWifiAfterProvision(
     params.onProgress?.({
       stage: 'fallback_panel_required',
       elapsedMs: Date.now() - startMs,
-      messageAr:
-        'تعذر التبديل التلقائي لشبكة المنزل بسبب سياسة النظام — اضغط لفتح لوحة الواي فاي السريعة.',
+      messageAr: translate('common:wifiReconnect.policyBlockedPanelMsg'),
     });
     return {
       ok: false,
@@ -500,8 +504,7 @@ export async function autoReconnectToHomeWifiAfterProvision(
       ssidCopied,
       ssid: cleanSsid,
       elapsedMs: Date.now() - startMs,
-      errorMessage:
-        'لم يستعد الهاتف الاتصال بالإنترنت تلقائياً خلال 15 ثانية. اضغط لفتح لوحة الواي فاي.',
+      errorMessage: translate('common:wifiReconnect.timeout15sPanelMsg'),
     };
   }
 
@@ -509,7 +512,7 @@ export async function autoReconnectToHomeWifiAfterProvision(
   params.onProgress?.({
     stage: 'connecting_mqtt',
     elapsedMs: Date.now() - startMs,
-    messageAr: 'تمت استعادة الإنترنت — جارٍ الاتصال بسحابة Smartnest والتحقق من المشترك...',
+    messageAr: translate('common:wifiReconnect.internetRestoredVerifyingMsg'),
   });
 
   if (testAdapterOverride?.reconnectMqttAndVerifyEsp) {
@@ -519,7 +522,7 @@ export async function autoReconnectToHomeWifiAfterProvision(
     params.onProgress?.({
       stage: 'completed',
       elapsedMs: Date.now() - startMs,
-      messageAr: AUTO_RECONNECT_PROGRESS_MESSAGE_AR,
+      messageAr: reconnectProgressMsg,
     });
     return {
       ok: mqttRes.mqttConnected,
@@ -544,7 +547,7 @@ export async function autoReconnectToHomeWifiAfterProvision(
         params.onProgress?.({
           stage: 'verifying_esp',
           elapsedMs: Date.now() - startMs,
-          messageAr: 'جارٍ التحقق من اتصال المشترك عبر Smartnest...',
+          messageAr: translate('common:wifiReconnect.verifyingSmartnestMsg'),
         });
         await deviceRepository.publishStatusCheck();
         // Wait up to 3.5s for ESP32 heartbeat after rebooting into STA mode

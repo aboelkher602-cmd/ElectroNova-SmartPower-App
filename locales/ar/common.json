@@ -30,7 +30,14 @@
     "cutPower": "إيقاف التشغيل",
     "goOnline": "إعادة الاتصال الآن",
     "delete": "حذف",
-    "reset": "إعادة ضبط"
+    "reset": "إعادة ضبط",
+    "copy": "نسخ",
+    "copied": "تم النسخ",
+    "copyDiag": "نسخ التشخيص",
+    "copiedDiag": "تم النسخ ✓",
+    "unlockPort": "فك القفل",
+    "saveLimit": "حفظ الحد",
+    "savedLimitCheck": "تم حفظ الحد ✓"
   },
   "status": {
     "online": "الجهاز متصل وجاهز",
@@ -119,7 +126,9 @@
     "durationMinutes": "{{count}} د",
     "durationHours": "{{count}} س",
     "durationTwoHours": "ساعتين",
-    "durationHoursMinutes": "{{hours}} س {{minutes}} د"
+    "durationHoursMinutes": "{{hours}} س {{minutes}} د",
+    "am": "ص",
+    "pm": "م"
   },
   "channel": {
     "code": "مقبس 0{{number}}",
@@ -127,6 +136,7 @@
   },
   "defaults": {
     "deviceName": "مشترك مكتب الاستوديو",
+    "livingRoomStrip": "مشترك غرفة المعيشة",
     "roomName": "مساحة العمل",
     "displayName": "حساب رئيسي",
     "homeName": "منزلي الذكي",
@@ -205,7 +215,9 @@
     "smartnestSlotBindPrompt": "المقبس {{channel}} غير مربوط بمعرّف Smartnest بعد — يرجى ربطه أو إعداده من الإعدادات أولاً.",
     "smartnestSlotUnboundBadge": "غير مربوط",
     "smartnestBindDialogTitle": "ربط المقبس بمعرّف Smartnest",
-    "smartnestBindDialogCta": "إعداد المعرّفات"
+    "smartnestBindDialogCta": "إعداد المعرّفات",
+    "stripCurrentlyOffline": "المشترك غير متصل حالياً",
+    "stripCurrentlyOfflineSentence": "المشترك غير متصل حالياً."
   },
   "notices": {
     "demoModeActiveTitle": "الوضع التجريبي مفعل",
@@ -248,9 +260,52 @@
     "ltrAppliedMsg": "Left-to-Right interface layout is now active.",
     "safetyOverheatTitle": "تنبيه أمان: ارتفاع حرارة المشترك (OVERHEAT)",
     "safetyOverheatMsg": "تم رصد ارتفاع في درجة حرارة المشترك ({{temp}}°C). يرجى التحقق من التهوية والأحمال المتصلة.",
-    "safetyOvercurrentTitle": "تم فصل الدائرة تلقائياً — تجاوز التيار الحد الآمن 10 أمبير",
+    "safetyOvercurrentTitle": "تم فصل الدائرة تلقائياً — تجاوز التيار الحد الآمن 9 أمبير",
     "safetyOvercurrentMsg": "تم رصد تيار كهربائي زائد ({{amps}} أمبير · {{watts}} واط). افصل الأحمال العالية قبل إعادة التشغيل.",
     "safetyOverloadTitle": "تنبيه أمان: حمل كهربائي زائد (OVERLOAD)",
-    "safetyOverloadMsg": "تم رصد حمل كهربائي مرتفع ({{watts}}W · {{amps}}A). يرجى فصل الأجهزة عالية الاستهلاك."
+    "safetyOverloadMsg": "تم رصد حمل كهربائي مرتفع ({{watts}}W · {{amps}}A). يرجى فصل الأجهزة عالية الاستهلاك.",
+    "limitsSendFailedTitle": "تعذر إرسال حدود التيار للمشترك",
+    "limitsSavedLocallyMsg": "تم حفظ الحد محلياً وسيُرسل عند الاتصال.",
+    "limitsUpdatedTitle": "تم تحديث حدود تيار المقابس",
+    "limitsUpdatedMsg": "الحدود الحالية: {{limits}}",
+    "unlockPortFailedTitle": "تعذر إرسال أمر فك قفل المقبس",
+    "portUnlockedTitle": "تم فك قفل المقبس {{number}}",
+    "portUnlockedMsg": "يمكنك الآن إعادة تشغيل المقبس بأمان بعد التحقق من الحمل.",
+    "unlockAllFailedTitle": "تعذر إرسال أمر إعادة التفعيل",
+    "allPortsTrippedTitle": "المقابس مقفلة لحماية التيار",
+    "allPortsTrippedMsg": "يرجى فك قفل المقبس المفصول أولاً بعد التحقق من الحمل الكهربائي."
+  },
+  "errorPresenter": {
+    "protectionTitle": "تنبيه الحماية الكهربائية",
+    "sensorTitle": "تنبيه حساس القياس",
+    "provisionTitle": "تعذر إعداد المشترك",
+    "wifiTitle": "تعذر الاتصال بشبكة الواي فاي",
+    "syncTitle": "تعذر المزامنة السحابية",
+    "protectionFallbackMsg": "تم تفعيل الحماية التلقائية للمشترك للحفاظ على سلامة الأجهزة المتصلة.",
+    "sensorFallbackMsg": "بانتظار تفعيل الحساسات أو التحقق من سلامة حساس التيار.",
+    "provisionFallbackMsg": "تعذر إرسال بيانات الإعداد إلى المشترك. تأكد من اتصالك بشبكة المشترك وحاول مرة أخرى.",
+    "wifiFallbackMsg": "تعذر الاتصال بشبكة الواي فاي المنزلية. تحقق من اسم الشبكة وكلمة المرور.",
+    "syncFallbackMsg": "تعذر الاتصال بالسحابة حالياً. يرجى التحقق من اتصال الإنترنت والمحاولة مجدداً.",
+    "mqttTimeoutMsg": "انتهت مهلة انتظار استجابة المشترك. تأكد من اتصاله بالإنترنت وحاول مرة أخرى."
+  },
+  "wifiReconnect": {
+    "reconnectingAuto": "جارٍ إعادة الاتصال بشبكة المنزل تلقائياً...",
+    "policyBlockedPanelMsg": "تعذر التبديل التلقائي لشبكة المنزل بسبب سياسة النظام — اضغط لفتح لوحة الواي فاي السريعة.",
+    "timeout15sPanelMsg": "لم يستعد الهاتف الاتصال بالإنترنت تلقائياً خلال 15 ثانية. اضغط لفتح لوحة الواي فاي.",
+    "internetRestoredVerifyingMsg": "تمت استعادة الإنترنت — جارٍ الاتصال بسحابة Smartnest والتحقق من المشترك...",
+    "verifyingSmartnestMsg": "جارٍ التحقق من اتصال المشترك عبر Smartnest..."
+  },
+  "pairing": {
+    "autoReconnectTimeout15s": "تعذر إعادة الاتصال التلقائي بشبكة المنزل خلال 15 ثانية. اضغط الزر أدناه لفتح لوحة الواي فاي السريعة.",
+    "androidSilentSwitchBlocked": "لم يسمح نظام أندرويد بالتبديل الصامت إلى الشبكة \"{{ssid}}\". تم نسخ اسم الشبكة تلقائياً — افتح لوحة الواي فاي السريعة واختر شبكتك.",
+    "openQuickWifiPanelBtn": "فتح لوحة الواي فاي السريعة (تم نسخ اسم الشبكة)",
+    "continueToStep4Btn": "متابعة للخطوة 4 بعد الاتصال بالواي فاي",
+    "reconnectingHomeWifi": "جارٍ إعادة الاتصال بشبكة المنزل...",
+    "smartnestAutoVerified": "تم التحقق تلقائياً من اتصال المشترك عبر Smartnest MQTT بنجاح"
+  },
+  "errorBoundary": {
+    "unexpectedTitle": "حدث خطأ غير متوقع",
+    "unexpectedMessage": "تم تفعيل الحماية التلقائية لمنع إغلاق التطبيق. يرجى المحاولة مرة أخرى.",
+    "tryAgainBtn": "إعادة المحاولة"
   }
 }

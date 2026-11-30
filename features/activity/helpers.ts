@@ -1,6 +1,7 @@
 import { translate } from '../../i18n';
 import type { ActivityEvent, ActivityEventSource, AppLanguage } from '../../types';
 import { formatDateGroupLabel } from '../../utils/format';
+import { localizeDisplayText } from '../../utils/localizeDisplayText';
 
 export type ActivityFilter = 'all' | ActivityEventSource;
 
@@ -34,6 +35,13 @@ export function groupActivityByDate(events: ActivityEvent[]): ActivitySection[] 
     title,
     data,
   }));
+}
+
+export function localizeActivityTitle(
+  rawTitle: string,
+  lang?: AppLanguage
+): string {
+  return localizeDisplayText(rawTitle, { lang, kind: 'activity' });
 }
 
 /**
@@ -161,5 +169,5 @@ export function localizeActivityDescription(
     return translate('common:errors.hwTransmitFailed', undefined, lang);
   }
 
-  return rawText;
+  return localizeDisplayText(rawText, { lang, kind: 'activity' });
 }

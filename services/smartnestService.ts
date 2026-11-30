@@ -143,7 +143,7 @@ export function buildSmartnestStatusCheckDirective(
 
 /**
  * Builds the compact per-port current limits directive on `<deviceIds[0]>/directive/status`:
- * `SET_LIMITS:<p0>,<p1>,<p2>,<p3>` (e.g., `SET_LIMITS:10.0,5.0,3.0,2.0`).
+ * `SET_LIMITS:<p0>,<p1>,<p2>,<p3>` (clamped strictly to `[0.5A, 9.0A]`, e.g., `SET_LIMITS:9.0,5.0,3.0,2.0`).
  */
 export function buildSmartnestSetLimitsDirective(
   limits: [number, number, number, number],
@@ -154,8 +154,8 @@ export function buildSmartnestSetLimitsDirective(
   if (!primaryId) return null;
   const formatted = limits
     .map((val) => {
-      const num = typeof val === 'number' && Number.isFinite(val) ? val : 10.0;
-      const clamped = Math.max(0.5, Math.min(10.0, num));
+      const num = typeof val === 'number' && Number.isFinite(val) ? val : 9.0;
+      const clamped = Math.max(0.5, Math.min(9.0, num));
       return clamped.toFixed(1);
     })
     .join(',');
@@ -163,6 +163,23 @@ export function buildSmartnestSetLimitsDirective(
     outletDeviceId: primaryId,
     topic: buildSmartnestDirectiveStatusTopic(primaryId),
     payload: `SET_LIMITS:${formatted}`,
+  };
+}
+
+/**
+ * Builds the master strip overload / thermal unlock directive on `<deviceIds[0]>/directive/status`:
+ * `UNLOCK` (clears `OVERLOAD_16A` / all-ports lockout).
+ */
+export function buildSmartnestUnlockAllDirective(
+  outletMap?: Partial<SmartnestOutletMap>,
+  fallbackDeviceId?: string
+): SmartnestStatusDirective | null {
+  const primaryId = resolvePrimarySmartnestDeviceId(outletMap, fallbackDeviceId);
+  if (!primaryId) return null;
+  return {
+    outletDeviceId: primaryId,
+    topic: buildSmartnestDirectiveStatusTopic(primaryId),
+    payload: 'UNLOCK',
   };
 }
 
@@ -610,7 +627,7 @@ export function parseSmartnestInboundMessage(
       const ampsNum = Number(trimmedRaw);
       if (Number.isFinite(ampsNum)) {
         const portIdx = (matchedChannel - 1) as 0 | 1 | 2 | 3;
-        const tripped = ampsNum > 10.0;
+        const tripped = ampsNum > 9.0;
         return {
           type: 'device_online',
           amps: ampsNum,
@@ -1078,7 +1095,7 @@ export function mapCapturedSmartnestDevicesToOutlets(
     let ch = item.channelNumber;
     if (!ch && item.name) {
       const nameMatch = item.name.match(
-        /(?:outlet|socket|channel|ch|relay|plug|مقبس|منفذ|قناة)\s*#?\s*([1-4])\b/i
+        /(?:outlet|socket|channel|ch|relay|plug|\u0645\u0642\u0628\u0633|\u0645\u0646\u0641\u0630|\u0642\u0646\u0627\u0629)\s*#?\s*([1-4])\b/i
       );
       if (nameMatch) {
         ch = Number(nameMatch[1]) as 1 | 2 | 3 | 4;

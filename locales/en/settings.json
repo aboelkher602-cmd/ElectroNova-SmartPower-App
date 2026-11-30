@@ -31,7 +31,7 @@
     "languageSectionTitle": "Language & Layout Direction",
     "languageSectionSub": "Arabic is the default language with instant English switching",
     "activeLanguageTitle": "App Language",
-    "arabicOption": "العربية (Default)",
+    "arabicOption": "Arabic (Default)",
     "englishOption": "English",
     "directionBadgeRtl": "Right-to-Left",
     "directionBadgeLtr": "Left-to-Right",

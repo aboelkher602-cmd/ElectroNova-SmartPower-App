@@ -72,7 +72,7 @@ export function translate(
 ): string {
   const lang = explicitLang ?? getCurrentLanguage();
   const bundle = RESOURCES[lang] ?? RESOURCES.ar;
-  const fallbackBundle = RESOURCES.ar;
+  const fallbackBundle = lang === 'en' ? RESOURCES.en : RESOURCES.ar;
 
   let namespace: TranslationNamespace = 'common';
   let keyPath = key;

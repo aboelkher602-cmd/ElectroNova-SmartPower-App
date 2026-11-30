@@ -2,10 +2,13 @@ import type { PortTelemetry } from '../types';
 import { persistentStorage } from './storage';
 
 export const MIN_PORT_LIMIT_AMPS = 0.5;
-export const MAX_PORT_LIMIT_AMPS = 10.0;
+export const MAX_PORT_LIMIT_AMPS = 9.0;
 export const PORT_MIN_LIMIT_AMPS = MIN_PORT_LIMIT_AMPS;
 export const PORT_MAX_LIMIT_AMPS = MAX_PORT_LIMIT_AMPS;
-export const DEFAULT_PORT_LIMIT_AMPS = 10.0;
+export const DEFAULT_PORT_LIMIT_AMPS = 9.0;
+export const MAX_TOTAL_STRIP_AMPS = 16.0;
+export const TOTAL_WARN_AMPS_THRESHOLD = 12.0;
+export const TOTAL_DANGER_AMPS_THRESHOLD = 14.5;
 export const DEFAULT_LINE_VOLTAGE = 220;
 
 const DAILY_ENERGY_STORAGE_PREFIX = 'electronova-daily-energy-v1';
@@ -32,7 +35,7 @@ export function getLocalDateKey(nowMs: number = Date.now()): string {
 }
 
 /**
- * Clamps a per-port software current limit to the allowed [0.5 A, 10.0 A] range,
+ * Clamps a per-port software current limit to the allowed [0.5 A, 9.0 A] range,
  * rounded to 1 decimal place.
  */
 export function clampPortLimitAmps(value: unknown): number {
@@ -49,7 +52,7 @@ export function clampPortLimitAmps(value: unknown): number {
 
 /**
  * Normalizes a 4-port limits tuple `[p0, p1, p2, p3]`, clamping each independently
- * to `0.5 A .. 10.0 A` without forcing equal splits across ports.
+ * to `0.5 A .. 9.0 A` without forcing equal splits across ports.
  */
 export function normalizePortLimitsTuple(
   limits?: (number | undefined | null)[] | null
@@ -206,6 +209,170 @@ export function resolvePortLoadBarStatus(
     };
   }
   if (ratio >= 0.7) {
+    return {
+      ratio,
+      percent,
+      percentage: percent,
+      tier: 'warn',
+      tone: 'amber',
+      color: '#F59E0B',
+    };
+  }
+  return {
+    ratio,
+    percent,
+    percentage: percent,
+    tier: 'safe',
+    tone: 'green',
+    color: '#10B981',
+  };
+}
+
+export interface ComputedStripTotals {
+  totalA: number;
+  totalW: number;
+  totalKwh: number;
+  maxTotalA: number;
+  headroomA: number;
+  totalOverload: boolean;
+}
+
+/**
+ * Aggregates live strip totals (`totalA`, `totalW`, `totalKwh`, `maxTotalA`, `totalOverload`)
+ * across all 4 ports, preferring explicit `v3.2.0-esp32` reported totals when provided and
+ * always computing live fallback sums (`sum(a)`, `sum(w)`, `sum(kwh)`) when absent.
+ */
+export function computeStripTotals(
+  ports: readonly Partial<PortTelemetry>[],
+  options?: {
+    reportedTotalA?: number | null;
+    reportedTotalW?: number | null;
+    reportedTotalKwh?: number | null;
+    reportedMaxTotalA?: number | null;
+    reportedTotalOverload?: boolean | null;
+    lastTrip?: string | null;
+    voltage?: number;
+  }
+): ComputedStripTotals {
+  const safeV =
+    options?.voltage && Number.isFinite(options.voltage) && options.voltage > 0
+      ? options.voltage
+      : DEFAULT_LINE_VOLTAGE;
+
+  let sumA = 0;
+  let sumW = 0;
+  let sumKwh = 0;
+
+  for (const p of ports) {
+    const a =
+      typeof p?.a === 'number' && Number.isFinite(p.a) && p.a > 0 ? p.a : 0;
+    const w =
+      typeof p?.w === 'number' && Number.isFinite(p.w) && p.w >= 0
+        ? p.w
+        : a > 0
+          ? Math.round(a * safeV)
+          : 0;
+    const kwh =
+      typeof p?.kwh === 'number' && Number.isFinite(p.kwh) && p.kwh > 0
+        ? p.kwh
+        : 0;
+    sumA += a;
+    sumW += w;
+    sumKwh += kwh;
+  }
+
+  const maxTotalA =
+    typeof options?.reportedMaxTotalA === 'number' &&
+    Number.isFinite(options.reportedMaxTotalA) &&
+    options.reportedMaxTotalA > 0
+      ? Math.round(options.reportedMaxTotalA * 10) / 10
+      : MAX_TOTAL_STRIP_AMPS;
+
+  const totalA =
+    typeof options?.reportedTotalA === 'number' &&
+    Number.isFinite(options.reportedTotalA) &&
+    options.reportedTotalA >= 0
+      ? Math.round(options.reportedTotalA * 100) / 100
+      : Math.round(sumA * 100) / 100;
+
+  const totalW =
+    typeof options?.reportedTotalW === 'number' &&
+    Number.isFinite(options.reportedTotalW) &&
+    options.reportedTotalW >= 0
+      ? Math.round(options.reportedTotalW)
+      : sumW > 0
+        ? Math.round(sumW)
+        : totalA > 0
+          ? Math.round(totalA * safeV)
+          : 0;
+
+  const totalKwh =
+    typeof options?.reportedTotalKwh === 'number' &&
+    Number.isFinite(options.reportedTotalKwh) &&
+    options.reportedTotalKwh >= 0
+      ? Math.round(options.reportedTotalKwh * 1000) / 1000
+      : Math.round(sumKwh * 1000) / 1000;
+
+  const isOverloadTripLabel =
+    typeof options?.lastTrip === 'string' &&
+    options.lastTrip.trim().toUpperCase() === 'OVERLOAD_16A';
+
+  const totalOverload =
+    options?.reportedTotalOverload === true ||
+    isOverloadTripLabel ||
+    totalA > maxTotalA;
+
+  const headroomA = Math.round(Math.max(0, maxTotalA - totalA) * 100) / 100;
+
+  return {
+    totalA,
+    totalW,
+    totalKwh,
+    maxTotalA,
+    headroomA,
+    totalOverload,
+  };
+}
+
+/**
+ * Resolves the 16A master strip load zone:
+ * - Safe Green (`#10B981`): `< 12.0A`
+ * - Warning Amber (`#F59E0B`): `12.0A – 14.5A`
+ * - Danger Red (`#EF4444`): `> 14.5A` or `totalOverload === true`
+ */
+export function resolveTotalStripLoadStatus(
+  totalAmps: number | null | undefined,
+  maxTotalAmps: number = MAX_TOTAL_STRIP_AMPS,
+  totalOverload = false
+): PortLoadBarStatus {
+  const safeMax =
+    Number.isFinite(maxTotalAmps) && maxTotalAmps > 0
+      ? maxTotalAmps
+      : MAX_TOTAL_STRIP_AMPS;
+  const amps =
+    typeof totalAmps === 'number' && Number.isFinite(totalAmps)
+      ? Math.max(0, totalAmps)
+      : 0;
+  const ratio = safeMax > 0 ? amps / safeMax : 0;
+  const percent = totalOverload
+    ? 100
+    : Math.min(100, Math.max(0, ratio * 100));
+
+  const scale = safeMax / MAX_TOTAL_STRIP_AMPS;
+  const warnThreshold = TOTAL_WARN_AMPS_THRESHOLD * scale;
+  const dangerThreshold = TOTAL_DANGER_AMPS_THRESHOLD * scale;
+
+  if (totalOverload || amps > dangerThreshold) {
+    return {
+      ratio,
+      percent,
+      percentage: percent,
+      tier: 'danger',
+      tone: 'red',
+      color: '#EF4444',
+    };
+  }
+  if (amps >= warnThreshold) {
     return {
       ratio,
       percent,

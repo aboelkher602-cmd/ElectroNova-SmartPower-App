@@ -14,18 +14,27 @@ import { useTranslation } from '../../i18n';
 import { useDeviceStore } from '../../store/useDeviceStore';
 import { usePreferencesStore } from '../../store/usePreferencesStore';
 import { copyTextToClipboard } from '../../utils/errorPresenter';
+import { localizeDisplayText } from '../../utils/localizeDisplayText';
 import { Typography } from './Typography';
 
 export function ToastOverlay() {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
-  const { isRTL, rowDirection } = useTranslation();
+  const { t, language, isRTL, rowDirection } = useTranslation();
   const notice = useDeviceStore((s) => s.notice);
   const dismissNotice = useDeviceStore((s) => s.dismissNotice);
   const developerMode = usePreferencesStore((s) => s.developerMode);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   if (!notice) return null;
+
+  const safeTitle = localizeDisplayText(notice.title, {
+    lang: language,
+    kind: 'error',
+  });
+  const safeMessage = notice.message
+    ? localizeDisplayText(notice.message, { lang: language, kind: 'error' })
+    : undefined;
 
   const toneMap = {
     success: {
@@ -82,10 +91,10 @@ export function ToastOverlay() {
         <View style={[styles.toastTopRow, { flexDirection: rowDirection }]}>
           <Icon size={18} color={toneMap.color} />
           <View style={styles.textCol}>
-            <Typography variant="bodyMedium">{notice.title}</Typography>
-            {notice.message ? (
+            <Typography variant="bodyMedium">{safeTitle}</Typography>
+            {safeMessage ? (
               <Typography variant="caption" tone="secondary" numberOfLines={3}>
-                {notice.message}
+                {safeMessage}
               </Typography>
             ) : null}
           </View>
@@ -130,7 +139,7 @@ export function ToastOverlay() {
               >
                 <Copy size={11} color={theme.colors.accent} />
                 <Typography variant="caption" tone="accent">
-                  {isCopied ? 'تم النسخ' : 'نسخ'}
+                  {t(isCopied ? 'common:actions.copied' : 'common:actions.copy')}
                 </Typography>
               </Pressable>
             </View>

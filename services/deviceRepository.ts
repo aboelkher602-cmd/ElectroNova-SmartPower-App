@@ -42,6 +42,11 @@ export interface HardwareStateUpdateEvent {
   ports?: Partial<PortTelemetry>[];
   amps?: number;
   watts?: number;
+  totalA?: number;
+  totalW?: number;
+  totalKwh?: number;
+  maxTotalA?: number;
+  totalOverload?: boolean;
   voltage?: number;
   overcurrentCut?: boolean;
   alert?: HardwareSafetyAlert;
@@ -237,6 +242,13 @@ export class DeviceRepository {
       commandId: createId('cmd_unlock'),
       targetType: 'unlock_port',
       portIndex,
+    });
+  }
+
+  async publishUnlockAll(): Promise<CommandResult<void>> {
+    return this.connection.publishCommand({
+      commandId: createId('cmd_unlock_all'),
+      targetType: 'unlock_all',
     });
   }
 
@@ -817,6 +829,11 @@ export class DeviceRepository {
         msg.ports !== undefined ||
         msg.amps !== undefined ||
         msg.watts !== undefined ||
+        msg.totalA !== undefined ||
+        msg.totalW !== undefined ||
+        msg.totalKwh !== undefined ||
+        msg.maxTotalA !== undefined ||
+        msg.totalOverload !== undefined ||
         msg.voltage !== undefined ||
         msg.overcurrentCut !== undefined ||
         msg.alert !== undefined
@@ -838,6 +855,11 @@ export class DeviceRepository {
           ports: msg.ports,
           amps: msg.amps,
           watts: msg.watts,
+          totalA: msg.totalA,
+          totalW: msg.totalW,
+          totalKwh: msg.totalKwh,
+          maxTotalA: msg.maxTotalA,
+          totalOverload: msg.totalOverload,
           voltage: msg.voltage,
           overcurrentCut: msg.overcurrentCut,
           alert: msg.alert,
@@ -904,6 +926,11 @@ export class DeviceRepository {
       msg.ports !== undefined ||
       msg.amps !== undefined ||
       msg.watts !== undefined ||
+      msg.totalA !== undefined ||
+      msg.totalW !== undefined ||
+      msg.totalKwh !== undefined ||
+      msg.maxTotalA !== undefined ||
+      msg.totalOverload !== undefined ||
       msg.voltage !== undefined ||
       msg.overcurrentCut !== undefined ||
       msg.alert !== undefined ||
@@ -946,6 +973,11 @@ export class DeviceRepository {
           ports: msg.ports,
           amps: msg.amps,
           watts: msg.watts,
+          totalA: msg.totalA,
+          totalW: msg.totalW,
+          totalKwh: msg.totalKwh,
+          maxTotalA: msg.maxTotalA,
+          totalOverload: msg.totalOverload,
           voltage: msg.voltage,
           overcurrentCut: msg.overcurrentCut,
           alert: msg.alert,
@@ -990,6 +1022,11 @@ export class DeviceRepository {
         ports: msg.ports,
         amps: msg.amps,
         watts: msg.watts,
+        totalA: msg.totalA,
+        totalW: msg.totalW,
+        totalKwh: msg.totalKwh,
+        maxTotalA: msg.maxTotalA,
+        totalOverload: msg.totalOverload,
         voltage: msg.voltage,
         overcurrentCut: msg.overcurrentCut,
         alert: msg.alert,

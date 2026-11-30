@@ -30,7 +30,7 @@ export function TimePickerField({
 }: TimePickerFieldProps) {
   const theme = useTheme();
   const haptics = useHaptics();
-  const { language, rowDirection } = useTranslation();
+  const { t, rowDirection } = useTranslation();
 
   const parsed24 = parseTimeHHMM(value);
   const parts12 = to12HourParts(value);

@@ -60,8 +60,8 @@ export const ALL_WEEKDAYS: Weekday[] = [
 
 export const DEFAULT_DEVICE_INFO: DeviceInfo = {
   id: 'sp-strip-s4-01',
-  name: 'مشترك مكتب الاستوديو',
-  room: 'مساحة العمل',
+  name: translate('common:defaults.deviceName'),
+  room: translate('common:defaults.roomName'),
   model: 'SmartPower S4 Matte',
   serialNumber: 'SP4-26A9-0418',
   firmwareVersion: 'v2.4.0',

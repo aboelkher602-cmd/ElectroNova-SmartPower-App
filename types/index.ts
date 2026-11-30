@@ -138,7 +138,7 @@ export interface PortTelemetry {
   w: number | null;
   /** Daily energy consumption in kWh (from ESP32 or local YYYY-MM-DD accumulator fallback) */
   kwh: number;
-  /** Configured software overcurrent trip threshold (0.5 A .. 10.0 A, default 10.0 A) */
+  /** Configured software overcurrent trip threshold (0.5 A .. 9.0 A, default 9.0 A) */
   maxA: number;
   /** True when this specific port tripped due to overcurrent and is locked OFF */
   tripped: boolean;
@@ -165,6 +165,16 @@ export interface HardwareTelemetrySnapshot {
   ports: [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry];
   amps: number | null;
   watts: number | null;
+  /** Live total strip current across all 4 ports in Amps (`v3.2.0-esp32` or fallback sum) */
+  totalA: number;
+  /** Live total strip power across all 4 ports in Watts (`v3.2.0-esp32` or fallback sum) */
+  totalW: number;
+  /** Total daily strip energy in kWh (`v3.2.0-esp32` or fallback sum) */
+  totalKwh: number;
+  /** Master strip current capacity in Amps (default 16.0 A) */
+  maxTotalA: number;
+  /** True when total strip current exceeded `maxTotalA` (16A) and cut off all 4 sockets */
+  totalOverload: boolean;
   voltage: number;
   overcurrentCut: boolean;
   alert: HardwareSafetyAlert;
@@ -251,6 +261,11 @@ export interface HardwareInboundMessage {
   ports?: Partial<PortTelemetry>[];
   amps?: number;
   watts?: number;
+  totalA?: number;
+  totalW?: number;
+  totalKwh?: number;
+  maxTotalA?: number;
+  totalOverload?: boolean;
   voltage?: number;
   overcurrentCut?: boolean;
   alert?: HardwareSafetyAlert;

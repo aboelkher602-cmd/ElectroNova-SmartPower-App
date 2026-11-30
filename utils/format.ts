@@ -1,5 +1,6 @@
 import { getCurrentLanguage, translate } from '../i18n';
 import type { AppLanguage, Outlet } from '../types';
+import { localizeDisplayText } from './localizeDisplayText';
 
 export function formatChannelCode(
   channelNumber: number,
@@ -87,24 +88,6 @@ export function formatDateGroupLabel(
   });
 }
 
-const DEFAULT_NAME_KEY_MAP: Record<string, string> = {
-  'Desk Lamp': 'common:defaults.outlet1Name',
-  'Task Lamp': 'common:defaults.outlet1Name',
-  'مصباح المكتب': 'common:defaults.outlet1Name',
-  'Studio Desk Strip': 'common:defaults.deviceName',
-  'مشترك مكتب الاستوديو': 'common:defaults.deviceName',
-  Workspace: 'common:defaults.roomName',
-  'مساحة العمل': 'common:defaults.roomName',
-  'North Studio': 'common:defaults.homeName',
-  Studio: 'common:defaults.homeName',
-  'My Smart Home': 'common:defaults.homeName',
-  'منزلي الذكي': 'common:defaults.homeName',
-  'Alex Mercer': 'common:defaults.displayName',
-  Operator: 'common:defaults.displayName',
-  'Primary Account': 'common:defaults.displayName',
-  'حساب رئيسي': 'common:defaults.displayName',
-};
-
 /**
  * Returns whether an outlet slot has an assigned/configured device.
  */
@@ -129,12 +112,16 @@ export function getOutletDisplayName(
       lang
     );
   }
-  return localizeDefaultLabel(outlet.name, lang);
+  return localizeDisplayText(outlet.name, {
+    lang,
+    kind: 'outlet',
+    channelNumber: outlet.channelNumber,
+  });
 }
 
 /**
  * Returns a concise outlet label without repeating the channel number prefix
- * when the channel badge (e.g., "مقبس 02") is already rendered alongside it.
+ * when the channel badge is already rendered alongside it.
  */
 export function getOutletShortName(
   outlet: Pick<Outlet, 'channelNumber' | 'name' | 'isConfigured'>,
@@ -143,26 +130,23 @@ export function getOutletShortName(
   if (!isOutletConfigured(outlet)) {
     return translate('common:defaults.addDeviceHint', undefined, lang);
   }
-  return localizeDefaultLabel(outlet.name, lang);
+  return localizeDisplayText(outlet.name, {
+    lang,
+    kind: 'outlet',
+    channelNumber: outlet.channelNumber,
+  });
 }
 
 /**
- * If an outlet or device still carries one of the factory-default names,
- * returns its localized equivalent in the active language; if the user
- * entered a custom name, returns the custom name untouched.
+ * Localizes factory-default names and guarantees English-only rendering when
+ * the active language is English (`'en'`).
  */
 export function localizeDefaultLabel(
   rawName: string,
   lang?: AppLanguage
 ): string {
   if (!rawName) return rawName;
-  const normalized = rawName.replace(/\s{2,}/g, ' ').trim();
-  if (/^coffee\s+machein$/i.test(normalized)) {
-    return 'Coffee Machine';
-  }
-  const key = DEFAULT_NAME_KEY_MAP[normalized];
-  if (!key) return normalized;
-  return translate(key, undefined, lang);
+  return localizeDisplayText(rawName, { lang, kind: 'general' });
 }
 
 /**
@@ -178,7 +162,7 @@ export function formatInitials(name: string): string {
 
   const hasArabic = /[\u0600-\u06FF]/.test(name);
   const chars = parts.slice(0, 2).map((part) => {
-    if (hasArabic && part.startsWith('ال') && part.length > 3) {
+    if (hasArabic && part.startsWith('\u0627\u0644') && part.length > 3) {
       return part[2];
     }
     return part[0];
@@ -199,8 +183,14 @@ export function formatStripWithRoom(
   rawRoomName: string,
   lang?: AppLanguage
 ): string {
-  const strip = localizeDefaultLabel(rawStripName, lang).trim();
-  const room = localizeDefaultLabel(rawRoomName, lang).trim();
+  const strip = localizeDisplayText(rawStripName, {
+    lang,
+    kind: 'device',
+  }).trim();
+  const room = localizeDisplayText(rawRoomName, {
+    lang,
+    kind: 'room',
+  }).trim();
   if (!room) return strip;
   if (!strip) return room;
   if (strip.toLowerCase().includes(room.toLowerCase())) {
@@ -264,8 +254,11 @@ export function formatTime12Hour(hhmm: string, lang?: AppLanguage): string {
   const { hour12, minute, period } = to12HourParts(hhmm);
   const hh = String(hour12).padStart(2, '0');
   const mm = String(minute).padStart(2, '0');
-  const suffix =
-    activeLang === 'ar' ? (period === 'AM' ? 'ص' : 'م') : period;
+  const suffix = translate(
+    period === 'AM' ? 'common:time.am' : 'common:time.pm',
+    undefined,
+    activeLang
+  );
   return `${hh}:${mm} ${suffix}`;
 }
 

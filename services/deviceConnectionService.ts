@@ -17,6 +17,11 @@ import {
   isLocalLaptopBridgeUrl,
 } from './credentialStorage';
 import {
+  clampPortLimitAmps,
+  MAX_PORT_LIMIT_AMPS,
+  MAX_TOTAL_STRIP_AMPS,
+} from './dailyEnergyService';
+import {
   getNativeMqttTcpModule,
   isNativeMqttTcpAvailable,
   subscribeToNativeMqttEvents,
@@ -29,6 +34,7 @@ import {
   buildSmartnestSetLimitsDirective,
   buildSmartnestStatusCheckDirective,
   buildSmartnestSubscriptionTopics,
+  buildSmartnestUnlockAllDirective,
   buildSmartnestUnlockPortDirective,
   ESP32_HEARTBEAT_PROBE_MS,
   ESP32_HEARTBEAT_WATCHDOG_MS,
@@ -124,6 +130,7 @@ export interface OutboundHardwareCommand {
     | 'sync'
     | 'set_limits'
     | 'unlock_port'
+    | 'unlock_all'
     | 'set_devices'
     | 'status_check';
   channelNumber?: 1 | 2 | 3 | 4;
@@ -515,13 +522,14 @@ function extractPortsArray(
           ? Math.round(Math.max(0, a) * voltage)
           : undefined;
     const kwh = parseFiniteMetric(rec.kwh ?? rec.energy);
-    const maxA = parseFiniteMetric(rec.maxA ?? rec.limit ?? rec.maxAmps);
+    const rawMaxA = parseFiniteMetric(rec.maxA ?? rec.limit ?? rec.maxAmps);
+    const maxA = rawMaxA !== undefined ? clampPortLimitAmps(rawMaxA) : undefined;
     const tripped =
       typeof rec.tripped === 'boolean'
         ? rec.tripped
         : a !== undefined && maxA !== undefined && a > maxA
           ? true
-          : a !== undefined && a > 10.0
+          : a !== undefined && a > MAX_PORT_LIMIT_AMPS
             ? true
             : undefined;
     const sensorOk =
@@ -557,6 +565,11 @@ function extractTelemetryFields(parsed: Record<string, unknown>): {
   ports?: Partial<import('../types').PortTelemetry>[];
   amps?: number;
   watts?: number;
+  totalA?: number;
+  totalW?: number;
+  totalKwh?: number;
+  maxTotalA?: number;
+  totalOverload?: boolean;
   voltage?: number;
   overcurrentCut?: boolean;
   alert?: HardwareSafetyAlert;
@@ -601,32 +614,74 @@ function extractTelemetryFields(parsed: Record<string, unknown>): {
   const amps = parseFiniteMetric(
     parsed.current ?? parsed.amperes ?? parsed.amps ?? parsed.currentAmps
   );
+  const totalA = parseFiniteMetric(
+    parsed.totalA ?? parsed.totalAmps ?? parsed.totalCurrent
+  );
+  const totalW = parseFiniteMetric(
+    parsed.totalW ?? parsed.totalWatts ?? parsed.totalPower
+  );
+  const totalKwh = parseFiniteMetric(
+    parsed.totalKwh ?? parsed.dailyTotalKwh ?? parsed.totalEnergy
+  );
+  const rawMaxTotalA = parseFiniteMetric(
+    parsed.maxTotalA ?? parsed.maxStripAmps
+  );
+  const maxTotalA =
+    rawMaxTotalA !== undefined && rawMaxTotalA > 0 ? rawMaxTotalA : undefined;
+  const effectiveMaxTotalA = maxTotalA ?? MAX_TOTAL_STRIP_AMPS;
+
   const rawVoltage = parseFiniteMetric(parsed.voltage ?? parsed.volts);
   const rawWatts = parseFiniteMetric(
     parsed.power ?? parsed.watts ?? parsed.powerWatts
   );
   const hasElectricalMetric =
     amps !== undefined ||
+    totalA !== undefined ||
+    totalW !== undefined ||
+    totalKwh !== undefined ||
     rawWatts !== undefined ||
     rawVoltage !== undefined ||
     Array.isArray(parsed.ports) ||
-    typeof parsed.overcurrentCut === 'boolean';
+    typeof parsed.overcurrentCut === 'boolean' ||
+    typeof parsed.totalOverload === 'boolean';
   const voltage = rawVoltage ?? (hasElectricalMetric ? 220 : undefined);
   const ports = extractPortsArray(parsed.ports, voltage ?? 220);
   const anyPortTripped = Boolean(ports?.some((p) => p.tripped === true));
 
+  const portsSumA = Array.isArray(ports)
+    ? ports.reduce(
+        (acc, p) => acc + (typeof p.a === 'number' && p.a > 0 ? p.a : 0),
+        0
+      )
+    : undefined;
+  const candidateTotalA = totalA ?? portsSumA ?? amps;
+  const isOverload16ATrip =
+    typeof lastTrip === 'string' &&
+    lastTrip.trim().toUpperCase() === 'OVERLOAD_16A';
+  const totalOverload: boolean | undefined =
+    typeof parsed.totalOverload === 'boolean'
+      ? parsed.totalOverload ||
+        isOverload16ATrip ||
+        (candidateTotalA !== undefined && candidateTotalA > effectiveMaxTotalA)
+      : isOverload16ATrip ||
+          (candidateTotalA !== undefined && candidateTotalA > effectiveMaxTotalA)
+        ? true
+        : undefined;
+
   const watts =
     rawWatts !== undefined
       ? rawWatts
-      : amps !== undefined
-        ? Math.round(amps * (voltage ?? 220))
-        : undefined;
+      : totalW !== undefined
+        ? totalW
+        : amps !== undefined
+          ? Math.round(amps * (voltage ?? 220))
+          : undefined;
   const overcurrentCut =
     typeof parsed.overcurrentCut === 'boolean'
       ? parsed.overcurrentCut
-      : anyPortTripped
+      : anyPortTripped || totalOverload === true
         ? true
-        : amps !== undefined && amps > 10.0
+        : amps !== undefined && amps > effectiveMaxTotalA
           ? true
           : undefined;
 
@@ -636,13 +691,15 @@ function extractTelemetryFields(parsed: Record<string, unknown>): {
   const alert: HardwareSafetyAlert | undefined =
     thermalCut === true || (temp !== undefined && temp > dangerLimit)
       ? 'OVERHEAT'
-      : explicitAlert && explicitAlert !== 'OK'
-        ? explicitAlert
-        : anyPortTripped ||
-            overcurrentCut === true ||
-            (amps !== undefined && amps > 10.0)
-          ? 'OVERCURRENT'
-          : explicitAlert;
+      : totalOverload === true
+        ? 'OVERLOAD'
+        : explicitAlert && explicitAlert !== 'OK'
+          ? explicitAlert
+          : anyPortTripped ||
+              overcurrentCut === true ||
+              (amps !== undefined && amps > effectiveMaxTotalA)
+            ? 'OVERCURRENT'
+            : explicitAlert;
 
   const wifiObj =
     parsed.wifi && typeof parsed.wifi === 'object'
@@ -706,6 +763,11 @@ function extractTelemetryFields(parsed: Record<string, unknown>): {
     ports,
     amps,
     watts,
+    totalA,
+    totalW,
+    totalKwh,
+    maxTotalA,
+    totalOverload,
     voltage,
     overcurrentCut,
     alert,
@@ -816,6 +878,11 @@ export function normalizeInboundHardwarePayload(
       telemetry.ports !== undefined ||
       telemetry.amps !== undefined ||
       telemetry.watts !== undefined ||
+      telemetry.totalA !== undefined ||
+      telemetry.totalW !== undefined ||
+      telemetry.totalKwh !== undefined ||
+      telemetry.maxTotalA !== undefined ||
+      telemetry.totalOverload !== undefined ||
       telemetry.voltage !== undefined ||
       telemetry.overcurrentCut !== undefined ||
       telemetry.alert !== undefined ||
@@ -1100,12 +1167,26 @@ function extractChannelStatesMap(
     });
   }
 
-  // Over-Temperature Protection (> 65°C or thermalCut === true): ALL 4 sockets turned OFF immediately
+  // Over-Temperature (> 65°C) OR 16A Master Strip Overload (`totalOverload` / `OVERLOAD_16A`): ALL 4 sockets turned OFF immediately
   const rawTemp = parseFiniteMetric(
     obj.temp ?? obj.tempExt ?? obj.temperature ?? obj.temperatureC
   );
   const dangerLimit = parseFiniteMetric(obj.tempDanger) ?? 65.0;
-  if (obj.thermalCut === true || (rawTemp !== undefined && rawTemp > dangerLimit)) {
+  const rawTotalA = parseFiniteMetric(
+    obj.totalA ?? obj.totalAmps ?? obj.totalCurrent
+  );
+  const rawMaxTotalA =
+    parseFiniteMetric(obj.maxTotalA ?? obj.maxStripAmps) ?? MAX_TOTAL_STRIP_AMPS;
+  const isOverload16A =
+    obj.totalOverload === true ||
+    (typeof obj.lastTrip === 'string' &&
+      obj.lastTrip.trim().toUpperCase() === 'OVERLOAD_16A') ||
+    (rawTotalA !== undefined && rawTotalA > rawMaxTotalA);
+  if (
+    obj.thermalCut === true ||
+    (rawTemp !== undefined && rawTemp > dangerLimit) ||
+    isOverload16A
+  ) {
     result[1] = false;
     result[2] = false;
     result[3] = false;
@@ -1125,6 +1206,20 @@ const DEFAULT_WS_FACTORY: WebSocketFactory = (url, protocols) => {
   }
   return new WebSocket(url, protocols) as unknown as WebSocketLike;
 };
+
+/**
+ * Returns true if `topic` is a Smartnest per-slot `<deviceId>/report/powerState`
+ * (or legacy sub-channel `/report/channel/<1..4>[/powerState]`) frame.
+ * Once structured `report/status` (`ports[0..3]`) telemetry is active (`v3.x`),
+ * these frames MUST NOT mutate `outlets[slot].isOn` because the ESP32's internal
+ * Device ID array order may differ from the app's `smartnestOutletDeviceIds` order.
+ */
+export function isSmartnestPowerStateTopic(topic?: string | null): boolean {
+  if (!topic) return false;
+  return /^[^/]+\/report\/(?:powerState|(?:channel|outlet|relay|ch)\/?[1-4](?:\/powerState)?)$/i.test(
+    topic.trim()
+  );
+}
 
 export class DeviceConnectionService implements IDeviceConnectionService {
   private wsFactory: WebSocketFactory;
@@ -1157,6 +1252,7 @@ export class DeviceConnectionService implements IDeviceConnectionService {
   private lastTelemetryAtMs: number | null = null;
   private hardwareOfflineReason: string | null = null;
   private hasConfirmedLiveOffline = false;
+  private hasStructuredPortsTelemetry = false;
   private heartbeatProbeSentAtMs: number | null = null;
   private firstProbeSinceHeartbeatMs: number | null = null;
   private smartnestDeviceOnlineMap: Record<string, boolean> = {};
@@ -1776,6 +1872,15 @@ export class DeviceConnectionService implements IDeviceConnectionService {
     return this.resolvedEndpointUrl;
   }
 
+  /**
+   * True once at least one structured `report/status` (`ports[0..3]`) telemetry
+   * frame has arrived in the active session (`v3.x` firmware), making `ports[0..3]`
+   * the single authoritative source of outlet `isOn` states.
+   */
+  hasReceivedStructuredPortsTelemetry(): boolean {
+    return this.hasStructuredPortsTelemetry;
+  }
+
   /** Allows unit tests to swap the WebSocket factory cleanly. */
   setWebSocketFactory(factory?: WebSocketFactory): void {
     this.wsFactory = factory ?? DEFAULT_WS_FACTORY;
@@ -1917,6 +2022,16 @@ export class DeviceConnectionService implements IDeviceConnectionService {
   }
 
   private emitInbound(msg: HardwareInboundMessage): void {
+    const hasAuthoritativeStructuredPorts =
+      Array.isArray(msg.ports) &&
+      msg.ports.length > 0 &&
+      (Boolean(msg.topic && /\/status$/i.test(msg.topic)) ||
+        msg.type === 'full_state_snapshot');
+    if (hasAuthoritativeStructuredPorts) {
+      this.hasStructuredPortsTelemetry = true;
+      this.cancelPendingReportStatePolls();
+    }
+
     // If authoritative report/status JSON arrived with per-port booleans (`ports[i].on` / `states`),
     // cancel any remaining staggered `reportState` polls immediately.
     if (
@@ -1990,6 +2105,21 @@ export class DeviceConnectionService implements IDeviceConnectionService {
         }
         this.markEspHeartbeat(nowMs);
       }
+    }
+
+    // Single Source of Truth (`v3.x`): Once structured `report/status` (`ports[0..3]`) telemetry
+    // is active, ignore `<deviceId>/report/powerState` for mutating outlet states so a Device ID
+    // slot-order mismatch between the app and ESP32/Wokwi can NEVER ghost-flicker another socket.
+    if (
+      this.hasStructuredPortsTelemetry &&
+      !Array.isArray(msg.ports) &&
+      isSmartnestPowerStateTopic(msg.topic)
+    ) {
+      this.recordDiagnostic(
+        'CONN',
+        `Ignoring ${msg.topic} (${msg.rawPayload ?? String(msg.isOn)}) — authoritative report/status ports[0..3] is active`
+      );
+      return;
     }
 
     for (const listener of this.inboundListeners) {
@@ -2269,6 +2399,13 @@ export class DeviceConnectionService implements IDeviceConnectionService {
       effectiveConfig.protocol === 'smartnest' ||
       effectiveConfig.protocol === 'electronova_cloud';
 
+    const switchingTarget = !this.isSameSessionTarget(
+      effectiveConfig,
+      effectiveCredentials
+    );
+    if (switchingTarget) {
+      this.hasStructuredPortsTelemetry = false;
+    }
     this.manualDisconnect = false;
     this.authRejected = false;
     this.hasSubscribedCurrentSession = false;
@@ -3339,6 +3476,7 @@ export class DeviceConnectionService implements IDeviceConnectionService {
   disconnect(reason?: string): void {
     this.manualDisconnect = true;
     this.reconnectAttempts = 0;
+    this.hasStructuredPortsTelemetry = false;
     this.inFlightConnectPromise = null;
     if (
       this.activeTransportKind === 'native-tcp' ||
@@ -3485,6 +3623,27 @@ export class DeviceConnectionService implements IDeviceConnectionService {
         ) {
           const directive = buildSmartnestUnlockPortDirective(
             command.portIndex,
+            this.activeConfig.smartnestOutletDeviceIds,
+            this.activeConfig.deviceId
+          );
+          if (!directive) {
+            return {
+              ok: false,
+              errorCode: 'UNCONFIGURED',
+              errorMessage: translate(
+                'common:errors.smartnestOutletUnconfigured'
+              ),
+              timestamp,
+            };
+          }
+          await this.transmitMqttPublish(directive.topic, directive.payload, {
+            qos: 1,
+          });
+          return { ok: true, timestamp };
+        }
+
+        if (command.targetType === 'unlock_all') {
+          const directive = buildSmartnestUnlockAllDirective(
             this.activeConfig.smartnestOutletDeviceIds,
             this.activeConfig.deviceId
           );

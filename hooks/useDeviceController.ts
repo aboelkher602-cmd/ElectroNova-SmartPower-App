@@ -49,6 +49,11 @@ export function useDeviceController() {
   const thermalCooldownSec = useDeviceStore((s) => s.thermalCooldownSec);
   const temperatureC = useDeviceStore((s) => s.temperatureC);
   const voltage = useDeviceStore((s) => s.voltage);
+  const totalAmps = useDeviceStore((s) => s.totalAmps);
+  const totalWatts = useDeviceStore((s) => s.totalWatts);
+  const totalKwh = useDeviceStore((s) => s.totalKwh);
+  const maxTotalAmps = useDeviceStore((s) => s.maxTotalAmps);
+  const totalOverload = useDeviceStore((s) => s.totalOverload);
   const safetyAlert = useDeviceStore((s) => s.safetyAlert);
 
   const toggleOutletAction = useDeviceStore((s) => s.toggleOutlet);
@@ -59,6 +64,7 @@ export function useDeviceController() {
     (s) => s.setAllPortCurrentLimits
   );
   const unlockTrippedPort = useDeviceStore((s) => s.unlockTrippedPort);
+  const unlockTotalOverload = useDeviceStore((s) => s.unlockTotalOverload);
   const presentErrorNotice = useDeviceStore((s) => s.presentErrorNotice);
   const clearOutletError = useDeviceStore((s) => s.clearOutletError);
   const clearMasterError = useDeviceStore((s) => s.clearMasterError);
@@ -242,6 +248,11 @@ export function useDeviceController() {
     thermalCooldownSec,
     temperatureC,
     voltage,
+    totalAmps,
+    totalWatts,
+    totalKwh,
+    maxTotalAmps,
+    totalOverload,
     safetyAlert,
     developerMode,
     developerModeUnlocked,
@@ -255,9 +266,11 @@ export function useDeviceController() {
     executeSync,
     executeSetPortLimit: setPortCurrentLimit,
     executeUnlockPort: unlockTrippedPort,
+    executeUnlockAll: unlockTotalOverload,
     setPortCurrentLimit,
     setAllPortCurrentLimits,
     unlockTrippedPort,
+    unlockTotalOverload,
     presentErrorNotice,
     clearOutletError,
     clearMasterError,

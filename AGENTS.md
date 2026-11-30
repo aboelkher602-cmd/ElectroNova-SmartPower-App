@@ -36,32 +36,33 @@
 ### Navigation & Screens (`app/`)
 - `app/_layout.tsx` — Root layout: `useFonts` (`IBMPlexSansArabic_400Regular/500Medium/600SemiBold/700Bold`), `RootErrorBoundary`, `<Stack>` mounted **unconditionally from frame 0**, `BrandedSplashScreen` overlay, `ToastOverlay`, startup hydration / auth / connection init.
 - `app/(tabs)/_layout.tsx` — Custom 5-tab bar (`المقابس`, `الروتين`, `النشاط`, `المظهر`, `الإعدادات`).
-- `app/(tabs)/index.tsx` — Main dashboard: hero header, transport strip, status banners, Master Power, outlet modules (live mode shows only **bound** sockets via `getVisibleLiveOutlets()`), safety/activity card, Quick Scenes modal. Toggles call `executeToggleOutlet(outlet.id)` (always by **id**).
+- `app/(tabs)/index.tsx` — Main dashboard: hero header, transport strip, status banners (including 16A master overload + `UNLOCK`), Master Power, compact `totalA / 16A` entry card → `/total-current`, outlet modules (live mode shows only **bound** sockets via `getVisibleLiveOutlets()`), safety/activity card, Quick Scenes modal. Toggles call `executeToggleOutlet(outlet.id)` (always by **id**).
 - `app/(tabs)/automation.tsx` — Routines / time windows (`useAutomationStore`).
 - `app/(tabs)/activity.tsx` — Hardware vs Demo activity timeline (`useActivityStore`).
 - `app/(tabs)/customize.tsx` — Outlet order/identity editor (+ Add Device for unassigned slots), theme mode, 6 LED accents, haptics.
 - `app/(tabs)/settings.tsx` — Google sync card, identity, language, Live Hardware vs Demo pairing (Smartnest / MQTT-WSS / Bridge / ElectroNova Cloud), Smartnest Device ID slots, Demo Lab.
-- `app/outlet/[id].tsx` — Per-outlet detail (circuit schematic, power button, confirm-before-off, master-off protection, power-restore policy, port limit, diagnostics).
+- `app/outlet/[id].tsx` — Per-outlet detail (circuit schematic, power button, confirm-before-off, master-off protection, power-restore policy, `0.5A..9.0A` port limit, diagnostics).
+- `app/total-current.tsx` — Dedicated Total Strip Current monitoring screen: `16.0A` semi-circular hero gauge (`<12A` green, `12–14.5A` amber, `>14.5A` red/tripped), 2×2 metrics (`W`, `kWh`, `220V`, safe headroom `A`), 16A Master Protection card + `UNLOCK` button, and 4-socket contribution breakdown (`9A` per-port progress + `%` share of `16A`).
 - `app/onboarding.tsx`, `app/diagnostics.tsx` (DEV · MQTT logs), `app/about.tsx`, `app/release-notes.tsx`, `app/oauthredirect.tsx`.
 
 ### Zustand Stores (`store/`)
-- `store/useDeviceStore.ts` — **Core device state**: `outlets` (4 fixed: `outlet-1..4` ↔ `channelNumber 1..4`; `order` is display-only), `deviceInfo`, `connectivity`, `transportEnvironment` (`'mock'|'hardware'`), `isDemoMode`, `manualDemoOverride`, `autoFallbackEnabled/Active`, `connectionLifecycle`, `connectionMode`, `pairedDeviceId`, `smartnestOutletDeviceIds` (fixed 4-slot map), `mqttConnected`, `espOnline`, `hardwareOfflineReason`, telemetry (`temp`, `ports[0..3]`, `thermalCut`, …), `safetyAlert`, concurrency locks (`pendingOutletIds`, `masterCommandStatus`). Key actions: `toggleOutlet(outletId, target?)`, `setMasterPower`, `getVisibleLiveOutlets`, `reorderOutlet`, port limits/unlock. Exports `OPTIMISTIC_IN_FLIGHT_GUARD_MS = 2500` and the optimistic guard helpers (`setOptimisticOutletGuard`, `shouldGuardOptimisticOutlet`). Inbound hardware events handled in `deviceRepository.onHardwareStateSync(...)` (~L706).
+- `store/useDeviceStore.ts` — **Core device state**: `outlets` (4 fixed: `outlet-1..4` ↔ `channelNumber 1..4`; `order` is display-only), `deviceInfo`, `connectivity`, `transportEnvironment` (`'mock'|'hardware'`), `isDemoMode`, `manualDemoOverride`, `autoFallbackEnabled/Active`, `connectionLifecycle`, `connectionMode`, `pairedDeviceId`, `smartnestOutletDeviceIds` (fixed 4-slot map), `mqttConnected`, `espOnline`, `hardwareOfflineReason`, telemetry (`temp`, `ports[0..3]`, `totalAmps`, `totalWatts`, `totalKwh`, `maxTotalAmps = 16.0`, `totalOverload`, `thermalCut`, …), `safetyAlert`, concurrency locks (`pendingOutletIds`, `masterCommandStatus`). Key actions: `toggleOutlet(outletId, target?)`, `setMasterPower`, `getVisibleLiveOutlets`, `reorderOutlet`, `setPortCurrentLimit`, `unlockTrippedPort`, `unlockTotalOverload`, `setDemoPortCurrents`. Exports `OPTIMISTIC_IN_FLIGHT_GUARD_MS = 2500` and the optimistic guard helpers (`setOptimisticOutletGuard`, `shouldGuardOptimisticOutlet`). Inbound hardware events handled in `deviceRepository.onHardwareStateSync(...)` (~L706).
 - `store/usePreferencesStore.ts` — `language` (`'ar'`), `themeMode` (`'dark'`), `accentColor` (`'amber'`), `hasLocalOverride`, `updatedAt`, `haptics`, `confirmations`, `profile`, `profileAvatar`.
 - `store/authStore.ts` — Google session, `isAuthenticated`, `isGuestMode`, `syncStatus`, `cloudRevision`, `dirty`, `signInWithGoogle`, `signOut`, `syncNow`.
 - `store/useAutomationStore.ts` — Routine `rules` CRUD.
 - `store/useActivityStore.ts` — Activity log (`events`, max 150, `source: 'hardware'|'demo'`), `recordEvent`.
 
 ### Services (`services/`)
-- `services/smartnestService.ts` — **Smartnest protocol adapter** (pure functions). Key exports: `resolvePrimarySmartnestDeviceId`, `resolveSmartnestClientId`, `buildSmartnestDirectiveStatusTopic`, `channelToRelayIndex`, `buildSmartnestRelayDirective`, **`buildSmartnestDirectivesForCommand`** (outlet/master → `RELAY:<i>`), `buildSmartnestRelayFallbackDirective`, `buildSmartnestStatusCheckDirective` (`STATUS`), `buildSmartnestSetDevicesDirective`, `buildSmartnestSetLimitsDirective`, `buildSmartnestUnlockPortDirective`, `buildSmartnestSubscriptionTopics`, `buildSmartnestReportStateDirectives`, **`parseSmartnestInboundMessage`** (report/online/powerState/ssid/… → `HardwareInboundMessage`), `validateSmartnestConfig`, watchdog constants (`ESP32_HEARTBEAT_PROBE_MS`, `ESP32_HEARTBEAT_WATCHDOG_MS`, `ESP32_TELEMETRY_WATCHDOG_GRACE_MS`, `ESP32_POST_PROBE_GRACE_MS`), `SMARTNEST_MIN_PUBLISH_SPACING_MS = 500`, plus the Smartnest WebView auto-connect capture helpers.
+- `services/smartnestService.ts` — **Smartnest protocol adapter** (pure functions). Key exports: `resolvePrimarySmartnestDeviceId`, `resolveSmartnestClientId`, `buildSmartnestDirectiveStatusTopic`, `channelToRelayIndex`, `buildSmartnestRelayDirective`, **`buildSmartnestDirectivesForCommand`** (outlet/master → `RELAY:<i>`), `buildSmartnestRelayFallbackDirective`, `buildSmartnestStatusCheckDirective` (`STATUS`), `buildSmartnestSetDevicesDirective`, `buildSmartnestSetLimitsDirective` (`0.5..9.0A`), `buildSmartnestUnlockPortDirective` (`UNLOCK_PORT:<i>`), `buildSmartnestUnlockAllDirective` (`UNLOCK`), `buildSmartnestSubscriptionTopics`, `buildSmartnestReportStateDirectives`, **`parseSmartnestInboundMessage`** (report/online/powerState/ssid/… → `HardwareInboundMessage`), `validateSmartnestConfig`, watchdog constants (`ESP32_HEARTBEAT_PROBE_MS`, `ESP32_HEARTBEAT_WATCHDOG_MS`, `ESP32_TELEMETRY_WATCHDOG_GRACE_MS`, `ESP32_POST_PROBE_GRACE_MS`), `SMARTNEST_MIN_PUBLISH_SPACING_MS = 500`, plus the Smartnest WebView auto-connect capture helpers.
 - `constants/smartnest.ts` — **ID rules**: `getPrimarySmartnestDeviceId`, `getAppSmartnestClientId`, `normalizeSmartnestOutletMap`, `smartnestOutletMapToArray` (fixed 4-tuple), `isElectroNovaStripSerial` (`EN-ESP32-*`/`sp-strip-*` are never Smartnest IDs), endpoints (`SMARTNEST_TCP_ENDPOINT`, `SMARTNEST_WSS_FALLBACK_ENDPOINT`).
-- `services/deviceConnectionService.ts` — Transport engine: native TCP session vs WebSocket MQTT 3.1.1 codec (`encodeMqtt*Packet`, `decodeMqttFrames`), connect/reconnect, `clientId` resolution (~L2343 native, ~L2603 WS), subscriptions, 500ms publish rate-limiter (`transmitMqttPublish`), `publishCommand` (Smartnest branch ~L3450–3560, ElectroNova Cloud branch after), **`normalizeInboundHardwarePayload`** (JSON `report/status` → `channelStates` by `port.i`), ESP32 heartbeat watchdog (`checkEspHeartbeatWatchdog`, `markEspHeartbeat`, `setEspOnline`), `logDiagnostic`, `buildElectronovaCloudTopics`.
-- `services/deviceRepository.ts` — Command correlation: fixed `outletIdToChannel` / `channelToOutletId` maps, `setOutletState`, `setMasterPower` (filters to bound channels in Smartnest mode, keeps channel numbers), `syncDeviceState`, pending-command registry with `commandTimeoutMs`, `findMatchingPendingCommands` (resolves by `channelNumber` from powerState or `channelStates` from report/status), `onHardwareStateSync`, `publishStatusCheck`, `publishPortLimits`, `publishUnlockPort`, `publishSmartnestSetDevices`.
+- `services/deviceConnectionService.ts` — Transport engine: native TCP session vs WebSocket MQTT 3.1.1 codec (`encodeMqtt*Packet`, `decodeMqttFrames`), connect/reconnect, `clientId` resolution (~L2343 native, ~L2603 WS), subscriptions, 500ms publish rate-limiter (`transmitMqttPublish`), `publishCommand` (Smartnest branch ~L3450–3610, ElectroNova Cloud branch after), **`normalizeInboundHardwarePayload`** (JSON `report/status` → `channelStates` by `port.i` + `v3.2.0-esp32` `totalA/W/Kwh`, `maxTotalA`, `totalOverload`, `OVERLOAD_16A`), ESP32 heartbeat watchdog (`checkEspHeartbeatWatchdog`, `markEspHeartbeat`, `setEspOnline`), `logDiagnostic`, `buildElectronovaCloudTopics`.
+- `services/deviceRepository.ts` — Command correlation: fixed `outletIdToChannel` / `channelToOutletId` maps, `setOutletState`, `setMasterPower` (filters to bound channels in Smartnest mode, keeps channel numbers), `syncDeviceState`, pending-command registry with `commandTimeoutMs`, `findMatchingPendingCommands` (resolves by `channelNumber` from powerState or `channelStates` from report/status), `onHardwareStateSync`, `publishStatusCheck`, `publishPortLimits`, `publishUnlockPort`, `publishUnlockAll`, `publishSmartnestSetDevices`.
 - `services/credentialStorage.ts` — `DEFAULT_COMMAND_TIMEOUT_MS = 12000`, `buildSmartnestConnectionConfig`, `buildElectronovaCloudConnectionConfig`, `resolveBootHardwareConfig`, `CredentialStorageService` (SecureStore secrets, never synced).
 - `services/nativeMqttTcpTransport.ts` — JS bridge to `MqttTcpModule` (`getNativeMqttTcpModule`, `isNativeMqttTcpAvailable`, `subscribeToNativeMqttEvents`, `setNativeMqttTcpModuleOverride` for tests).
 - `services/hardwareDeviceService.ts` / `services/mockDeviceService.ts` / `services/serviceRegistry.ts` (`getDeviceService`, `setDeviceTransport`) / `services/deviceService.interface.ts` (`IDeviceService`).
 - `services/esp32ProvisioningService.ts` — SoftAP pairing (`http://192.168.4.1/info|scan|provision`), `validateEsp32DiscoveryInfo`, `normalizeSmartnestDeviceIdsTuple`, `buildEsp32ProvisionPayload`.
 - `services/wifiReconnectService.ts` — Post-provision home Wi-Fi reconnect / SoftAP unbind.
-- `services/dailyEnergyService.ts` — Port limits (`MIN/MAX_PORT_LIMIT_AMPS`, `DEFAULT_PORT_LIMIT_AMPS`), daily kWh accumulation, `createInitialPortsTelemetry`.
+- `services/dailyEnergyService.ts` — Per-port limits (`MIN_PORT_LIMIT_AMPS = 0.5`, `MAX_PORT_LIMIT_AMPS = 9.0`, `DEFAULT_PORT_LIMIT_AMPS = 9.0`), master capacity (`MAX_TOTAL_STRIP_AMPS = 16.0`), `computeStripTotals`, `resolveTotalStripLoadStatus`, daily kWh accumulation, `createInitialPortsTelemetry`.
 - `services/accountSyncService.ts`, `services/googleAuthService.ts`, `services/supabaseClient.ts`, `services/deviceRegistryService.ts` (`claimDevice` w/ `23505` anti-duplicate), `services/storage.ts`, `services/secureVault.ts`.
 
 ### Features, Hooks, Constants, Utils
@@ -103,10 +104,10 @@
 | Topic | Direction | Purpose |
 |---|---|---|
 | `${primaryDeviceId}/directive/status` | app → ESP32 | All commands: `RELAY`, `STATUS`, `SET_DEVICES`, `SET_LIMITS`, `UNLOCK_PORT`, `UNLOCK` |
-| `${primaryDeviceId}/report/status` | ESP32 → app | JSON telemetry (`v3.1.0-esp32`), authoritative `ports[0..3]` |
+| `${primaryDeviceId}/report/status` | ESP32 → app | JSON telemetry (`v3.2.0-esp32`), **sole authoritative state source (`ports[0..3]`)** |
 | `${primaryDeviceId}/report/online` | ESP32 → app | `true`/`false` LWT (only primary's `false` = ESP32 offline) |
 | `${primaryDeviceId}/report/ssid` | ESP32 → app | Connected Wi-Fi SSID |
-| `${deviceIds[i]}/report/powerState` | ESP32 → app | `ON`/`OFF` mirror for slot `i` → updates **only** `outlet-(i+1)` |
+| `${deviceIds[i]}/report/powerState` | ESP32 → app | Legacy `v2.x` fallback **only** (ignored for `isOn` mutations once `report/status` `ports[0..3]` is active) |
 | `${deviceIds[i]}/directive/powerState` | Smartnest/Alexa/Google → ESP32 | Third-party voice/web control (the app no longer publishes here) |
 | `${deviceIds[i]}/directive/reportState` | app → ESP32 | Legacy state poll (`"1"`) |
 Subscriptions: `${id}/report/+` and `${id}/directive/#` for each unique non-empty slot (`buildSmartnestSubscriptionTopics`), QoS 1.
@@ -115,29 +116,32 @@ Subscriptions: `${id}/report/+` and `${id}/directive/#` for each unique non-empt
 - `RELAY:<0..3>:<ON|OFF>` — **every app-originated toggle (single outlet AND Master Power)**. `relayIndex = channelNumber - 1` via `channelToRelayIndex`, where `channelNumber` comes from the fixed `outlet-N` id (`outletIdToChannel`), **never** from filtered/visible array position or Device ID order. Built by `buildSmartnestDirectivesForCommand`. Firmware applies it to the exact physical relay and mirrors to `report/status ports[i]` + bound slot `report/powerState`.
 - `STATUS` — presence/telemetry probe (on connect, foreground, watchdog).
 - `SET_DEVICES:<id0>,<id1>,<id2>,<id3>` — push slot tuple to ESP32 NVS (empty slots kept as empty fields).
-- `SET_LIMITS:<l0>,<l1>,<l2>,<l3>` — per-port amp limits, clamped `0.5..10.0`, 1 decimal.
-- `UNLOCK_PORT:<idx>` — clear overcurrent lock on port `0..3`. `UNLOCK` — clear all/thermal lock.
+- `SET_LIMITS:<l0>,<l1>,<l2>,<l3>` — per-port amp limits, clamped strictly to `0.5..9.0` (`MAX_PORT_LIMIT_AMPS = 9.0`), 1 decimal.
+- `UNLOCK_PORT:<idx>` — clear overcurrent lock on port `0..3`. `UNLOCK` — clear 16A master overload (`OVERLOAD_16A`) / all-ports lock (`buildSmartnestUnlockAllDirective`).
 - Publishes go through the 500ms rate-limiter (`SMARTNEST_MIN_PUBLISH_SPACING_MS`), QoS 1, not retained.
 
-### 3.4 `report/status` JSON schema (`v3.1.0-esp32`)
+### 3.4 `report/status` JSON schema (`v3.2.0-esp32`)
 ```json
 {
-  "online": true, "firmwareVersion": "v3.1.0-esp32",
+  "online": true, "firmwareVersion": "v3.2.0-esp32",
   "temp": 34.2, "tempExt": 34.2, "tempEsp": 41.0, "tempDanger": 65.0,
   "thermalCut": false, "thermalCooldownSec": 0,
-  "sensorsReady": true, "sensorFault": false, "lastTrip": "", "uptime": 1234,
-  "amps": 1.5, "watts": 330, "voltage": 220, "overcurrentCut": false, "alert": "OK",
+  "sensorsReady": true, "sensorFault": false, "lastTrip": "NONE", "uptime": 1234,
+  "amps": 1.5, "watts": 330, "voltage": 220,
+  "totalA": 1.5, "totalW": 330, "totalKwh": 0.42, "maxTotalA": 16.0, "totalOverload": false,
+  "overcurrentCut": false, "alert": "OK",
   "ssid": "HomeWiFi", "ip": "192.168.1.50", "rssi": -58,
-  "ports": [ { "i": 0, "on": true, "a": 0.4, "w": 88, "maxA": 10.0, "tripped": false, "tripAmps": null, "sensorOk": true }, "... i = 1..3" ]
+  "ports": [ { "i": 0, "on": true, "a": 0.4, "w": 88, "kwh": 0.12, "maxA": 9.0, "tripped": false, "tripAmps": null, "sensorOk": true }, "... i = 1..3" ]
 }
 ```
-- `ports[]` entries map **strictly by `port.i`** (`0..3` → `outlet-1..4`), falling back to array index only when `i` is absent (`normalizeInboundHardwarePayload` / `extractChannelStatesMap`).
-- `tripped: true` forces only that port OFF; `thermalCut` or temp > `tempDanger` (65°C) forces all 4 OFF.
+- **Single Source of Truth (`v3.x`)**: Once structured `report/status` (`ports[0..3]`) telemetry has arrived in the active session (`hasStructuredPortsTelemetry`), `ports[0..3]` is the **sole authoritative state source** (`ports[]` entries map **strictly by `port.i`** `0..3` → `outlet-1..4`, falling back to array index only when `i` is absent, with `maxA` clamped to `[0.5, 9.0]`). Incoming `<deviceId>/report/powerState` payloads are **ignored** for `isOn` mutations (`isSmartnestPowerStateTopic` gate in `deviceConnectionService.emitInbound` + `useDeviceStore.onHardwareStateSync`) so a slot-order mismatch between the app and ESP32/Wokwi can never ghost-flicker another socket. `<deviceId>/report/powerState` is used only as a fallback when a legacy `v2.x` device has never sent structured `ports` telemetry.
+- When `totalA`/`totalW`/`totalKwh` are absent (Demo mode or older firmware), `computeStripTotals` derives live fallback sums (`sum(a)`, `sum(w)`, `sum(kwh)`) across all 4 ports against `maxTotalA` (`16.0A`).
+- `tripped: true` forces only that port OFF; `totalOverload: true`, `lastTrip === "OVERLOAD_16A"`, `totalA > 16.0`, `thermalCut`, or temp > `tempDanger` (65°C) forces **all 4** OFF and blocks turning sockets ON until cleared (`UNLOCK` for `totalOverload`).
 
 ### 3.5 Optimistic UI, timeouts & watchdog
-- **0ms optimistic toggle**: store flips `isOn` instantly, sets `pendingOutletIds` + an optimistic guard (`OPTIMISTIC_IN_FLIGHT_GUARD_MS = 2500`).
-- During the guard window, stale `telemetry_sync` frames AND any non-`remote_command` frame (e.g. stale/retained `report/powerState`) that disagrees with the target are ignored for that exact outlet; a matching frame clears the guard.
-- ACK = matching `report/powerState` for the slot or `report/status ports[i].on`. No fake optimistic `command_ack` is emitted for Smartnest.
+- **0ms optimistic toggle**: store flips `isOn` instantly, sets `pendingOutletIds` + an optimistic guard (`OPTIMISTIC_IN_FLIGHT_GUARD_MS = 2500`). `OutletModule.tsx` scopes animation, tap-debounce, SVG gradient IDs, and `React.memo` props strictly per `outlet.id`.
+- During the guard window, stale `telemetry_sync` frames AND any non-`remote_command` frame that disagrees with the target are ignored for that exact outlet; a matching frame clears the guard.
+- ACK = matching `report/status ports[i].on` when `v3.x` structured `ports` telemetry is active (or `report/powerState` only on legacy `v2.x` devices without `ports`). No fake optimistic `command_ack` is emitted for Smartnest.
 - `DEFAULT_COMMAND_TIMEOUT_MS = 12000` (`services/credentialStorage.ts`). **Non-destructive timeout**: if MQTT is still connected and the port isn't tripped/thermal-cut, keep the optimistic state, no error toast, force a `STATUS` probe and log to DEV · MQTT logs (`useDeviceStore` ~L2511).
 - **ESP32_OFFLINE watchdog**: probe `STATUS` after 35s silence (`ESP32_HEARTBEAT_PROBE_MS`), wait ≥20s post-probe grace (`ESP32_POST_PROBE_GRACE_MS`), offline after 55s (`ESP32_HEARTBEAT_WATCHDOG_MS`) or 120s when live telemetry was seen (`ESP32_TELEMETRY_WATCHDOG_GRACE_MS`). Any live `report/status` immediately clears offline. Retained `report/online=false` while MQTT is connected is ignored.
 
@@ -172,7 +176,7 @@ npm run test:auth                     # Auth/Sync only
 npx expo start --dev-client -c        # Metro (clears cache)
 npx expo run:android                  # native dev build
 ```
-- `tests/qaVerification.test.ts` — single `runAllTests()` script (stops at first failing `assert`). Suites 1–15: stores/defaults, i18n parity, demo/mock transport, Smartnest adapter (topics, `RELAY`, `SET_*`, parsing), bridge (JSON + binary), persistent sessions, ESP32 SoftAP provisioning, device registry, quick scenes, automation, native TCP MQTT (Suite 14: `setNativeMqttTcpModuleOverride` mocks, watchdog, visible-socket mapping), **Suite 15: deterministic `RELAY:<0..3>` addressing across gap/reordered/single-ID layouts, `report/status` by `port.i`, slot-exact `report/powerState`, `appClientId` isolation**.
+- `tests/qaVerification.test.ts` — single `runAllTests()` script (stops at first failing `assert`). Suites 1–17: stores/defaults, i18n parity, demo/mock transport, Smartnest adapter (topics, `RELAY`, `SET_*`, parsing), bridge (JSON + binary), persistent sessions, ESP32 SoftAP provisioning, device registry, quick scenes, automation, native TCP MQTT (Suite 14: `setNativeMqttTcpModuleOverride` mocks, watchdog, visible-socket mapping), **Suite 15: deterministic `RELAY:<0..3>` addressing across gap/reordered/single-ID layouts, `report/status` by `port.i`, slot-exact `report/powerState`, `appClientId` isolation**, **Suite 16: `9.0A` per-port cap clamping (`[0.5, 9.0]`), `16.0A` total strip current aggregation (`v3.2.0-esp32` + Demo fallback sums), and `totalOverload` (`OVERLOAD_16A`) lockout + `UNLOCK` recovery**, **Suite 17: single-source-of-truth `report/status` (`ports[0..3]`) anti-ghost-flicker regression when out-of-order/mismatched `<deviceId>/report/powerState` arrives before `report/status`**.
 - `tests/authSyncVerification.test.ts` — Google OAuth / Supabase bridge, per-account profile isolation, preference conflict resolution, secret exclusion.
 - Tests run on Node with `--experimental-strip-types` via `tests/ts-loader.mjs` (no Jest).
 

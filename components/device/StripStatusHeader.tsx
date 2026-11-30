@@ -134,7 +134,7 @@ export const StripStatusHeader = memo(function StripStatusHeader({
             border: 'rgba(16, 185, 129, 0.38)',
             dot: '#10B981',
             text: theme.isDark ? '#34D399' : '#0B7A4B',
-            label: 'متصل',
+            label: t('dashboard:header.connectedShort'),
           }
         : isConnecting
           ? {
@@ -142,14 +142,14 @@ export const StripStatusHeader = memo(function StripStatusHeader({
               border: 'rgba(245, 158, 11, 0.38)',
               dot: '#F59E0B',
               text: theme.isDark ? '#FBBF24' : '#B46900',
-              label: 'جارٍ الاتصال',
+              label: t('dashboard:header.connectingShort'),
             }
           : {
               bg: 'rgba(239, 68, 68, 0.15)',
               border: 'rgba(239, 68, 68, 0.38)',
               dot: '#EF4444',
               text: theme.isDark ? '#F87171' : '#C82834',
-              label: 'غير متصل',
+              label: t('dashboard:header.disconnectedShort'),
             };
 
   const roomLabel = localizeDefaultLabel(deviceInfo.room);
@@ -227,7 +227,7 @@ export const StripStatusHeader = memo(function StripStatusHeader({
                 allowFontScaling={false}
                 style={styles.borderlessActionLabel}
               >
-                ترتيب
+                {t('dashboard:header.reorderBtn')}
               </Typography>
             </Pressable>
           ) : null}
