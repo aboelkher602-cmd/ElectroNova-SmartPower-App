@@ -47,6 +47,7 @@ export function useDeviceController() {
   const sensorFault = useDeviceStore((s) => s.sensorFault);
   const thermalCut = useDeviceStore((s) => s.thermalCut);
   const thermalCooldownSec = useDeviceStore((s) => s.thermalCooldownSec);
+  const temperature = useDeviceStore((s) => s.temperature);
   const temperatureC = useDeviceStore((s) => s.temperatureC);
   const voltage = useDeviceStore((s) => s.voltage);
   const totalAmps = useDeviceStore((s) => s.totalAmps);
@@ -246,6 +247,7 @@ export function useDeviceController() {
     sensorFault,
     thermalCut,
     thermalCooldownSec,
+    temperature,
     temperatureC,
     voltage,
     totalAmps,

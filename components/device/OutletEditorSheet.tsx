@@ -1,6 +1,9 @@
 import React, { useState } from 'react';
 import { Pressable, StyleSheet, TextInput, View } from 'react-native';
-import { APPLIANCE_CATEGORIES } from '../../constants/defaults';
+import {
+  APPLIANCE_CATEGORIES,
+  APPLIANCE_ICON_OPTIONS,
+} from '../../constants/defaults';
 import { useHaptics } from '../../hooks/useHaptics';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
@@ -16,12 +19,15 @@ import {
   formatChannelCode,
   isOutletConfigured,
   localizeDefaultLabel,
+  resolvePresetDeviceLabel,
 } from '../../utils/format';
 import { AccentColorPicker } from '../ui/AccentColorPicker';
 import { BottomSheet } from '../ui/BottomSheet';
 import { Button } from '../ui/Button';
 import { IconPicker } from '../ui/IconPicker';
 import { Typography } from '../ui/Typography';
+
+export { resolvePresetDeviceLabel };
 
 export interface OutletEditorSheetProps {
   outlet: Outlet | null;
@@ -68,6 +74,20 @@ export function OutletEditorSheet({
 
   const configured = isOutletConfigured(outlet);
   const resolvedAccent = resolveAccentColor(accentColor, theme.mode);
+
+  const handleSelectIconPreset = (selectedIcon: ApplianceIconId) => {
+    setIcon(selectedIcon);
+    const presetName = resolvePresetDeviceLabel(selectedIcon, language);
+    if (presetName) {
+      setName(presetName);
+    }
+    const presetOption = APPLIANCE_ICON_OPTIONS.find(
+      (opt) => opt.id === selectedIcon
+    );
+    if (presetOption) {
+      setCategory(presetOption.defaultCategory);
+    }
+  };
 
   const handleSave = () => {
     const trimmed = name.trim();
@@ -177,7 +197,7 @@ export function OutletEditorSheet({
         <IconPicker
           value={icon}
           accentColor={resolvedAccent.color}
-          onChange={setIcon}
+          onChange={handleSelectIconPreset}
         />
       </View>
 

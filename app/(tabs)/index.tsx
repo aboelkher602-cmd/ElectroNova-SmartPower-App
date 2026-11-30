@@ -33,6 +33,7 @@ import { canExposePairingSimulation } from '../../constants/developerMode';
 import { localizeActivityDescription } from '../../features/activity/helpers';
 import { useDeviceController } from '../../hooks/useDeviceController';
 import { useHaptics } from '../../hooks/useHaptics';
+import { useLiveTelemetryRefresh } from '../../hooks/useLiveTelemetryRefresh';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
 import {
@@ -72,6 +73,8 @@ export default function ControlDashboardScreen() {
     useState<Outlet | null>(null);
   const [masterOffConfirmOpen, setMasterOffConfirmOpen] = useState(false);
 
+  useLiveTelemetryRefresh();
+
   const {
     deviceInfo,
     outlets,
@@ -92,6 +95,9 @@ export default function ControlDashboardScreen() {
     telemetry,
     temperatureC,
     voltage,
+    totalAmps,
+    totalWatts,
+    totalKwh,
     maxTotalAmps,
     totalOverload,
     ports,
@@ -225,9 +231,24 @@ export default function ControlDashboardScreen() {
 
   const trippedPorts = ports.filter((p) => p.tripped);
   const stripTotals = computeStripTotals(ports, {
-    reportedTotalA: telemetry.totalA > 0 ? telemetry.totalA : undefined,
-    reportedTotalW: telemetry.totalW > 0 ? telemetry.totalW : undefined,
-    reportedTotalKwh: telemetry.totalKwh > 0 ? telemetry.totalKwh : undefined,
+    reportedTotalA:
+      sensorsReady && totalAmps > 0
+        ? totalAmps
+        : telemetry.totalA > 0
+          ? telemetry.totalA
+          : undefined,
+    reportedTotalW:
+      sensorsReady && totalWatts > 0
+        ? totalWatts
+        : telemetry.totalW > 0
+          ? telemetry.totalW
+          : undefined,
+    reportedTotalKwh:
+      totalKwh > 0
+        ? totalKwh
+        : telemetry.totalKwh > 0
+          ? telemetry.totalKwh
+          : undefined,
     reportedMaxTotalA: maxTotalAmps || MAX_TOTAL_STRIP_AMPS,
     reportedTotalOverload: totalOverload || telemetry.totalOverload,
     lastTrip: telemetry.lastTrip,
@@ -396,7 +417,7 @@ export default function ControlDashboardScreen() {
             thermalCooldownSec > 0
               ? t('dashboard:liveTelemetry.thermalBannerCooldownMsg', {
                   warning: getThermalCutoutWarning(language),
-                  seconds: thermalCooldownSec,
+                  sec: thermalCooldownSec,
                 })
               : getThermalCutoutWarning(language)
           }
@@ -704,7 +725,7 @@ export default function ControlDashboardScreen() {
               >
                 {thermalCooldownSec > 0
                   ? t('dashboard:liveTelemetry.thermalCooldownShort', {
-                      seconds: thermalCooldownSec,
+                      sec: thermalCooldownSec,
                     })
                   : tempBadgeLabel}
               </Typography>

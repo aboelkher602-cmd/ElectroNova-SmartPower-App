@@ -1,6 +1,24 @@
+import { APPLIANCE_ICON_OPTIONS } from '../constants/defaults';
 import { getCurrentLanguage, translate } from '../i18n';
-import type { AppLanguage, Outlet } from '../types';
+import type { ApplianceIconId, AppLanguage, Outlet } from '../types';
 import { localizeDisplayText } from './localizeDisplayText';
+
+/**
+ * Resolves the localized appliance name for a given 3D illustration preset
+ * in the active language (`ar` or `en`).
+ */
+export function resolvePresetDeviceLabel(
+  iconId: ApplianceIconId,
+  lang?: AppLanguage
+): string {
+  const key = `common:icons.${iconId}`;
+  const label = translate(key, undefined, lang);
+  if (label && !label.includes(`icons.${iconId}`)) {
+    return label;
+  }
+  const option = APPLIANCE_ICON_OPTIONS.find((opt) => opt.id === iconId);
+  return option?.label ?? '';
+}
 
 export function formatChannelCode(
   channelNumber: number,

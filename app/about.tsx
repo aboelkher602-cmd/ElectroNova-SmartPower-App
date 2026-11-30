@@ -238,7 +238,13 @@ export default function AboutScreen() {
       {/* Clean, Minimal Top Header: Back Button + Single Version Pill */}
       <View style={[styles.topBar, { flexDirection: rowDirection }]}>
         <Pressable
-          onPress={() => router.back()}
+          onPress={() => {
+            if (router.canGoBack()) {
+              router.back();
+            } else {
+              router.replace('/(tabs)');
+            }
+          }}
           accessibilityRole="button"
           accessibilityLabel={t('common:actions.back')}
           style={[

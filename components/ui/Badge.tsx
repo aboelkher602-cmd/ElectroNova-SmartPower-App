@@ -98,6 +98,7 @@ export function Badge({
       <Typography
         variant="caption"
         color={palette.text}
+        align="center"
         allowFontScaling={false}
         style={styles.text}
       >
@@ -110,18 +111,21 @@ export function Badge({
 const styles = StyleSheet.create({
   container: {
     flexShrink: 0,
+    minHeight: 28,
+    minWidth: 52,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 12,
-    paddingVertical: 5,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
     borderWidth: 1,
     gap: 6,
   },
   text: {
     flexShrink: 0,
     fontSize: 12,
-    lineHeight: 17,
-    paddingHorizontal: 2,
+    lineHeight: 18,
+    paddingHorizontal: 3,
+    includeFontPadding: false,
     ...(Platform.OS === 'web'
       ? { fontWeight: '600' as const }
       : { fontFamily: 'IBMPlexSansArabic_600SemiBold' }),

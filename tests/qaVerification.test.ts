@@ -1,5 +1,8 @@
 import bridgeMod from '../bridge/smartnest-bridge.js';
-import { DEFAULT_DEVICE_INFO } from '../constants/defaults';
+import {
+  APPLIANCE_ICON_OPTIONS,
+  DEFAULT_DEVICE_INFO,
+} from '../constants/defaults';
 import {
   canExposePairingSimulation,
   DEVELOPER_MODE_UNLOCK_TAPS,
@@ -44,6 +47,7 @@ import {
   DeviceConnectionService,
   encodeMqttPublishPacket,
   normalizeInboundHardwarePayload,
+  SMARTNEST_IDLE_REPORT_PING_THROTTLE_MS,
   type WebSocketLike,
 } from '../services/deviceConnectionService';
 import {
@@ -172,6 +176,10 @@ import {
   runDueAutomations,
 } from '../hooks/useAutomationScheduler';
 import {
+  LIVE_TELEMETRY_REFRESH_INTERVAL_MS,
+  STALE_TELEMETRY_THRESHOLD_MS,
+} from '../hooks/useLiveTelemetryRefresh';
+import {
   formatOvercurrentTripWarning,
   formatTotalOverloadWarning,
   getThermalCutoutWarning,
@@ -193,6 +201,7 @@ import {
   getOutletShortName,
   isOutletConfigured,
   localizeDefaultLabel,
+  resolvePresetDeviceLabel,
   to12HourParts,
 } from '../utils/format';
 import {
@@ -200,6 +209,7 @@ import {
   containsArabicText,
   localizeDisplayText,
 } from '../utils/localizedDisplayText';
+import { safeGoBack } from '../utils/safeNavigate';
 
 class MockBrokerSocket implements WebSocketLike {
   binaryType = 'arraybuffer';
@@ -6966,6 +6976,391 @@ async function runAllTests(): Promise<void> {
     }
 
     pass('18. Strict 100% English-Only Rendering Guardrail & Dynamic Localization');
+  }
+
+  // ==========================================================================
+  // SUITE 19: Zero-Delay Live Telemetry During Optimistic Guard, Interpolation & Preset Auto-Fill
+  // ==========================================================================
+  {
+    const S19_ID0 = '64fd00000000000000000d01';
+    const S19_ID1 = '64fd00000000000000000d02';
+    const s19Listeners = new Set<(e: NativeMqttTcpEvent) => void>();
+    const s19Publishes: { topic: string; payload: string }[] = [];
+    let s19Connected = false;
+
+    const s19Native: NativeMqttTcpModuleSpec = {
+      async connect(opts) {
+        s19Connected = true;
+        return {
+          ok: true,
+          returnCode: 0,
+          brokerUrl: opts.brokerUrl,
+          clientId: opts.clientId,
+        };
+      },
+      async subscribe() {
+        return true;
+      },
+      async publish(topic, payload) {
+        s19Publishes.push({ topic, payload });
+        return true;
+      },
+      async ping() {
+        return s19Connected;
+      },
+      async isConnected() {
+        return s19Connected;
+      },
+      async disconnect() {
+        s19Connected = false;
+        return true;
+      },
+    };
+
+    try {
+      setNativeMqttTcpModuleOverride(s19Native, (listener) => {
+        s19Listeners.add(listener);
+        return () => {
+          s19Listeners.delete(listener);
+        };
+      });
+
+      const s19Conn = await useDeviceStore.getState().connectHardware(
+        {
+          ...buildSmartnestConnectionConfig({
+            deviceId: S19_ID0,
+            smartnestOutletDeviceIds: {
+              '1': S19_ID0,
+              '2': S19_ID1,
+              '3': '',
+              '4': '',
+            },
+          }),
+          publishSpacingMs: 0,
+          commandTimeoutMs: 1200,
+        },
+        { username: 's19_user', passwordOrToken: 'd'.repeat(32) },
+        false
+      );
+      assert(s19Conn.ok, 'Suite 19a: Connected live hardware session');
+
+      // Initial report/status: all sockets OFF, 0.0A, 34.0°C
+      for (const listener of s19Listeners) {
+        listener({
+          type: 'message',
+          topic: `${S19_ID0}/report/status`,
+          payload: JSON.stringify({
+            online: true,
+            firmwareVersion: 'v3.2.0-esp32',
+            sensorsReady: true,
+            temp: 34.0,
+            voltage: 220,
+            totalA: 0,
+            totalW: 0,
+            totalKwh: 0.1,
+            maxTotalA: 16.0,
+            totalOverload: false,
+            ports: [
+              { i: 0, on: false, a: 0, w: 0, kwh: 0.05, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 1, on: false, a: 0, w: 0, kwh: 0.05, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 2, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 3, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+
+      // User taps ON on `outlet-1` -> activates `OPTIMISTIC_IN_FLIGHT_GUARD_MS` (2500ms) for `outlet-1`
+      const inFlightToggle = useDeviceStore
+        .getState()
+        .toggleOutlet('outlet-1', true);
+      assert(
+        useDeviceStore.getState().outlets[0].isOn === true &&
+          useDeviceStore.getState().pendingOutletIds.includes('outlet-1'),
+        'Suite 19a: Optimistic toggle sets outlet-1 ON and activates in-flight guard'
+      );
+
+      // Stale `on: false` for port 0 arrives WITH brand-new live telemetry (`a: 1.4`, `totalA: 6.3`, `temp: 41.8`)!
+      // Guard MUST protect `outlet-1.isOn === true` while IMMEDIATELY updating all telemetry fields in 0ms!
+      for (const listener of s19Listeners) {
+        listener({
+          type: 'message',
+          topic: `${S19_ID0}/report/status`,
+          payload: JSON.stringify({
+            online: true,
+            firmwareVersion: 'v3.2.0-esp32',
+            sensorsReady: true,
+            temp: 41.8,
+            voltage: 222,
+            totalA: 6.3,
+            totalW: 1399,
+            totalKwh: 0.72,
+            maxTotalA: 16.0,
+            totalOverload: false,
+            ports: [
+              { i: 0, on: false, a: 1.4, w: 311, kwh: 0.18, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 1, on: true, a: 4.9, w: 1088, kwh: 0.54, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 2, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 3, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+
+      const midGuard = useDeviceStore.getState();
+      assert(
+        midGuard.outlets[0].isOn === true &&
+          midGuard.ports[0].a === 1.4 &&
+          midGuard.ports[0].currentAmps === 1.4 &&
+          midGuard.ports[0].w === 311 &&
+          midGuard.ports[0].powerWatts === 311 &&
+          midGuard.ports[0].kwh === 0.18 &&
+          midGuard.ports[0].energyKwh === 0.18 &&
+          midGuard.ports[1].a === 4.9 &&
+          midGuard.totalAmps === 6.3 &&
+          midGuard.totalWatts === 1399 &&
+          midGuard.totalKwh === 0.72 &&
+          midGuard.temperature === 41.8 &&
+          midGuard.temperatureC === 41.8 &&
+          midGuard.voltage === 222,
+        'Suite 19a: OPTIMISTIC_IN_FLIGHT_GUARD_MS protects ONLY isOn while immediately updating ports[i].a/currentAmps, w/powerWatts, kwh/energyKwh, totalAmps, and temperature in 0ms'
+      );
+
+      // Settle pending toggle cleanly with matching `on: true` and updated telemetry (`temp: 42.4`, `a: 1.65`, `totalA: 6.55`)
+      await new Promise((r) => setTimeout(r, 20));
+      for (const listener of s19Listeners) {
+        listener({
+          type: 'message',
+          topic: `${S19_ID0}/report/status`,
+          payload: JSON.stringify({
+            online: true,
+            firmwareVersion: 'v3.2.0-esp32',
+            sensorsReady: true,
+            temp: 42.4,
+            voltage: 220,
+            totalA: 6.55,
+            totalW: 1441,
+            totalKwh: 0.75,
+            maxTotalA: 16.0,
+            totalOverload: false,
+            ports: [
+              { i: 0, on: true, a: 1.65, w: 363, kwh: 0.2, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 1, on: true, a: 4.9, w: 1078, kwh: 0.55, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 2, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 3, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+      const toggleSettled = await inFlightToggle;
+      const settledState = useDeviceStore.getState();
+      assert(
+        toggleSettled.ok &&
+          settledState.outlets[0].isOn === true &&
+          settledState.ports[0].a === 1.65 &&
+          settledState.totalAmps === 6.55 &&
+          settledState.temperature === 42.4,
+        'Suite 19a: Subsequent report/status settles pending command and updates live telemetry immediately'
+      );
+
+      // Verify Smartnest rate-limit protection: 25s throttle on non-forced STATUS pings & 20s stale threshold
+      assert(
+        SMARTNEST_IDLE_REPORT_PING_THROTTLE_MS === 25_000 &&
+          STALE_TELEMETRY_THRESHOLD_MS === 20_000 &&
+          LIVE_TELEMETRY_REFRESH_INTERVAL_MS >= 20_000,
+        'Suite 19a: Smartnest STATUS throttle is 25000ms and live telemetry stale threshold is 20000ms'
+      );
+      s19Publishes.length = 0;
+      await deviceConnectionService.publishCommand({
+        commandId: 'cmd_throttled_status',
+        targetType: 'status_check',
+        manual: false,
+      });
+      assert(
+        !s19Publishes.some((p) => p.payload === 'STATUS'),
+        'Suite 19a: Non-forced STATUS ping within the 25s throttle window is suppressed to prevent Smartnest rate-limit blocks'
+      );
+
+      deviceConnectionService.disconnect('Suite 19a cleanup');
+    } finally {
+      setNativeMqttTcpModuleOverride(undefined);
+    }
+
+    // 19b. Verify Outlet Detail & Total Current i18n interpolation placeholders in both AR and EN
+    const arLoadPct = translate(
+      'dashboard:outletDetails.loadPercentLabel',
+      { pct: 16 },
+      'ar'
+    );
+    const enLoadPct = translate(
+      'dashboard:outletDetails.loadPercentLabel',
+      { pct: 16 },
+      'en'
+    );
+    const arLimitShort = translate(
+      'dashboard:outletDetails.limitShortLabel',
+      { max: '9.0' },
+      'ar'
+    );
+    const enLimitShort = translate(
+      'dashboard:outletDetails.limitShortLabel',
+      { max: '9.0' },
+      'en'
+    );
+    const arHeroCap = translate(
+      'dashboard:totalCurrent.heroCapacityLabel',
+      { maxAmps: '16.0' },
+      'ar'
+    );
+    const enHeroCap = translate(
+      'dashboard:totalCurrent.heroCapacityLabel',
+      { maxAmps: '16.0' },
+      'en'
+    );
+    const arSafeBadge = translate('dashboard:totalCurrent.badgeSafe', undefined, 'ar');
+    const enSafeBadge = translate('dashboard:totalCurrent.badgeSafe', undefined, 'en');
+
+    assert(
+      arLoadPct.includes('16%') &&
+        enLoadPct === 'Load: 16%' &&
+        arLimitShort.includes('9.0 A') &&
+        enLimitShort === 'Limit: 9.0 A' &&
+        arHeroCap.includes('16.0 A') &&
+        !arHeroCap.includes('/ ·') &&
+        enHeroCap === 'of 16.0 A Master Capacity' &&
+        arSafeBadge === 'آمن' &&
+        enSafeBadge === 'Safe',
+      `Suite 19b: Outlet Detail & Total Current i18n keys interpolate numeric values cleanly in AR & EN ("${arLoadPct}", "${arLimitShort}", "${arHeroCap}", "${enHeroCap}")`
+    );
+
+    // 19c. Verify illustration preset auto-fill labels across all 16 presets in AR & EN
+    assert(
+      resolvePresetDeviceLabel('coffee', 'ar') === 'ماكينة قهوة' &&
+        resolvePresetDeviceLabel('coffee', 'en') === 'Coffee Maker' &&
+        resolvePresetDeviceLabel('tv', 'ar') === 'تلفاز' &&
+        resolvePresetDeviceLabel('tv', 'en') === 'TV' &&
+        resolvePresetDeviceLabel('laptop', 'ar') === 'حاسوب' &&
+        resolvePresetDeviceLabel('laptop', 'en') === 'Laptop' &&
+        resolvePresetDeviceLabel('fan', 'ar') === 'مروحة' &&
+        resolvePresetDeviceLabel('fan', 'en') === 'Fan',
+      'Suite 19c: resolvePresetDeviceLabel returns exact localized preset labels in AR and EN'
+    );
+
+    for (const opt of APPLIANCE_ICON_OPTIONS) {
+      const arPreset = resolvePresetDeviceLabel(opt.id, 'ar');
+      const enPreset = resolvePresetDeviceLabel(opt.id, 'en');
+      const enFromPersistedAr = localizeDisplayText(arPreset, {
+        lang: 'en',
+        kind: 'outlet',
+        channelNumber: 1,
+      });
+      assert(
+        arPreset.length > 0 &&
+          enPreset.length > 0 &&
+          !ARABIC_CHAR_REGEX.test(enPreset) &&
+          enFromPersistedAr === enPreset,
+        `Suite 19c: Preset "${opt.id}" resolves non-empty AR ("${arPreset}") & EN ("${enPreset}") labels and round-trips cleanly in English mode`
+      );
+    }
+
+    // 19d. Optimistic 0A/0W on Turn-Off (toggleOutlet + setMasterPower) & Rollback Restoration on Failure
+    await useDeviceStore.getState().setTransportEnvironment('mock');
+    await useDeviceStore.getState().setMasterPower(true);
+    useDeviceStore.getState().setDemoPortCurrents([2.5, 3.5, 0, 0]); // total 6.0A / 1320W
+    assert(
+      useDeviceStore.getState().ports[0].a === 2.5 &&
+        useDeviceStore.getState().ports[0].currentAmps === 2.5 &&
+        useDeviceStore.getState().totalAmps === 6.0 &&
+        useDeviceStore.getState().totalWatts === 1320,
+      'Suite 19d: Initial Demo Currents set to 2.5A + 3.5A = 6.0A (1320W)'
+    );
+
+    // Turning outlet-1 OFF immediately zeros ports[0].a/w and subtracts from totalAmps/totalWatts in 0ms
+    await useDeviceStore.getState().toggleOutlet('outlet-1', false);
+    const afterOff1 = useDeviceStore.getState();
+    assert(
+      afterOff1.outlets[0].isOn === false &&
+        afterOff1.ports[0].a === 0 &&
+        afterOff1.ports[0].currentAmps === 0 &&
+        afterOff1.ports[0].w === 0 &&
+        afterOff1.ports[0].powerWatts === 0 &&
+        afterOff1.totalAmps === 3.5 &&
+        afterOff1.totalWatts === 770,
+      'Suite 19d: toggleOutlet(outlet-1, false) optimistically zeros port 0 current/power and recomputes totalAmps=3.5A in 0ms'
+    );
+
+    // Turning outlet-2 OFF with failNextCommand=true optimistically zeros to 0A, then restores 3.5A on rollback!
+    useDeviceStore.getState().setFailNextCommand(true);
+    const failOffPromise = useDeviceStore
+      .getState()
+      .toggleOutlet('outlet-2', false);
+    assert(
+      useDeviceStore.getState().ports[1].a === 0 &&
+        useDeviceStore.getState().totalAmps === 0,
+      'Suite 19d: Optimistic turn-off zeros port 1 current and totalAmps synchronously before command settles'
+    );
+    const failOffRes = await failOffPromise;
+    const afterRollback = useDeviceStore.getState();
+    assert(
+      !failOffRes.ok &&
+        afterRollback.outlets[1].isOn === true &&
+        afterRollback.ports[1].a === 3.5 &&
+        afterRollback.ports[1].currentAmps === 3.5 &&
+        afterRollback.totalAmps === 3.5 &&
+        afterRollback.totalWatts === 770,
+      'Suite 19d: Failed turn-off command cleanly restores previous currentAmps/powerWatts and totalAmps on rollback'
+    );
+
+    // Master Power OFF zeros all eligible ports and totalAmps in 0ms
+    await useDeviceStore
+      .getState()
+      .setMasterPower(false, { overrideProtected: true });
+    const afterMasterOff = useDeviceStore.getState();
+    assert(
+      afterMasterOff.ports.every((p) => (p.a ?? 0) === 0 && (p.w ?? 0) === 0) &&
+        afterMasterOff.totalAmps === 0 &&
+        afterMasterOff.totalWatts === 0,
+      'Suite 19d: setMasterPower(false) immediately zeros all turned-off port currents and totalAmps/totalWatts in 0ms'
+    );
+
+    // 19e. Verify safeGoBack guard calls back() when canGoBack() is true and replace('/(tabs)') when false
+    let backCalled = 0;
+    let replacedWith: string | null = null;
+    safeGoBack({
+      canGoBack: () => true,
+      back: () => {
+        backCalled += 1;
+      },
+      replace: (href) => {
+        replacedWith = String(href);
+      },
+    });
+    assert(
+      backCalled === 1 && replacedWith === null,
+      'Suite 19e: safeGoBack calls router.back() when router.canGoBack() is true'
+    );
+
+    safeGoBack({
+      canGoBack: () => false,
+      back: () => {
+        backCalled += 1;
+      },
+      replace: (href) => {
+        replacedWith = String(href);
+      },
+    });
+    assert(
+      backCalled === 1 && replacedWith === '/(tabs)',
+      'Suite 19e: safeGoBack falls back to router.replace("/(tabs)") when router.canGoBack() is false'
+    );
+
+    pass('19. Zero-Delay Live Telemetry During Optimistic Guard, Interpolation & Preset Auto-Fill');
   }
 
   console.log(`\nALL ${results.length} QA VERIFICATION SUITES PASSED.`);

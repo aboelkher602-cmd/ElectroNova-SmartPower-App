@@ -138,6 +138,12 @@ export interface PortTelemetry {
   w: number | null;
   /** Daily energy consumption in kWh (from ESP32 or local YYYY-MM-DD accumulator fallback) */
   kwh: number;
+  /** Synchronized alias for `a` (live current in Amps) */
+  currentAmps?: number | null;
+  /** Synchronized alias for `w` (live power in Watts) */
+  powerWatts?: number | null;
+  /** Synchronized alias for `kwh` (daily energy in kWh) */
+  energyKwh?: number;
   /** Configured software overcurrent trip threshold (0.5 A .. 9.0 A, default 9.0 A) */
   maxA: number;
   /** True when this specific port tripped due to overcurrent and is locked OFF */

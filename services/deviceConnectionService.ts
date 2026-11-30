@@ -145,7 +145,7 @@ export interface OutboundHardwareCommand {
   manual?: boolean;
 }
 
-export const SMARTNEST_IDLE_REPORT_PING_THROTTLE_MS = 30_000;
+export const SMARTNEST_IDLE_REPORT_PING_THROTTLE_MS = 25_000;
 
 /**
  * Exponential reconnect backoff defaults: 5s -> 10s -> 20s -> 30s cap
@@ -171,6 +171,7 @@ export interface IDeviceConnectionService {
   isMqttConnected(): boolean;
   isEspOnline(): boolean;
   getLastEspHeartbeatMs(): number | null;
+  getLastTelemetryAtMs(): number | null;
   hasRecentTelemetry(nowMs?: number): boolean;
   getSmartnestDeviceOnlineMap(): Record<string, boolean>;
   getHardwareOfflineReason(): string | null;
@@ -513,15 +514,19 @@ function extractPortsArray(
     if (!entry || typeof entry !== 'object') return;
     const rec = entry as Record<string, unknown>;
     const portIdx = parsePortIndex(rec.i ?? rec.index ?? rec.port, idx);
-    const a = parseFiniteMetric(rec.a ?? rec.current ?? rec.amps);
-    const rawW = parseFiniteMetric(rec.w ?? rec.power ?? rec.watts);
+    const a = parseFiniteMetric(
+      rec.a ?? rec.current ?? rec.amps ?? rec.currentAmps
+    );
+    const rawW = parseFiniteMetric(
+      rec.w ?? rec.power ?? rec.watts ?? rec.powerWatts
+    );
     const w =
       rawW !== undefined
         ? Math.round(rawW)
         : a !== undefined
           ? Math.round(Math.max(0, a) * voltage)
           : undefined;
-    const kwh = parseFiniteMetric(rec.kwh ?? rec.energy);
+    const kwh = parseFiniteMetric(rec.kwh ?? rec.energy ?? rec.energyKwh);
     const rawMaxA = parseFiniteMetric(rec.maxA ?? rec.limit ?? rec.maxAmps);
     const maxA = rawMaxA !== undefined ? clampPortLimitAmps(rawMaxA) : undefined;
     const tripped =
@@ -540,6 +545,9 @@ function extractPortsArray(
       a,
       w,
       kwh,
+      currentAmps: a,
+      powerWatts: w,
+      energyKwh: kwh,
       maxA,
       tripped,
       tripAmps: tripped && a !== undefined ? a : undefined,
@@ -581,7 +589,7 @@ function extractTelemetryFields(parsed: Record<string, unknown>): {
   const tempExt = parseFiniteMetric(parsed.tempExt);
   const tempEsp = parseFiniteMetric(parsed.tempEsp);
   const rawPrimaryTemp = parseFiniteMetric(
-    parsed.temp ?? parsed.temperature ?? parsed.temperatureC
+    parsed.temp ?? parsed.tempC ?? parsed.temperature ?? parsed.temperatureC
   );
   const temp =
     rawPrimaryTemp !== undefined
@@ -1397,6 +1405,10 @@ export class DeviceConnectionService implements IDeviceConnectionService {
 
   getLastEspHeartbeatMs(): number | null {
     return this.lastEspHeartbeatMs;
+  }
+
+  getLastTelemetryAtMs(): number | null {
+    return this.lastTelemetryAtMs;
   }
 
   hasRecentTelemetry(nowMs: number = Date.now()): boolean {
@@ -2574,12 +2586,14 @@ export class DeviceConnectionService implements IDeviceConnectionService {
                     return;
                   }
                 }
+                const activeSlotMap = (this.activeConfig ?? effectiveConfig)
+                  .smartnestOutletDeviceIds;
                 const smartnestMsg =
                   effectiveConfig.protocol === 'smartnest' && topic
                     ? parseSmartnestInboundMessage(
                         topic,
                         evt.payload,
-                        effectiveConfig.smartnestOutletDeviceIds,
+                        activeSlotMap,
                         { retained: Boolean(evt.retained) }
                       )
                     : null;
@@ -2952,12 +2966,14 @@ export class DeviceConnectionService implements IDeviceConnectionService {
                   continue;
                 }
               }
+              const activeWsSlotMap = (this.activeConfig ?? effectiveConfig)
+                .smartnestOutletDeviceIds;
               const smartnestMsg =
                 effectiveConfig.protocol === 'smartnest' && frame.topic
                   ? parseSmartnestInboundMessage(
                       frame.topic,
                       frame.payload,
-                      effectiveConfig.smartnestOutletDeviceIds,
+                      activeWsSlotMap,
                       { retained: Boolean(frame.retained) }
                     )
                   : null;

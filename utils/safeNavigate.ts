@@ -7,6 +7,28 @@ export interface SafeRouterLike {
   push: (href: Href) => void;
 }
 
+export interface SafeBackRouterLike {
+  canGoBack?: () => boolean;
+  back: () => void;
+  replace: (href: Href) => void;
+}
+
+/**
+ * Safely navigates back if a parent route exists on the navigation stack;
+ * otherwise replaces with `fallbackHref` (`'/(tabs)'`) so React Navigation
+ * never dispatches an unhandled `GO_BACK` warning/error.
+ */
+export function safeGoBack(
+  router: SafeBackRouterLike,
+  fallbackHref: Href = '/(tabs)'
+): void {
+  if (typeof router.canGoBack === 'function' && router.canGoBack()) {
+    router.back();
+  } else {
+    router.replace(fallbackHref);
+  }
+}
+
 const lastTriggeredByKey = new Map<string, number>();
 let lastGlobalRouteTransitionAt = 0;
 

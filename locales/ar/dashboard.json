@@ -403,7 +403,7 @@
     "homeCardTitle": "إجمالي تيار المشترك",
     "homeCardSub": "اضغط لعرض تفاصيل الحمل وحماية 16A",
     "homeCardTrippedSub": "تم الفصل التلقائي لتجاوز 16A — المس لإعادة التفعيل",
-    "heroCapacityLabel": "من السعة الكلية للمشترك",
+    "heroCapacityLabel": "من أصل {{maxAmps}} A السعة الكلية",
     "zoneSafe": "نطاق آمن (< 12A)",
     "zoneWarn": "حمل مرتفع (12–14.5A)",
     "zoneDanger": "حمل حرج (> 14.5A)",

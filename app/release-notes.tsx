@@ -65,7 +65,13 @@ export default function ReleaseNotesScreen() {
     <ScreenContainer>
       <View style={[styles.topBar, { flexDirection: rowDirection }]}>
         <Pressable
-          onPress={() => router.back()}
+          onPress={() => {
+            if (router.canGoBack()) {
+              router.back();
+            } else {
+              router.replace('/(tabs)');
+            }
+          }}
           accessibilityRole="button"
           accessibilityLabel={t('common:actions.back')}
           style={[

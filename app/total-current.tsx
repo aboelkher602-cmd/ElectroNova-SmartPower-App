@@ -24,6 +24,7 @@ import { Surface } from '../components/ui/Surface';
 import { Typography } from '../components/ui/Typography';
 import { useDeviceController } from '../hooks/useDeviceController';
 import { useHaptics } from '../hooks/useHaptics';
+import { useLiveTelemetryRefresh } from '../hooks/useLiveTelemetryRefresh';
 import { useTheme } from '../hooks/useTheme';
 import { useTranslation } from '../i18n';
 import {
@@ -40,7 +41,7 @@ import {
   formatChannelCode,
   getOutletDisplayName,
 } from '../utils/format';
-import { safeNavigate } from '../utils/safeNavigate';
+import { safeGoBack, safeNavigate } from '../utils/safeNavigate';
 
 function polarToCartesian(
   cx: number,
@@ -81,10 +82,16 @@ export default function TotalCurrentScreen() {
   const allOutlets = useDeviceStore((s) => s.outlets);
   const [unlockBusy, setUnlockBusy] = useState(false);
 
+  useLiveTelemetryRefresh();
+
   const {
     ports,
     telemetry,
+    sensorsReady,
     voltage,
+    totalAmps,
+    totalWatts,
+    totalKwh,
     maxTotalAmps,
     totalOverload: storeTotalOverload,
     isSyncing,
@@ -96,9 +103,24 @@ export default function TotalCurrentScreen() {
   const displayVoltage = voltage ?? telemetry.voltage ?? 220;
 
   const totals = computeStripTotals(ports, {
-    reportedTotalA: telemetry.totalA > 0 ? telemetry.totalA : undefined,
-    reportedTotalW: telemetry.totalW > 0 ? telemetry.totalW : undefined,
-    reportedTotalKwh: telemetry.totalKwh > 0 ? telemetry.totalKwh : undefined,
+    reportedTotalA:
+      sensorsReady && totalAmps > 0
+        ? totalAmps
+        : telemetry.totalA > 0
+          ? telemetry.totalA
+          : undefined,
+    reportedTotalW:
+      sensorsReady && totalWatts > 0
+        ? totalWatts
+        : telemetry.totalW > 0
+          ? telemetry.totalW
+          : undefined,
+    reportedTotalKwh:
+      totalKwh > 0
+        ? totalKwh
+        : telemetry.totalKwh > 0
+          ? telemetry.totalKwh
+          : undefined,
     reportedMaxTotalA: maxTotalAmps || MAX_TOTAL_STRIP_AMPS,
     reportedTotalOverload: storeTotalOverload || telemetry.totalOverload,
     lastTrip: telemetry.lastTrip,
@@ -117,11 +139,7 @@ export default function TotalCurrentScreen() {
 
   const handleGoBack = useCallback(() => {
     void haptics.triggerSelection();
-    if (router.canGoBack()) {
-      router.back();
-    } else {
-      safeNavigate(router, '/(tabs)');
-    }
+    safeGoBack(router, '/(tabs)');
   }, [haptics, router]);
 
   const handleRefresh = useCallback(() => {
@@ -260,22 +278,27 @@ export default function TotalCurrentScreen() {
               variant="caption"
               color={loadStatus.color}
               allowFontScaling={false}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.85}
               style={styles.heroZoneText}
             >
               {zoneSubtitle}
             </Typography>
           </View>
 
-          <View style={[styles.statusBadgePill, { backgroundColor: zoneBg, borderColor: zoneBorder }]}>
-            <Typography
-              variant="caption"
-              color={loadStatus.color}
-              allowFontScaling={false}
-              style={styles.statusBadgeText}
-            >
-              {zoneBadgeLabel}
-            </Typography>
-          </View>
+          <Badge
+            label={zoneBadgeLabel}
+            tone={
+              isOverloadTripped || loadStatus.tone === 'red'
+                ? 'error'
+                : loadStatus.tone === 'amber'
+                  ? 'warning'
+                  : 'online'
+            }
+            showDot
+            style={styles.statusBadgePill}
+          />
         </View>
 
         {/* Precision Semi-Circular Arc Gauge */}
@@ -359,7 +382,9 @@ export default function TotalCurrentScreen() {
               align="center"
               style={styles.heroCapacitySub}
             >
-              {`\u2066/ ${totals.maxTotalA.toFixed(1)} A\u2069 · ${t('dashboard:totalCurrent.heroCapacityLabel')}`}
+              {t('dashboard:totalCurrent.heroCapacityLabel', {
+                maxAmps: totals.maxTotalA.toFixed(1),
+              })}
             </Typography>
           </View>
         </View>
@@ -708,24 +733,23 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   heroZoneChip: {
+    flexShrink: 1,
+    minWidth: 0,
     alignItems: 'center',
     gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
     borderRadius: 999,
     borderWidth: 1,
   },
   heroZoneText: {
+    flexShrink: 1,
     includeFontPadding: false,
   },
   statusBadgePill: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 999,
-    borderWidth: 1,
-  },
-  statusBadgeText: {
-    includeFontPadding: false,
+    flexShrink: 0,
+    minWidth: 64,
+    paddingHorizontal: 14,
   },
   gaugeWrap: {
     alignItems: 'center',

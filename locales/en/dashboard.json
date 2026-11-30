@@ -403,7 +403,7 @@
     "homeCardTitle": "Total Strip Current",
     "homeCardSub": "Tap to inspect load breakdown & 16A protection",
     "homeCardTrippedSub": "Auto-cutout triggered (> 16A) — tap to unlock",
-    "heroCapacityLabel": "of 16.0 A Master Capacity",
+    "heroCapacityLabel": "of {{maxAmps}} A Master Capacity",
     "zoneSafe": "Safe Zone (< 12A)",
     "zoneWarn": "Warning (12–14.5A)",
     "zoneDanger": "Danger (> 14.5A)",

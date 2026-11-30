@@ -41,6 +41,7 @@ import { Surface } from '../../components/ui/Surface';
 import { Switch } from '../../components/ui/Switch';
 import { Typography } from '../../components/ui/Typography';
 import { useHaptics } from '../../hooks/useHaptics';
+import { useLiveTelemetryRefresh } from '../../hooks/useLiveTelemetryRefresh';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
@@ -67,7 +68,7 @@ import {
   isOutletConfigured,
   localizeDefaultLabel,
 } from '../../utils/format';
-import { safeTriggerAction } from '../../utils/safeNavigate';
+import { safeGoBack, safeTriggerAction } from '../../utils/safeNavigate';
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 
@@ -100,10 +101,14 @@ export default function OutletDetailScreen() {
   const thermalCut = useDeviceStore((s) => s.thermalCut);
   const thermalCooldownSec = useDeviceStore((s) => s.thermalCooldownSec);
   const temperatureC = useDeviceStore((s) => s.temperatureC);
+  const isSyncing = useDeviceStore((s) => s.isSyncing);
+  const syncDeviceAction = useDeviceStore((s) => s.syncDevice);
   const toggleOutletAction = useDeviceStore((s) => s.toggleOutlet);
   const setPortCurrentLimit = useDeviceStore((s) => s.setPortCurrentLimit);
   const unlockTrippedPort = useDeviceStore((s) => s.unlockTrippedPort);
   const updateOutletSettings = useDeviceStore((s) => s.updateOutletSettings);
+
+  useLiveTelemetryRefresh();
 
   const confirmIndividualOff = usePreferencesStore(
     (s) => s.confirmations.confirmIndividualOff
@@ -173,7 +178,7 @@ export default function OutletDetailScreen() {
       <ScreenContainer>
         <View style={[styles.topBar, { flexDirection: rowDirection }]}>
           <Pressable
-            onPress={() => router.back()}
+            onPress={() => safeGoBack(router)}
             unstable_pressDelay={0}
             style={[
               styles.navBtn,
@@ -309,12 +314,17 @@ export default function OutletDetailScreen() {
     },
   ];
 
+  const handleRefresh = () => {
+    void haptics.triggerSelection();
+    void syncDeviceAction();
+  };
+
   return (
-    <ScreenContainer>
+    <ScreenContainer refreshing={isSyncing} onRefresh={handleRefresh}>
       {/* Top Navigation Bar */}
       <View style={[styles.topBar, { flexDirection: rowDirection }]}>
         <Pressable
-          onPress={() => safeTriggerAction('nav:back', () => router.back(), 400)}
+          onPress={() => safeTriggerAction('nav:back', () => safeGoBack(router), 400)}
           unstable_pressDelay={0}
           hitSlop={8}
           accessibilityRole="button"
@@ -391,7 +401,7 @@ export default function OutletDetailScreen() {
             thermalCooldownSec > 0
               ? t('dashboard:liveTelemetry.thermalBannerCooldownMsg', {
                   warning: getThermalCutoutWarning(language),
-                  seconds: thermalCooldownSec,
+                  sec: thermalCooldownSec,
                 })
               : getThermalCutoutWarning(language)
           }
@@ -778,11 +788,14 @@ export default function OutletDetailScreen() {
                   : theme.colors.textTertiary
               }
               numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.75}
+              allowFontScaling={false}
               style={styles.ltrMetricValue}
             >
               {canShowLivePortMetrics
-                ? `\u2066${portAmps.toFixed(2)} A\u2069`
-                : '\u2066-- A\u2069'}
+                ? `${portAmps.toFixed(2)}\u00A0A`
+                : '--\u00A0A'}
             </Typography>
           </View>
 
@@ -807,11 +820,14 @@ export default function OutletDetailScreen() {
                   : theme.colors.textTertiary
               }
               numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.75}
+              allowFontScaling={false}
               style={styles.ltrMetricValue}
             >
               {canShowLivePortMetrics
-                ? `\u2066${portWatts} W\u2069`
-                : '\u2066-- W\u2069'}
+                ? `${portWatts}\u00A0W`
+                : '--\u00A0W'}
             </Typography>
           </View>
 
@@ -832,14 +848,17 @@ export default function OutletDetailScreen() {
               variant="monoLarge"
               color={theme.accent}
               numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.75}
+              allowFontScaling={false}
               style={styles.ltrMetricValue}
             >
-              {`\u2066${portKwh.toFixed(2)} kWh\u2069`}
+              {`${portKwh.toFixed(2)}\u00A0kWh`}
             </Typography>
           </View>
         </View>
 
-        {/* 3px Dynamic Load Bar — Strictly 0% filled when sensors are inactive */}
+        {/* 3px Dynamic Load Bar */}
         <View style={styles.loadBarBlock}>
           <View
             style={[
@@ -875,7 +894,7 @@ export default function OutletDetailScreen() {
                 : hasPortSensorFault
                   ? t('dashboard:outletDetails.currentSensorFault')
                   : t('dashboard:outletDetails.loadPercentLabel', {
-                      percent: Math.round(loadBar.percentage),
+                      pct: Math.round(loadBar.percentage),
                     })}
             </Typography>
             <Typography
@@ -884,7 +903,7 @@ export default function OutletDetailScreen() {
               style={styles.tabularSmall}
             >
               {t('dashboard:outletDetails.limitShortLabel', {
-                limit: `\u2066${portMaxAmps.toFixed(1)} A\u2069`,
+                max: portMaxAmps.toFixed(1),
               })}
             </Typography>
           </View>
@@ -1381,10 +1400,12 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   ltrMetricValue: {
+    width: '100%',
     fontSize: 14,
     lineHeight: 20,
     writingDirection: 'ltr',
     fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
   },
   loadBarBlock: {
     width: '100%',

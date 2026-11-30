@@ -138,6 +138,7 @@ interface DeviceState {
   totalKwh: number;
   maxTotalAmps: number;
   totalOverload: boolean;
+  temperature: number | null;
   temperatureC: number | null;
   voltage: number;
   overcurrentCut: boolean;
@@ -440,6 +441,70 @@ function cloneOutletsSnapshot(outlets: Outlet[]): Outlet[] {
     commandStatus: 'idle',
     lastError: null,
   }));
+}
+
+/**
+ * Recomputes `ports`, `totalAmps`, `totalWatts`, `currentAmps`, `powerWatts`,
+ * and `telemetry` synchronously in 0ms when one or more ports are optimistically
+ * turned OFF (or rolled back on command failure).
+ */
+function applyOptimisticPortCurrentOverrides(
+  curr: DeviceState,
+  overridesByPort: ReadonlyMap<
+    0 | 1 | 2 | 3,
+    { a: number | null; w: number | null }
+  >
+): Pick<
+  DeviceState,
+  | 'ports'
+  | 'totalAmps'
+  | 'totalWatts'
+  | 'totalKwh'
+  | 'currentAmps'
+  | 'powerWatts'
+  | 'telemetry'
+> {
+  const nextPorts = curr.ports.map((p, idx) => {
+    const portIdx = idx as 0 | 1 | 2 | 3;
+    const override = overridesByPort.get(portIdx);
+    if (!override) return p;
+    return {
+      ...p,
+      a: override.a,
+      w: override.w,
+      currentAmps: override.a,
+      powerWatts: override.w,
+    };
+  }) as [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry];
+
+  const recomputed = computeStripTotals(nextPorts, {
+    reportedTotalKwh: curr.totalKwh > 0 ? curr.totalKwh : undefined,
+    reportedMaxTotalA: curr.maxTotalAmps,
+    reportedTotalOverload: curr.totalOverload,
+    lastTrip: curr.telemetry.lastTrip,
+    voltage: curr.voltage,
+  });
+
+  const nextAmps = curr.sensorsReady ? recomputed.totalA : curr.currentAmps;
+  const nextWatts = curr.sensorsReady ? recomputed.totalW : curr.powerWatts;
+
+  return {
+    ports: nextPorts,
+    totalAmps: recomputed.totalA,
+    totalWatts: recomputed.totalW,
+    totalKwh: recomputed.totalKwh,
+    currentAmps: nextAmps,
+    powerWatts: nextWatts,
+    telemetry: {
+      ...curr.telemetry,
+      ports: nextPorts,
+      amps: nextAmps,
+      watts: nextWatts,
+      totalA: recomputed.totalA,
+      totalW: recomputed.totalW,
+      totalKwh: recomputed.totalKwh,
+    },
+  };
 }
 
 function captureHardwareBackup(state: DeviceState): Outlet[] | null {
@@ -814,14 +879,24 @@ export const useDeviceStore = create<DeviceState>()(
           (nextTemp !== null && nextTemp > nextTempDanger) ||
           (nextTempExt !== null && nextTempExt > nextTempDanger);
 
+        const hasIncomingNumericAmps =
+          (Array.isArray(event.ports) &&
+            event.ports.some(
+              (p) => typeof p.a === 'number' && Number.isFinite(p.a)
+            )) ||
+          (typeof event.totalA === 'number' && Number.isFinite(event.totalA)) ||
+          (typeof event.amps === 'number' && Number.isFinite(event.amps));
+
         const nextSensorsReady =
-          event.sensorsReady !== undefined
-            ? event.sensorsReady
-            : Array.isArray(event.ports) && event.ports.length > 0
-              ? true
-              : event.amps !== undefined
+          event.sensorsReady === true
+            ? true
+            : event.sensorsReady === false && !hasIncomingNumericAmps
+              ? false
+              : Array.isArray(event.ports) && event.ports.length > 0
                 ? true
-                : curr.sensorsReady;
+                : hasIncomingNumericAmps
+                  ? true
+                  : curr.sensorsReady;
         const nextSensorFault =
           event.sensorFault !== undefined
             ? event.sensorFault
@@ -851,9 +926,14 @@ export const useDeviceStore = create<DeviceState>()(
               ? Boolean(incomingPort.sensorOk)
               : !nextSensorFault && prevPort.sensorOk;
 
-          const rawAmps =
+          const incomingAmps =
             incomingPort?.a !== undefined
               ? incomingPort.a
+              : incomingPort?.currentAmps;
+
+          const rawAmps =
+            incomingAmps !== undefined
+              ? incomingAmps
               : !Array.isArray(event.ports) &&
                   portIdx === 0 &&
                   event.amps !== undefined
@@ -863,10 +943,15 @@ export const useDeviceStore = create<DeviceState>()(
           const effectiveAmps =
             nextSensorsReady && sensorOk ? rawAmps : null;
 
+          const incomingWatts =
+            incomingPort?.w !== undefined
+              ? incomingPort.w
+              : incomingPort?.powerWatts;
+
           const effectiveWatts =
             nextSensorsReady && sensorOk
-              ? incomingPort?.w !== undefined && incomingPort.w !== null
-                ? Math.round(incomingPort.w)
+              ? incomingWatts !== undefined && incomingWatts !== null
+                ? Math.round(incomingWatts)
                 : !Array.isArray(event.ports) &&
                     portIdx === 0 &&
                     event.watts !== undefined &&
@@ -877,7 +962,7 @@ export const useDeviceStore = create<DeviceState>()(
 
           const dailyKwh = accumulatePortDailyEnergySync({
             portIndex: portIdx,
-            reportedKwh: incomingPort?.kwh,
+            reportedKwh: incomingPort?.kwh ?? incomingPort?.energyKwh,
             powerWatts: effectiveWatts,
           });
 
@@ -904,6 +989,9 @@ export const useDeviceStore = create<DeviceState>()(
             a: effectiveAmps,
             w: effectiveWatts,
             kwh: dailyKwh,
+            currentAmps: effectiveAmps,
+            powerWatts: effectiveWatts,
+            energyKwh: dailyKwh,
             maxA,
             tripped: isTripped,
             tripAmps: isTripped
@@ -1180,12 +1268,19 @@ export const useDeviceStore = create<DeviceState>()(
           totalKwh: computedTotals.totalKwh,
           maxTotalAmps: computedTotals.maxTotalA,
           totalOverload: isTotalOverloadNow,
+          temperature: nextTelemetry.temp,
           temperatureC: nextTelemetry.temp,
           voltage: nextTelemetry.voltage,
           overcurrentCut: anyPortTripped || isTotalOverloadNow,
           safetyAlert: resolvedAlert,
         });
-        if (hasAuthoritativeOutletReport) {
+        const didOutletOrProtectionStateChange =
+          changedOutlet !== undefined ||
+          !curr.hasLiveHardwareTruth ||
+          isOverTempNow !== prevThermalCut ||
+          isTotalOverloadNow !== prevTotalOverload ||
+          newlyTrippedPortIndex !== null;
+        if (hasAuthoritativeOutletReport && didOutletOrProtectionStateChange) {
           flushDevicePersistenceIfLive(get());
         }
 
@@ -1506,6 +1601,7 @@ export const useDeviceStore = create<DeviceState>()(
         totalKwh: 0,
         maxTotalAmps: MAX_TOTAL_STRIP_AMPS,
         totalOverload: false,
+        temperature: null,
         temperatureC: null,
         voltage: DEFAULT_LINE_VOLTAGE,
         overcurrentCut: false,
@@ -2331,6 +2427,7 @@ export const useDeviceStore = create<DeviceState>()(
               telemetry: { ...INITIAL_TELEMETRY },
               currentAmps: null,
               powerWatts: null,
+              temperature: null,
               temperatureC: null,
               voltage: 220,
               overcurrentCut: false,
@@ -2362,6 +2459,7 @@ export const useDeviceStore = create<DeviceState>()(
             totalKwh: 0,
             maxTotalAmps: MAX_TOTAL_STRIP_AMPS,
             totalOverload: false,
+            temperature: null,
             temperatureC: null,
             voltage: 220,
             overcurrentCut: false,
@@ -2612,6 +2710,10 @@ export const useDeviceStore = create<DeviceState>()(
           const simulationSnapshot = { ...state.simulation };
           const displayName = getOutletDisplayName(outlet);
           const chCode = formatChannelCode(outlet.channelNumber);
+          const previousPortMetrics = {
+            a: state.ports[portIdx]?.a ?? null,
+            w: state.ports[portIdx]?.w ?? null,
+          };
 
           // Synchronous fast-path in Demo Mode ONLY when no latency or failure simulation is active
           const useMockWhileProbing =
@@ -2632,6 +2734,12 @@ export const useDeviceStore = create<DeviceState>()(
               connectivity: 'online',
               lastSyncedAt: timestamp,
               masterError: null,
+              ...(!targetState
+                ? applyOptimisticPortCurrentOverrides(
+                    curr,
+                    new Map([[portIdx, { a: 0, w: 0 }]])
+                  )
+                : null),
               outlets: curr.outlets.map((o) =>
                 o.id === outletId
                   ? {
@@ -2682,6 +2790,12 @@ export const useDeviceStore = create<DeviceState>()(
           set((curr) => ({
             pendingOutletIds: [...curr.pendingOutletIds, outletId],
             masterError: null,
+            ...(!targetState
+              ? applyOptimisticPortCurrentOverrides(
+                  curr,
+                  new Map([[portIdx, { a: 0, w: 0 }]])
+                )
+              : null),
             outlets: curr.outlets.map((o) =>
               o.id === outletId
                 ? {
@@ -2865,6 +2979,12 @@ export const useDeviceStore = create<DeviceState>()(
             pendingOutletIds: curr.pendingOutletIds.filter(
               (id) => id !== outletId
             ),
+            ...(!targetState
+              ? applyOptimisticPortCurrentOverrides(
+                  curr,
+                  new Map([[portIdx, previousPortMetrics]])
+                )
+              : null),
             outlets: curr.outlets.map((o) =>
               o.id === outletId
                 ? {
@@ -3067,6 +3187,22 @@ export const useDeviceStore = create<DeviceState>()(
           const previousOutletStates = new Map<string, boolean>(
             state.outlets.map((o) => [o.id, o.isOn])
           );
+          const previousMasterPortMetrics = new Map<
+            0 | 1 | 2 | 3,
+            { a: number | null; w: number | null }
+          >();
+          const zeroMasterPortMetrics = new Map<
+            0 | 1 | 2 | 3,
+            { a: number | null; w: number | null }
+          >();
+          for (const o of eligibleOutlets) {
+            const pIdx = ((o.channelNumber - 1) & 3) as 0 | 1 | 2 | 3;
+            previousMasterPortMetrics.set(pIdx, {
+              a: state.ports[pIdx]?.a ?? null,
+              w: state.ports[pIdx]?.w ?? null,
+            });
+            zeroMasterPortMetrics.set(pIdx, { a: 0, w: 0 });
+          }
           const simulationSnapshot = { ...state.simulation };
           const optimisticMasterTs = new Date().toISOString();
 
@@ -3079,6 +3215,12 @@ export const useDeviceStore = create<DeviceState>()(
             masterCommandStatus: 'pending',
             masterError: null,
             pendingOutletIds: eligibleIds,
+            ...(!targetState
+              ? applyOptimisticPortCurrentOverrides(
+                  curr,
+                  zeroMasterPortMetrics
+                )
+              : null),
             outlets: curr.outlets.map((o) =>
               eligibleIds.includes(o.id)
                 ? {
@@ -3238,6 +3380,12 @@ export const useDeviceStore = create<DeviceState>()(
             masterCommandStatus: 'error',
             masterError: errorMsg,
             pendingOutletIds: [],
+            ...(!targetState
+              ? applyOptimisticPortCurrentOverrides(
+                  curr,
+                  previousMasterPortMetrics
+                )
+              : null),
             outlets: curr.outlets.map((o) =>
               eligibleIds.includes(o.id)
                 ? {
@@ -3522,6 +3670,9 @@ export const useDeviceStore = create<DeviceState>()(
                 ...p,
                 a,
                 w,
+                currentAmps: a,
+                powerWatts: w,
+                energyKwh: p.kwh,
                 maxA,
                 tripped: portTripped,
                 tripAmps: portTripped ? a : null,
@@ -3931,6 +4082,7 @@ export const useDeviceStore = create<DeviceState>()(
             totalKwh: 0,
             maxTotalAmps: MAX_TOTAL_STRIP_AMPS,
             totalOverload: false,
+            temperature: null,
             temperatureC: null,
             voltage: DEFAULT_LINE_VOLTAGE,
             overcurrentCut: false,
@@ -4176,6 +4328,8 @@ export const useDeviceStore = create<DeviceState>()(
               options?.disconnectHardware === false ? curr.currentAmps : null,
             powerWatts:
               options?.disconnectHardware === false ? curr.powerWatts : null,
+            temperature:
+              options?.disconnectHardware === false ? curr.temperature : null,
             temperatureC:
               options?.disconnectHardware === false ? curr.temperatureC : null,
             voltage:

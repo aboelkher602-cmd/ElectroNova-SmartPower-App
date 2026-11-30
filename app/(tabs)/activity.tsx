@@ -424,7 +424,7 @@ export default function ActivityScreen() {
             thermalCooldownSec > 0
               ? t('dashboard:liveTelemetry.thermalBannerCooldownMsg', {
                   warning: getThermalCutoutWarning(language),
-                  seconds: thermalCooldownSec,
+                  sec: thermalCooldownSec,
                 })
               : getThermalCutoutWarning(language)
           }
