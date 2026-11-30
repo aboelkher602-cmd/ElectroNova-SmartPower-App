@@ -1053,7 +1053,7 @@ export function maskSmartnestSecret(secret?: string | null): string {
 /**
  * Maps an array of discovered Smartnest devices (up to 4 channels) into a
  * normalized `SmartnestOutletMap` (`'1'..'4'`), respecting explicit channel numbers
- * in device names (e.g. "Outlet 2", "CH 3", "مقبس 4") and preserving existing
+ * in device names (e.g. "Outlet 2", "CH 3", or Arabic socket labels) and preserving existing
  * fallback IDs for any unmapped slots.
  */
 export function mapCapturedSmartnestDevicesToOutlets(

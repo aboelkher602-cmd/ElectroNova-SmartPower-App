@@ -406,7 +406,7 @@ export function Esp32PairingModal({
           subsystem: 'WiFi',
           userMessage:
             reconnectOutcome.errorMessage ??
-            'تعذر إعادة الاتصال التلقائي بشبكة المنزل خلال 15 ثانية. اضغط الزر أدناه لفتح لوحة الواي فاي السريعة.',
+            t('common:pairing.autoReconnectTimeout15s'),
           rawError: `Android silent Wi-Fi switch timed out after ${reconnectOutcome.elapsedMs}ms for SSID="${trimmedSsid}"`,
           code: 'WIFI_AUTO_RECONNECT_TIMEOUT',
           payload: `SSID=${trimmedSsid}`,
@@ -976,7 +976,11 @@ export function Esp32PairingModal({
                         ]}
                       >
                         <Typography variant="caption" tone="accent">
-                          {diagCopied ? 'تم النسخ ✓' : 'نسخ التشخيص'}
+                          {t(
+                            diagCopied
+                              ? 'common:actions.copiedDiag'
+                              : 'common:actions.copyDiag'
+                          )}
                         </Typography>
                       </Pressable>
                     </View>
@@ -1416,7 +1420,11 @@ export function Esp32PairingModal({
                         ]}
                       >
                         <Typography variant="caption" tone="accent">
-                          {diagCopied ? 'تم النسخ ✓' : 'نسخ التشخيص'}
+                          {t(
+                            diagCopied
+                              ? 'common:actions.copiedDiag'
+                              : 'common:actions.copyDiag'
+                          )}
                         </Typography>
                       </Pressable>
                     </View>
@@ -1488,11 +1496,13 @@ export function Esp32PairingModal({
                     tone="primary"
                     style={styles.flex1}
                   >
-                    {`لم يسمح نظام أندرويد بالتبديل الصامت إلى الشبكة "${wifiSsid.trim()}". تم نسخ اسم الشبكة تلقائياً — افتح لوحة الواي فاي السريعة بنقرة واحدة للاتصال ثم تابع.`}
+                    {t('common:pairing.androidSilentSwitchBlocked', {
+                      ssid: wifiSsid.trim(),
+                    })}
                   </Typography>
                 </View>
                 <Button
-                  label="فتح لوحة الواي فاي السريعة (تم نسخ اسم الشبكة)"
+                  label={t('common:pairing.openQuickWifiPanelBtn')}
                   variant="primary"
                   size="sm"
                   fullWidth
@@ -1501,7 +1511,7 @@ export function Esp32PairingModal({
                   }}
                 />
                 <Button
-                  label="متابعة للخطوة 4 بعد الاتصال بالواي فاي"
+                  label={t('common:pairing.continueToStep4Btn')}
                   variant="secondary"
                   size="sm"
                   fullWidth
@@ -1531,7 +1541,7 @@ export function Esp32PairingModal({
               <Button
                 label={
                   isAutoReconnectingWifi
-                    ? 'جارٍ إعادة الاتصال بشبكة المنزل...'
+                    ? t('common:pairing.reconnectingHomeWifi')
                     : isProvisioning
                       ? t('settings:pairing.step3.provisioningBtn')
                       : t('settings:pairing.step3.provisionBtn')
@@ -1623,7 +1633,7 @@ export function Esp32PairingModal({
                 <Globe size={15} color={theme.colors.statusOnline} />
                 <Typography variant="small" tone="primary" style={styles.flex1}>
                   {espVerifiedAfterProvision
-                    ? 'تم التحقق تلقائياً من اتصال المشترك عبر Smartnest MQTT بنجاح'
+                    ? t('common:pairing.smartnestAutoVerified')
                     : t('settings:pairing.smartnest.step4ModeNotice')}
                 </Typography>
               </View>
@@ -1731,7 +1741,11 @@ export function Esp32PairingModal({
                         ]}
                       >
                         <Typography variant="caption" tone="accent">
-                          {diagCopied ? 'تم النسخ ✓' : 'نسخ التشخيص'}
+                          {t(
+                            diagCopied
+                              ? 'common:actions.copiedDiag'
+                              : 'common:actions.copyDiag'
+                          )}
                         </Typography>
                       </Pressable>
                     </View>

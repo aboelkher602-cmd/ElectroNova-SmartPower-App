@@ -29,6 +29,7 @@ import { BrandedSplashScreen } from '../components/ui/BrandedSplashScreen';
 import { ToastOverlay } from '../components/ui/ToastOverlay';
 import { useAutomationScheduler } from '../hooks/useAutomationScheduler';
 import { useTheme } from '../hooks/useTheme';
+import { translate } from '../i18n';
 import { subscribeToPhoneNetworkMonitor } from '../services/wifiReconnectService';
 import { useAuthStore } from '../store/authStore';
 import { useDeviceStore } from '../store/useDeviceStore';
@@ -120,10 +121,10 @@ export class RootErrorBoundary extends Component<
           <View style={styles.errorCard}>
             <Text style={styles.errorBrand}>ELECTRONOVA</Text>
             <Text style={styles.errorTitle}>
-              حدث خطأ غير متوقع · Unexpected Error
+              {translate('common:errorBoundary.unexpectedTitle')}
             </Text>
             <Text style={styles.errorSubtitle}>
-              تم تفعيل الحماية التلقائية لمنع إغلاق التطبيق. يرجى المحاولة مرة أخرى.
+              {translate('common:errorBoundary.unexpectedMessage')}
             </Text>
             {this.state.errorMessage ? (
               <Text numberOfLines={3} style={styles.errorDetail}>
@@ -139,7 +140,7 @@ export class RootErrorBoundary extends Component<
               ]}
             >
               <Text style={styles.errorButtonText}>
-                إعادة المحاولة · Try Again
+                {translate('common:errorBoundary.tryAgainBtn')}
               </Text>
             </Pressable>
           </View>

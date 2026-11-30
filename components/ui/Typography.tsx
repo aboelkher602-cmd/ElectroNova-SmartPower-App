@@ -151,7 +151,7 @@ export function Typography({
       ]}
       {...rest}
     >
-      {children}
+      {safeChildren}
     </Text>
   );
 }

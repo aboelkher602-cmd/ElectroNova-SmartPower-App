@@ -48,6 +48,7 @@ import {
   isOutletConfigured,
   localizeDefaultLabel,
 } from '../../utils/format';
+import { localizeDisplayText } from '../../utils/localizeDisplayText';
 
 const DURATION_PRESETS = [30, 60, 120, 180, 240] as const;
 const WORKDAYS: Weekday[] = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu'];
@@ -111,6 +112,10 @@ const RoutineCard = memo(function RoutineCard({
             )}`
           : getOutletDisplayName(targetOutlet)
         : t('dashboard:automation.channelTarget');
+  const localizedRuleName = localizeDisplayText(rule.name, {
+    lang: language,
+    kind: 'routine',
+  });
 
   return (
     <Surface
@@ -245,7 +250,7 @@ const RoutineCard = memo(function RoutineCard({
                     align={isRTL ? 'right' : 'left'}
                     style={styles.fullWidth}
                   >
-                    {rule.name}
+                    {localizedRuleName}
                   </Typography>
                 </View>
               </View>
@@ -255,7 +260,7 @@ const RoutineCard = memo(function RoutineCard({
               value={rule.enabled}
               onValueChange={() => onToggle(rule.id)}
               accentColor={theme.accent}
-              accessibilityLabel={rule.name}
+              accessibilityLabel={localizedRuleName}
             />
           </View>
 
@@ -324,7 +329,7 @@ const RoutineCard = memo(function RoutineCard({
             </View>
 
             <Pressable
-              onPress={() => onDelete(rule.id, rule.name)}
+              onPress={() => onDelete(rule.id, localizedRuleName)}
               hitSlop={10}
               accessibilityRole="button"
               accessibilityLabel={t('common:actions.delete')}

@@ -34,6 +34,7 @@ import {
   filterActivityEvents,
   groupActivityByDate,
   localizeActivityDescription,
+  localizeActivityTitle,
   type ActivityFilter,
 } from '../../features/activity/helpers';
 import { useHaptics } from '../../hooks/useHaptics';
@@ -42,7 +43,7 @@ import { useTranslation } from '../../i18n';
 import { useActivityStore } from '../../store/useActivityStore';
 import {
   formatOvercurrentTripWarning,
-  THERMAL_CUTOUT_WARNING_AR,
+  getThermalCutoutWarning,
   useDeviceStore,
 } from '../../store/useDeviceStore';
 import { usePreferencesStore } from '../../store/usePreferencesStore';
@@ -121,7 +122,7 @@ const ActivityEventCard = memo(function ActivityEventCard({
             numberOfLines={1}
             style={styles.eventTitle}
           >
-            {evt.title}
+            {localizeActivityTitle(evt.title, language)}
           </Typography>
         </View>
 
@@ -292,10 +293,10 @@ export default function ActivityScreen() {
   }, [filtered, isRTL, language]);
 
   const healthStatusLabel = hasAnyPortTripped
-    ? 'فصل حماية تيار'
+    ? t('dashboard:activity.statusPortTripBadge')
     : isThermalLocked
-      ? 'فصل حراري \u2066≥ 65°C\u2069'
-      : 'الحماية نشطة · آمن';
+      ? t('dashboard:activity.statusThermalCutBadge')
+      : t('dashboard:activity.statusActiveSafeBadge');
 
   const healthTone =
     hasAnyPortTripped || isThermalLocked ? 'error' : 'online';
@@ -403,7 +404,7 @@ export default function ActivityScreen() {
             align={isRTL ? 'right' : 'left'}
             style={styles.fullWidth}
           >
-            سجل عمليات التشغيل والحماية اللحظية
+            {t('dashboard:activity.headerLiveSub')}
           </Typography>
         </View>
 
@@ -418,20 +419,25 @@ export default function ActivityScreen() {
       {isThermalLocked ? (
         <StatusBanner
           tone="error"
-          title="حماية الحرارة المرتفعة (\u2066> 65°C\u2069)"
+          title={t('dashboard:liveTelemetry.thermalBannerTitle')}
           message={
             thermalCooldownSec > 0
-              ? `${THERMAL_CUTOUT_WARNING_AR} — عداد التبريد الإلزامي: ${thermalCooldownSec} ثوانٍ`
-              : THERMAL_CUTOUT_WARNING_AR
+              ? t('dashboard:liveTelemetry.thermalBannerCooldownMsg', {
+                  warning: getThermalCutoutWarning(language),
+                  seconds: thermalCooldownSec,
+                })
+              : getThermalCutoutWarning(language)
           }
           style={styles.protectionBanner}
         />
       ) : hasAnyPortTripped ? (
         <StatusBanner
           tone="error"
-          title={`فصل حماية التيار للمقبس رقم ${trippedPorts[0].i + 1}`}
-          message={formatOvercurrentTripWarning(trippedPorts[0].maxA)}
-          actionLabel="فك القفل"
+          title={t('dashboard:liveTelemetry.portTripBannerTitle', {
+            number: trippedPorts[0].i + 1,
+          })}
+          message={formatOvercurrentTripWarning(trippedPorts[0].maxA, language)}
+          actionLabel={t('common:actions.unlockPort')}
           onAction={() => {
             void unlockTrippedPort(trippedPorts[0].i);
           }}
@@ -472,9 +478,7 @@ export default function ActivityScreen() {
               numberOfLines={1}
               style={styles.shrinkText}
             >
-              {isRTL
-                ? 'حد الحماية: \u20669A\u2069 لكل مقبس · \u206616A\u2069 كلي · \u206665°C\u2069'
-                : 'Protection: \u20669A\u2069/Port · \u206616A\u2069 Total · \u206665°C\u2069'}
+              {t('dashboard:activity.protectionThresholdsLine')}
             </Typography>
           </View>
 
@@ -515,7 +519,7 @@ export default function ActivityScreen() {
               );
               const shortName = matchingOutlet
                 ? getOutletShortName(matchingOutlet)
-                : `مقبس 0${port.i + 1}`;
+                : formatChannelCode(port.i + 1);
               return (
                 <View
                   key={port.i}
@@ -573,7 +577,7 @@ export default function ActivityScreen() {
                       color={theme.colors.statusError}
                       allowFontScaling={false}
                     >
-                      فك القفل
+                      {t('common:actions.unlockPort')}
                     </Typography>
                   </Pressable>
                 </View>

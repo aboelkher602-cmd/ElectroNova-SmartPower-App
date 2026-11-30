@@ -49,7 +49,7 @@ export interface StripStatusHeaderProps {
  * - Clean Top Bar: ELECTRONOVA lockup on right; borderless lightweight icon actions on left.
  * - Strip Title Row: Crisp device name + subtle inline rename icon.
  * - Live Telemetry Metadata Line: Distinct tinted rounded pill badge for
- *   (وضع تجريبي / متصل / غير متصل) + inline 42.1°C · 220V · room/sensor status.
+ *   (Demo / Connected / Disconnected) + inline 42.1°C · 220V · room/sensor status.
  */
 export const StripStatusHeader = memo(function StripStatusHeader({
   deviceInfo,
@@ -367,7 +367,7 @@ export const StripStatusHeader = memo(function StripStatusHeader({
           numberOfLines={1}
           style={styles.inlineRoomOrSensorText}
         >
-          {!sensorsReady ? 'الحساسات غير مفعّلة بعد' : roomLabel}
+          {!sensorsReady ? t('dashboard:header.sensorsPending') : roomLabel}
         </Typography>
       </View>
     </View>

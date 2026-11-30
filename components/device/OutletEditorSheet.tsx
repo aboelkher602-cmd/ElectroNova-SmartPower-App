@@ -36,14 +36,14 @@ export function OutletEditorSheet({
 }: OutletEditorSheetProps) {
   const theme = useTheme();
   const haptics = useHaptics();
-  const { t, rowDirection, textAlign } = useTranslation();
+  const { t, language, rowDirection, textAlign } = useTranslation();
 
   const renameOutlet = useDeviceStore((s) => s.renameOutlet);
   const updateOutletCategory = useDeviceStore((s) => s.updateOutletCategory);
   const updateOutletIcon = useDeviceStore((s) => s.updateOutletIcon);
   const updateOutletAccent = useDeviceStore((s) => s.updateOutletAccent);
 
-  const syncKey = visible && outlet ? outlet.id : null;
+  const syncKey = visible && outlet ? `${outlet.id}:${language}` : null;
   const [prevSyncKey, setPrevSyncKey] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [category, setCategory] = useState<ApplianceCategory>('General');
@@ -54,7 +54,9 @@ export function OutletEditorSheet({
     setPrevSyncKey(syncKey);
     if (outlet && visible) {
       setName(
-        isOutletConfigured(outlet) ? localizeDefaultLabel(outlet.name) : ''
+        isOutletConfigured(outlet)
+          ? localizeDefaultLabel(outlet.name, language)
+          : ''
       );
       setCategory(outlet.category);
       setIcon(outlet.icon);

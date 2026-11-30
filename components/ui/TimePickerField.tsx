@@ -94,8 +94,8 @@ export function TimePickerField({
   };
 
   const periodOptions: { value: TimePeriod; label: string }[] = [
-    { value: 'AM', label: language === 'ar' ? 'ص' : 'AM' },
-    { value: 'PM', label: language === 'ar' ? 'م' : 'PM' },
+    { value: 'AM', label: t('common:time.am') },
+    { value: 'PM', label: t('common:time.pm') },
   ];
 
   const digitFontStyle =
@@ -114,7 +114,7 @@ export function TimePickerField({
         },
       ]}
     >
-      {/* Header Row: Label + Compact AM/PM (ص / م) Pill Toggle */}
+      {/* Header Row: Label + Compact AM/PM Pill Toggle */}
       <View
         style={[
           styles.headerRow,

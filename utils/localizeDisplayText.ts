@@ -229,7 +229,7 @@ function translateArabicPatternsToEnglish(
   input: string,
   options?: LocalizeDisplayOptions
 ): string {
-  // Unassigned / numbered socket labels ("مقبس 01", "مقبس 02 · أضف جهازاً", "المقبس رقم 3")
+  // Unassigned / numbered socket labels (Arabic socket/port prefixes + 1..4)
   const unassignedMatch = input.match(
     /^(?:\u0645\u0642\u0628\u0633|\u0645\u0646\u0641\u0630)\s*0?([1-4])\s*[\u00b7\u2014-]\s*.*$/
   );

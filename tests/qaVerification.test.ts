@@ -8,7 +8,10 @@ import {
   setAppEnvironmentOverride,
   shouldShowDeveloperSettingsSection,
 } from '../constants/developerMode';
-import { localizeActivityDescription } from '../features/activity/helpers';
+import {
+  localizeActivityDescription,
+  localizeActivityTitle,
+} from '../features/activity/helpers';
 import {
   computeDirectionalStyles,
   getCurrentLanguage,
@@ -169,12 +172,16 @@ import {
   runDueAutomations,
 } from '../hooks/useAutomationScheduler';
 import {
+  formatOvercurrentTripWarning,
+  formatTotalOverloadWarning,
+  getThermalCutoutWarning,
   OPTIMISTIC_IN_FLIGHT_GUARD_MS,
   useDeviceStore,
 } from '../store/useDeviceStore';
 import { usePreferencesStore } from '../store/usePreferencesStore';
 import { ACCENT_LIST, createTheme } from '../theme';
 import type { HardwareConnectionConfig } from '../types';
+import { presentError as presentUiError } from '../utils/errorPresenter';
 import {
   addMinutesToTime,
   computeDurationMinutes,
@@ -183,10 +190,16 @@ import {
   formatTime12Hour,
   from12HourParts,
   getOutletDisplayName,
+  getOutletShortName,
   isOutletConfigured,
   localizeDefaultLabel,
   to12HourParts,
 } from '../utils/format';
+import {
+  ARABIC_CHAR_REGEX,
+  containsArabicText,
+  localizeDisplayText,
+} from '../utils/localizedDisplayText';
 
 class MockBrokerSocket implements WebSocketLike {
   binaryType = 'arraybuffer';
@@ -6674,6 +6687,285 @@ async function runAllTests(): Promise<void> {
     }
 
     pass('17. Single-Source-of-Truth report/status (ports[0..3]) Anti-Ghost-Flicker Regression');
+  }
+
+  // ==========================================================================
+  // SUITE 18: Strict 100% English-Only Rendering Guardrail & Dynamic Localization
+  // ==========================================================================
+  {
+    interface FsDirEntryLike {
+      name: string;
+      isDirectory(): boolean;
+      isFile(): boolean;
+    }
+    interface FsModuleLike {
+      readFileSync(filePath: string, encoding: string): string;
+      existsSync(filePath: string): boolean;
+      readdirSync(
+        dirPath: string,
+        options: { withFileTypes: true }
+      ): FsDirEntryLike[];
+    }
+    interface PathModuleLike {
+      resolve(...segments: string[]): string;
+      join(...segments: string[]): string;
+      relative(from: string, to: string): string;
+    }
+
+    const fsMod = (await import('node:' + 'fs')) as unknown as FsModuleLike;
+    const pathMod = (await import(
+      'node:' + 'path'
+    )) as unknown as PathModuleLike;
+    const nodeProcess = (
+      globalThis as unknown as { process: { cwd(): string } }
+    ).process;
+    const projectRoot = pathMod.resolve(nodeProcess.cwd());
+
+    // 18a. Verify every file in `locales/en/*.json` has ZERO Arabic characters and 100% key parity with `locales/ar/*.json`
+    const collectFlatLeafEntries = (
+      obj: Record<string, unknown>,
+      prefix = ''
+    ): [string, string][] => {
+      const entries: [string, string][] = [];
+      for (const [k, v] of Object.entries(obj)) {
+        const nextKey = prefix ? `${prefix}.${k}` : k;
+        if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+          entries.push(
+            ...collectFlatLeafEntries(v as Record<string, unknown>, nextKey)
+          );
+        } else {
+          entries.push([nextKey, String(v ?? '')]);
+        }
+      }
+      return entries;
+    };
+
+    const localeBundles: [
+      string,
+      Record<string, unknown>,
+      Record<string, unknown>,
+    ][] = [
+      ['common.json', arCommon as Record<string, unknown>, enCommon as Record<string, unknown>],
+      ['dashboard.json', arDashboard as Record<string, unknown>, enDashboard as Record<string, unknown>],
+      ['settings.json', arSettings as Record<string, unknown>, enSettings as Record<string, unknown>],
+    ];
+
+    for (const [fileName, arBundle, enBundle] of localeBundles) {
+      const rawEnJson = fsMod.readFileSync(
+        pathMod.join(projectRoot, 'locales', 'en', fileName),
+        'utf-8'
+      );
+      assert(
+        !ARABIC_CHAR_REGEX.test(rawEnJson),
+        `Suite 18a: locales/en/${fileName} contains ZERO Arabic characters ([\\u0600-\\u06FF])`
+      );
+
+      const arEntries = collectFlatLeafEntries(arBundle);
+      const enEntries = collectFlatLeafEntries(enBundle);
+      const arKeySet = new Set(arEntries.map(([k]) => k));
+      const enKeySet = new Set(enEntries.map(([k]) => k));
+      const missingInEn = [...arKeySet].filter((k) => !enKeySet.has(k));
+      const missingInAr = [...enKeySet].filter((k) => !arKeySet.has(k));
+
+      assert(
+        missingInEn.length === 0 && missingInAr.length === 0,
+        `Suite 18a: locales/en/${fileName} has 100% recursive key parity with locales/ar/${fileName} (missingInEn=${missingInEn.join(',')}, missingInAr=${missingInAr.join(',')})`
+      );
+    }
+
+    // 18b. Static source scan: ZERO unguarded hardcoded Arabic characters across code directories
+    const guardedSourceDirs = [
+      'app',
+      'components',
+      'features',
+      'hooks',
+      'services',
+      'store',
+      'utils',
+      'src',
+      'constants',
+      'i18n',
+      'theme',
+    ];
+    const arabicLeaksInSource: string[] = [];
+    const walkDir = (dirPath: string): void => {
+      if (!fsMod.existsSync(dirPath)) return;
+      for (const entry of fsMod.readdirSync(dirPath, { withFileTypes: true })) {
+        const full = pathMod.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          walkDir(full);
+        } else if (entry.isFile() && /\.(ts|tsx)$/.test(entry.name)) {
+          const content = fsMod.readFileSync(full, 'utf-8');
+          const lines = content.split(/\r?\n/);
+          lines.forEach((line: string, idx: number) => {
+            if (ARABIC_CHAR_REGEX.test(line)) {
+              const rel = pathMod
+                .relative(projectRoot, full)
+                .replace(/\\/g, '/');
+              arabicLeaksInSource.push(`${rel}:${idx + 1}`);
+            }
+          });
+        }
+      }
+    };
+    for (const dirName of guardedSourceDirs) {
+      walkDir(pathMod.join(projectRoot, dirName));
+    }
+    assert(
+      arabicLeaksInSource.length === 0,
+      `Suite 18b: Zero unguarded hardcoded Arabic characters across source files (found: ${arabicLeaksInSource.join(', ')})`
+    );
+
+    // 18c. Runtime English Mode (`language === 'en'`): LTR layout + zero Arabic in names, errors, banners, routines & activity logs
+    const prevLang = usePreferencesStore.getState().language;
+    try {
+      usePreferencesStore.getState().setLanguage('en');
+
+      const enDir = computeDirectionalStyles('en');
+      assert(
+        getCurrentLanguage() === 'en' &&
+          isLanguageRTL('en') === false &&
+          enDir.isRTL === false &&
+          enDir.rowDirection === 'row' &&
+          enDir.writingDirection === 'ltr' &&
+          enDir.textAlign === 'left',
+        'Suite 18c: Switching to English immediately activates LTR layout & direction styles'
+      );
+
+      const defaultArabicSamples: [
+        string,
+        string,
+        Parameters<typeof localizeDisplayText>[1],
+      ][] = [
+        ['مشترك مكتب الاستوديو', 'Studio Desk Strip', { lang: 'en', kind: 'device' }],
+        ['مشترك غرفة المعيشة', 'Living Room Strip', { lang: 'en', kind: 'device' }],
+        ['غرفة المعيشة', 'Living Room', { lang: 'en', kind: 'room' }],
+        ['مساحة العمل', 'Workspace', { lang: 'en', kind: 'room' }],
+        ['مصباح المكتب', 'Desk Lamp', { lang: 'en', kind: 'outlet', channelNumber: 1 }],
+        ['تلفزيون', 'TV', { lang: 'en', kind: 'outlet', channelNumber: 2 }],
+        ['ماكينة طباعة', 'Printer', { lang: 'en', kind: 'outlet', channelNumber: 3 }],
+        ['مقبس 01', 'Socket 01', { lang: 'en', kind: 'outlet', channelNumber: 1 }],
+        ['مقبس 04', 'Socket 04', { lang: 'en', kind: 'outlet', channelNumber: 4 }],
+        ['حساب رئيسي', 'Primary Account', { lang: 'en', kind: 'profile' }],
+        ['منزلي الذكي', 'My Smart Home', { lang: 'en', kind: 'home' }],
+      ];
+
+      for (const [arSample, expectedEn, opts] of defaultArabicSamples) {
+        assert(
+          containsArabicText(arSample) === true,
+          `Suite 18c: containsArabicText detects Arabic input "${arSample}"`
+        );
+        const rendered = localizeDisplayText(arSample, opts);
+        assert(
+          rendered === expectedEn && !ARABIC_CHAR_REGEX.test(rendered),
+          `Suite 18c: Persisted default "${arSample}" localizes cleanly to "${expectedEn}" (got "${rendered}")`
+        );
+      }
+
+      // Custom arbitrary user-entered Arabic text also renders 0 Arabic characters in English mode
+      const customArOutlet = getOutletDisplayName(
+        { channelNumber: 3, name: 'شاحن لابتوب المكتب الخاص', isConfigured: true },
+        'en'
+      );
+      const customArShort = getOutletShortName(
+        { channelNumber: 3, name: 'شاحن لابتوب المكتب الخاص', isConfigured: true },
+        'en'
+      );
+      const customStripRoom = formatStripWithRoom(
+        'مشترك مكتب الاستوديو',
+        'غرفة المعيشة',
+        'en'
+      );
+      const enTime12 = formatTime12Hour('21:15', 'en');
+      assert(
+        !ARABIC_CHAR_REGEX.test(customArOutlet) &&
+          !ARABIC_CHAR_REGEX.test(customArShort) &&
+          customStripRoom === 'Studio Desk Strip (Living Room)' &&
+          enTime12 === '09:15 PM',
+        'Suite 18c: Custom Arabic outlet names, strip+room labels, and 12-hour time strings contain zero Arabic in English mode'
+      );
+
+      // Protection warnings, error presenters, and Total Current screen translations in English mode
+      const enPortTripMsg = formatOvercurrentTripWarning(9.0);
+      const enOverloadMsg = formatTotalOverloadWarning(16.0);
+      const enThermalMsg = getThermalCutoutWarning();
+      const enPresentedSrc = presentError({
+        subsystem: 'MQTT',
+        rawError: 'Connection timeout',
+        code: 'MQTT_TIMEOUT',
+      });
+      const enPresentedUi = presentUiError({
+        subsystem: 'Protection',
+        rawError: 'Overload cut',
+        code: 'OVERLOAD_16A',
+      });
+      const totalCurrentStrings = [
+        translate('dashboard:totalCurrent.screenTitle'),
+        translate('dashboard:totalCurrent.overloadBannerTitle', { maxAmps: '16' }),
+        translate('dashboard:totalCurrent.unlockAllBtn'),
+        translate('dashboard:totalCurrent.socketBreakdownTitle'),
+        translate('dashboard:outletCard.portLimitShort', { limit: '9.0A' }),
+        translate('dashboard:header.protectedSocketsCount', { count: 4 }),
+      ];
+
+      for (const s of [
+        enPortTripMsg,
+        enOverloadMsg,
+        enThermalMsg,
+        enPresentedSrc.title,
+        enPresentedSrc.userMessage,
+        enPresentedUi.title,
+        enPresentedUi.userMessage,
+        ...totalCurrentStrings,
+      ]) {
+        assert(
+          Boolean(s) && !ARABIC_CHAR_REGEX.test(s),
+          `Suite 18c: English protection/error/total-current string has zero Arabic chars: "${s}"`
+        );
+      }
+
+      // Persisted sample routines & activity logs render 100% English-only
+      for (const rule of useAutomationStore.getState().rules) {
+        const ruleTitle = localizeDisplayText(rule.name, {
+          lang: 'en',
+          kind: 'routine',
+        });
+        assert(
+          !ARABIC_CHAR_REGEX.test(ruleTitle),
+          `Suite 18c: Routine name "${rule.name}" renders English-only "${ruleTitle}"`
+        );
+      }
+
+      const sampleArabicActivities: [string, string][] = [
+        [
+          'روتين تلقائي · إضاءة الصباح للمكتب',
+          'تم تشغيل مصباح المكتب تلقائياً حسب جدول 08:30 ص.',
+        ],
+        [
+          'فصل المقبس 2 لتجاوز التيار',
+          'تم فصل المقبس لتجاوز التيار المسموح (9 أمبير) — افحص الحمل ثم أعد التشغيل',
+        ],
+        [
+          'فصل حراري طارئ (> 65°C)',
+          'تحذير: درجة الحرارة تجاوزت الحد المسموح (65°C) — تم فصل جميع المقابس للحماية',
+        ],
+      ];
+      for (const evt of useActivityStore.getState().events) {
+        sampleArabicActivities.push([evt.title, evt.description]);
+      }
+      for (const [rawTitle, rawDesc] of sampleArabicActivities) {
+        const enTitle = localizeActivityTitle(rawTitle, 'en');
+        const enDesc = localizeActivityDescription(rawDesc, 'en');
+        assert(
+          !ARABIC_CHAR_REGEX.test(enTitle) && !ARABIC_CHAR_REGEX.test(enDesc),
+          `Suite 18c: Activity log entry renders strictly English-only ("${enTitle}" / "${enDesc}")`
+        );
+      }
+    } finally {
+      usePreferencesStore.getState().setLanguage(prevLang);
+    }
+
+    pass('18. Strict 100% English-Only Rendering Guardrail & Dynamic Localization');
   }
 
   console.log(`\nALL ${results.length} QA VERIFICATION SUITES PASSED.`);

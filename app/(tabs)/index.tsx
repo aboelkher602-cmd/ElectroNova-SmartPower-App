@@ -43,7 +43,7 @@ import {
 import {
   formatOvercurrentTripWarning,
   formatTotalOverloadWarning,
-  THERMAL_CUTOUT_WARNING_AR,
+  getThermalCutoutWarning,
   useDeviceStore,
 } from '../../store/useDeviceStore';
 import type { Outlet } from '../../types';
@@ -288,9 +288,11 @@ export default function ControlDashboardScreen() {
       : isDemoMode
         ? 'Studio-2.4G'
         : t('dashboard:trustCard.wifiCloudConnected')
-    : 'بانتظار الاتصال';
+    : t('dashboard:header.awaitingConnection');
 
-  const protectionSummaryText = `${visibleSocketCount} مقابس محمية`;
+  const protectionSummaryText = t('dashboard:header.protectedSocketsCount', {
+    count: visibleSocketCount,
+  });
   const visiblePorts = isDemoMode
     ? ports
     : ports.filter((port) =>
@@ -389,11 +391,14 @@ export default function ControlDashboardScreen() {
       {isThermalLocked ? (
         <StatusBanner
           tone="error"
-          title="حماية الحرارة المرتفعة (\u2066> 65°C\u2069)"
+          title={t('dashboard:liveTelemetry.thermalBannerTitle')}
           message={
             thermalCooldownSec > 0
-              ? `${THERMAL_CUTOUT_WARNING_AR} — عداد التبريد الإلزامي: ${thermalCooldownSec} ثوانٍ`
-              : THERMAL_CUTOUT_WARNING_AR
+              ? t('dashboard:liveTelemetry.thermalBannerCooldownMsg', {
+                  warning: getThermalCutoutWarning(language),
+                  seconds: thermalCooldownSec,
+                })
+              : getThermalCutoutWarning(language)
           }
           style={styles.banner}
         />
@@ -403,7 +408,7 @@ export default function ControlDashboardScreen() {
           title={t('dashboard:totalCurrent.overloadBannerTitle', {
             maxAmps: stripTotals.maxTotalA.toFixed(0),
           })}
-          message={formatTotalOverloadWarning(stripTotals.maxTotalA)}
+          message={formatTotalOverloadWarning(stripTotals.maxTotalA, language)}
           actionLabel={t('dashboard:totalCurrent.unlockAllBtn')}
           onAction={() => {
             void executeUnlockAll();
@@ -413,9 +418,11 @@ export default function ControlDashboardScreen() {
       ) : trippedPorts.length > 0 ? (
         <StatusBanner
           tone="error"
-          title={`فصل حماية التيار للمقبس رقم ${trippedPorts[0].i + 1}`}
-          message={formatOvercurrentTripWarning(trippedPorts[0].maxA)}
-          actionLabel="فك القفل"
+          title={t('dashboard:liveTelemetry.portTripBannerTitle', {
+            number: trippedPorts[0].i + 1,
+          })}
+          message={formatOvercurrentTripWarning(trippedPorts[0].maxA, language)}
+          actionLabel={t('common:actions.unlockPort')}
           onAction={() => {
             void executeUnlockPort(trippedPorts[0].i);
           }}
@@ -651,7 +658,7 @@ export default function ControlDashboardScreen() {
                 {t('dashboard:liveTelemetry.tempTitle')}
               </Typography>
               <Typography variant="caption" tone="secondary">
-                {'فصل حراري تلقائي عند تجاوز \u206665°C\u2069'}
+                {t('dashboard:liveTelemetry.thermalCardAutoCutSub')}
               </Typography>
             </View>
           </View>
@@ -696,7 +703,9 @@ export default function ControlDashboardScreen() {
                 style={styles.tempSafeBadgeText}
               >
                 {thermalCooldownSec > 0
-                  ? `تبريد ${thermalCooldownSec}ث`
+                  ? t('dashboard:liveTelemetry.thermalCooldownShort', {
+                      seconds: thermalCooldownSec,
+                    })
                   : tempBadgeLabel}
               </Typography>
             </View>
@@ -774,7 +783,7 @@ export default function ControlDashboardScreen() {
               unstable_pressDelay={0}
               hitSlop={6}
               accessibilityRole="button"
-              accessibilityLabel="حدود الأمبير للمقابس"
+              accessibilityLabel={t('dashboard:header.ampLimitsA11y')}
               style={({ pressed }) => [
                 styles.utilityEqualBtn,
                 {
@@ -796,7 +805,7 @@ export default function ControlDashboardScreen() {
                 allowFontScaling={false}
                 style={styles.utilityEqualBtnLabel}
               >
-                حدود الأمبير
+                {t('dashboard:header.ampLimitsBtn')}
               </Typography>
             </Pressable>
 
@@ -827,7 +836,7 @@ export default function ControlDashboardScreen() {
                 allowFontScaling={false}
                 style={styles.utilityEqualBtnLabel}
               >
-                السجل
+                {t('dashboard:header.logBtn')}
               </Typography>
               <ChevronIcon size={14} color={theme.colors.textTertiary} />
             </Pressable>
@@ -840,16 +849,10 @@ export default function ControlDashboardScreen() {
         <BottomSheet
           visible={quickLimitsOpen}
           onClose={() => setQuickLimitsOpen(false)}
-          title={
-            isRTL
-              ? `ضبط حدود حماية التيار (1–${visibleSocketCount})`
-              : `Per-Socket Current Limits (1–${visibleSocketCount})`
-          }
-          subtitle={
-            isRTL
-              ? 'يفصل كل مقبس بشكل مستقل عند تجاوز الحد المحدد (\u20660.5A – 9.0A\u2069)'
-              : 'Independently cuts off each socket if current exceeds its limit (\u20660.5A – 9.0A\u2069)'
-          }
+          title={t('dashboard:liveTelemetry.quickLimitsSheetTitle', {
+            count: visibleSocketCount,
+          })}
+          subtitle={t('dashboard:liveTelemetry.quickLimitsSheetSub')}
         >
           <View style={styles.quickLimitsStack}>
             {visiblePorts.map((port) => {
@@ -858,7 +861,7 @@ export default function ControlDashboardScreen() {
               );
               const shortLabel = matchingOutlet
                 ? getOutletShortName(matchingOutlet)
-                : `مقبس ${port.i + 1}`;
+                : formatChannelCode(port.i + 1);
               return (
                 <Surface
                   key={port.i}

@@ -53,7 +53,7 @@ import {
 } from '../../services/dailyEnergyService';
 import {
   formatOvercurrentTripWarning,
-  THERMAL_CUTOUT_WARNING_AR,
+  getThermalCutoutWarning,
   useDeviceStore,
 } from '../../store/useDeviceStore';
 import { usePreferencesStore } from '../../store/usePreferencesStore';
@@ -76,7 +76,7 @@ export default function OutletDetailScreen() {
   const router = useRouter();
   const theme = useTheme();
   const haptics = useHaptics();
-  const { t, isRTL, rowDirection, alignStart } = useTranslation();
+  const { t, language, isRTL, rowDirection, alignStart } = useTranslation();
   const reduceMotion = useReducedMotion();
 
   const outlet = useDeviceStore(
@@ -386,11 +386,14 @@ export default function OutletDetailScreen() {
       {isThermalActive ? (
         <StatusBanner
           tone="error"
-          title="حماية الحرارة المرتفعة (\u2066> 65°C\u2069)"
+          title={t('dashboard:liveTelemetry.thermalBannerTitle')}
           message={
             thermalCooldownSec > 0
-              ? `${THERMAL_CUTOUT_WARNING_AR} (فترة التبريد الإلزامية: ${thermalCooldownSec} ثوانٍ)`
-              : THERMAL_CUTOUT_WARNING_AR
+              ? t('dashboard:liveTelemetry.thermalBannerCooldownMsg', {
+                  warning: getThermalCutoutWarning(language),
+                  seconds: thermalCooldownSec,
+                })
+              : getThermalCutoutWarning(language)
           }
           style={styles.banner}
         />
@@ -421,14 +424,14 @@ export default function OutletDetailScreen() {
               color={theme.colors.statusError}
               style={styles.flex1}
             >
-              تم فصل المقبس لحماية التيار الزائد
+              {t('dashboard:outletDetails.overcurrentCutBannerTitle')}
             </Typography>
           </View>
           <Typography variant="caption" color={theme.colors.textPrimary}>
-            {formatOvercurrentTripWarning(portMaxAmps)}
+            {formatOvercurrentTripWarning(portMaxAmps, language)}
           </Typography>
           <Button
-            label="فك القفل وإعادة تفعيل المقبس"
+            label={t('dashboard:outletDetails.unlockAndReenableBtn')}
             variant="primary"
             size="sm"
             fullWidth
@@ -486,7 +489,7 @@ export default function OutletDetailScreen() {
             <Badge
               label={
                 isTripped
-                  ? 'مفصول للحماية'
+                  ? t('dashboard:outletDetails.trippedForProtection')
                   : isPending
                     ? t('common:status.awaitingAck')
                     : outlet.isOn
@@ -737,15 +740,15 @@ export default function OutletDetailScreen() {
               {isPending
                 ? t('dashboard:outletDetails.waitAck')
                 : isTripped
-                  ? 'فك القفل'
+                  ? t('common:actions.unlockPort')
                   : outlet.isOn
-                    ? 'إيقاف التشغيل'
-                    : 'تشغيل المقبس'}
+                    ? t('dashboard:outletDetails.turnOffSocket')
+                    : t('dashboard:outletDetails.turnOnSocket')}
             </Typography>
           </AnimatedPressable>
         </View>
 
-        {/* 3-Column Live Metric Cards inside Hero (التيار A, القدرة W, استهلاك اليوم kWh) */}
+        {/* 3-Column Live Metric Cards inside Hero (Current A, Power W, Daily Energy kWh) */}
         <View
           style={[
             styles.metricsTriadRow,
@@ -763,7 +766,7 @@ export default function OutletDetailScreen() {
             ]}
           >
             <Typography variant="caption" tone="secondary" numberOfLines={1}>
-              التيار (A)
+              {t('dashboard:outletDetails.metricCurrentLabel')}
             </Typography>
             <Typography
               variant="monoLarge"
@@ -794,7 +797,7 @@ export default function OutletDetailScreen() {
             ]}
           >
             <Typography variant="caption" tone="secondary" numberOfLines={1}>
-              القدرة (W)
+              {t('dashboard:outletDetails.metricPowerLabel')}
             </Typography>
             <Typography
               variant="monoLarge"
@@ -823,7 +826,7 @@ export default function OutletDetailScreen() {
             ]}
           >
             <Typography variant="caption" tone="secondary" numberOfLines={1}>
-              استهلاك اليوم
+              {t('dashboard:outletDetails.metricDailyEnergyLabel')}
             </Typography>
             <Typography
               variant="monoLarge"
@@ -868,17 +871,21 @@ export default function OutletDetailScreen() {
           >
             <Typography variant="caption" tone="tertiary">
               {!sensorsReady
-                ? 'الحساسات غير مفعّلة بعد'
+                ? t('dashboard:outletDetails.sensorsNotReady')
                 : hasPortSensorFault
-                  ? 'عطل بحساس التيار'
-                  : `نسبة الحمل: ${Math.round(loadBar.percentage)}%`}
+                  ? t('dashboard:outletDetails.currentSensorFault')
+                  : t('dashboard:outletDetails.loadPercentLabel', {
+                      percent: Math.round(loadBar.percentage),
+                    })}
             </Typography>
             <Typography
               variant="mono"
               tone="secondary"
               style={styles.tabularSmall}
             >
-              {`الحد: \u2066${portMaxAmps.toFixed(1)} A\u2069`}
+              {t('dashboard:outletDetails.limitShortLabel', {
+                limit: `\u2066${portMaxAmps.toFixed(1)} A\u2069`,
+              })}
             </Typography>
           </View>
         </View>
@@ -889,12 +896,8 @@ export default function OutletDetailScreen() {
         <>
           {/* Interactive Per-Port Amp Limit Selector (0.5A – 9.0A) driven by theme.accent */}
           <SectionHeader
-            title={isRTL ? 'حد الفصل الآمن لتيار المقبس' : 'Per-Socket Current Limit'}
-            subtitle={
-              isRTL
-                ? 'يفصل هذا المقبس تلقائياً عند تجاوز الحد المحدد (0.5 – 9.0 أمبير)'
-                : 'Automatically cuts off this socket if current exceeds the set limit (0.5 – 9.0 A)'
-            }
+            title={t('dashboard:outletDetails.limitSectionTitle')}
+            subtitle={t('dashboard:outletDetails.limitSectionSub')}
           />
 
           <Surface variant="default" padding="md" radius="lg" style={styles.card}>
@@ -911,7 +914,7 @@ export default function OutletDetailScreen() {
                   strokeWidth={1.75}
                 />
                 <Typography variant="subheadline">
-                  حد التيار المسموح للمقبس
+                  {t('dashboard:outletDetails.allowedSocketLimitLabel')}
                 </Typography>
               </View>
               <View
@@ -943,7 +946,7 @@ export default function OutletDetailScreen() {
                 unstable_pressDelay={0}
                 hitSlop={6}
                 accessibilityRole="button"
-                accessibilityLabel="إنقاص حد التيار 0.5 أمبير"
+                accessibilityLabel={t('dashboard:outletDetails.decreaseLimitA11y')}
                 style={[
                   styles.stepperBtn,
                   {
@@ -1006,7 +1009,7 @@ export default function OutletDetailScreen() {
                 unstable_pressDelay={0}
                 hitSlop={6}
                 accessibilityRole="button"
-                accessibilityLabel="زيادة حد التيار 0.5 أمبير"
+                accessibilityLabel={t('dashboard:outletDetails.increaseLimitA11y')}
                 style={[
                   styles.stepperBtn,
                   {
@@ -1058,12 +1061,12 @@ export default function OutletDetailScreen() {
               })}
             </View>
 
-            {/* Single Debounced "حفظ الحد" Button driven by theme.accent */}
+            {/* Single Debounced Save Limit Button driven by theme.accent */}
             <Button
               label={
                 limitSavedSuccess && !hasUnsavedLimitChange
-                  ? 'تم حفظ الحد ✓'
-                  : 'حفظ الحد'
+                  ? t('common:actions.savedLimitCheck')
+                  : t('common:actions.saveLimit')
               }
               variant={hasUnsavedLimitChange ? 'primary' : 'secondary'}
               size="md"

@@ -2440,7 +2440,7 @@ export const useDeviceStore = create<DeviceState>()(
               overloadTitle &&
               !overloadTitle.includes('totalCurrent.overloadBannerTitle')
                 ? overloadTitle
-                : 'فصل تلقائي للمشترك — تجاوز إجمالي التيار 16A';
+                : 'Master Strip Trip — Total Current > 16A';
             const overloadPresented = pushPresentedError({
               subsystem: 'Protection',
               userTitle: safeTitle,
@@ -2522,10 +2522,11 @@ export const useDeviceStore = create<DeviceState>()(
             const readiness = deviceRepository.evaluateCommandReadiness();
 
             if (!readiness.allowed) {
+              const offlineText = translate('common:errors.stripCurrentlyOffline');
               const offlinePresented = pushPresentedError({
                 subsystem: 'MQTT',
-                userTitle: 'المشترك غير متصل حالياً',
-                userMessage: 'المشترك غير متصل حالياً',
+                userTitle: offlineText,
+                userMessage: offlineText,
                 rawError: !readiness.mqttConnected
                   ? 'MQTT broker transport is not connected'
                   : 'ESP32 is offline or has not sent a live heartbeat within 55s',
@@ -2568,8 +2569,10 @@ export const useDeviceStore = create<DeviceState>()(
             if (isThermalLocked) {
               const thermalPresented = pushPresentedError({
                 subsystem: 'Protection',
-                userTitle: 'فصل حراري طارئ (> 65°C)',
-                userMessage: THERMAL_CUTOUT_WARNING_AR,
+                userTitle: translate(
+                  'dashboard:liveTelemetry.thermalEmergencyTitle'
+                ),
+                userMessage: getThermalCutoutWarning(),
                 rawError: `Thermal lockout active (temp=${activeTemp ?? 65}°C, cooldown=${state.thermalCooldownSec}s)`,
                 code: 'THERMAL_CUT_65C',
                 lastTrip: state.telemetry.lastTrip,
@@ -2588,7 +2591,10 @@ export const useDeviceStore = create<DeviceState>()(
               const tripMsg = formatOvercurrentTripWarning(portState.maxA);
               const tripPresented = pushPresentedError({
                 subsystem: 'Protection',
-                userTitle: `المقبس ${outlet.channelNumber} مقفل للحماية`,
+                userTitle: translate(
+                  'dashboard:liveTelemetry.portLockedTitle',
+                  { number: outlet.channelNumber }
+                ),
                 userMessage: tripMsg,
                 rawError: `Port ${portIdx} is locked due to overcurrent trip (limit=${portState.maxA}A)`,
                 code: `OVERCURRENT_PORT_${portIdx}`,
@@ -2918,9 +2924,18 @@ export const useDeviceStore = create<DeviceState>()(
           });
           if (targetState && (state.totalOverload || masterLiveTotals.totalOverload)) {
             const overloadMsg = formatTotalOverloadWarning(masterLiveTotals.maxTotalA);
+            const overloadTitle = translate(
+              'dashboard:totalCurrent.overloadBannerTitle',
+              { maxAmps: masterLiveTotals.maxTotalA.toFixed(0) }
+            );
+            const safeTitle =
+              overloadTitle &&
+              !overloadTitle.includes('totalCurrent.overloadBannerTitle')
+                ? overloadTitle
+                : 'Master Strip Trip — Total Current > 16A';
             const overloadPresented = pushPresentedError({
               subsystem: 'Protection',
-              userTitle: 'فصل تلقائي للمشترك — تجاوز إجمالي التيار 16A',
+              userTitle: safeTitle,
               userMessage: overloadMsg,
               rawError: `Master turn-on blocked by 16A total strip overload (${masterLiveTotals.totalA}A)`,
               code: 'OVERLOAD_16A',
@@ -2938,10 +2953,11 @@ export const useDeviceStore = create<DeviceState>()(
             const readiness = deviceRepository.evaluateCommandReadiness();
 
             if (!readiness.allowed) {
+              const offlineText = translate('common:errors.stripCurrentlyOffline');
               const offlinePresented = pushPresentedError({
                 subsystem: 'MQTT',
-                userTitle: 'المشترك غير متصل حالياً',
-                userMessage: 'المشترك غير متصل حالياً',
+                userTitle: offlineText,
+                userMessage: offlineText,
                 rawError: !readiness.mqttConnected
                   ? 'MQTT broker transport is not connected'
                   : 'ESP32 is offline or has not sent a live heartbeat within 55s',
@@ -2983,8 +2999,10 @@ export const useDeviceStore = create<DeviceState>()(
             if (isThermalLocked) {
               const thermalPresented = pushPresentedError({
                 subsystem: 'Protection',
-                userTitle: 'فصل حراري طارئ (> 65°C)',
-                userMessage: THERMAL_CUTOUT_WARNING_AR,
+                userTitle: translate(
+                  'dashboard:liveTelemetry.thermalEmergencyTitle'
+                ),
+                userMessage: getThermalCutoutWarning(),
                 rawError: `Thermal lockout active (temp=${activeTemp ?? 65}°C, cooldown=${state.thermalCooldownSec}s)`,
                 code: 'THERMAL_CUT_65C',
                 lastTrip: state.telemetry.lastTrip,
@@ -3023,9 +3041,8 @@ export const useDeviceStore = create<DeviceState>()(
           if (targetState && eligibleOutlets.length === 0) {
             const tripPresented = pushPresentedError({
               subsystem: 'Protection',
-              userTitle: 'المقابس مقفلة لحماية التيار',
-              userMessage:
-                'يرجى فك قفل المقبس المفصول أولاً بعد التحقق من الحمل الكهربائي.',
+              userTitle: translate('common:notices.allPortsTrippedTitle'),
+              userMessage: translate('common:notices.allPortsTrippedMsg'),
               rawError: 'All eligible ports are currently in tripped state',
               code: 'ALL_PORTS_TRIPPED',
               lastTrip: state.telemetry.lastTrip,
@@ -3284,9 +3301,10 @@ export const useDeviceStore = create<DeviceState>()(
             if (!pubRes.ok) {
               pushPresentedError({
                 subsystem: 'MQTT',
-                userTitle: 'تعذر إرسال حدود التيار للمشترك',
+                userTitle: translate('common:notices.limitsSendFailedTitle'),
                 userMessage:
-                  pubRes.errorMessage ?? 'تم حفظ الحد محلياً وسيُرسل عند الاتصال.',
+                  pubRes.errorMessage ??
+                  translate('common:notices.limitsSavedLocallyMsg'),
                 rawError: pubRes.errorMessage,
                 code: pubRes.errorCode,
               });
@@ -3301,8 +3319,10 @@ export const useDeviceStore = create<DeviceState>()(
 
           pushNotice(
             'success',
-            'تم تحديث حدود تيار المقابس',
-            `الحدود الحالية: ${normalized.map((n) => `${n.toFixed(1)}A`).join(' · ')}`
+            translate('common:notices.limitsUpdatedTitle'),
+            translate('common:notices.limitsUpdatedMsg', {
+              limits: normalized.map((n) => `${n.toFixed(1)}A`).join(' · '),
+            })
           );
 
           return {
@@ -3357,9 +3377,10 @@ export const useDeviceStore = create<DeviceState>()(
             if (!unlockRes.ok) {
               pushPresentedError({
                 subsystem: 'Protection',
-                userTitle: 'تعذر إرسال أمر فك قفل المقبس',
+                userTitle: translate('common:notices.unlockPortFailedTitle'),
                 userMessage:
-                  unlockRes.errorMessage ?? 'المشترك غير متصل حالياً.',
+                  unlockRes.errorMessage ??
+                  translate('common:errors.stripCurrentlyOfflineSentence'),
                 rawError: unlockRes.errorMessage,
                 code: unlockRes.errorCode,
               });
@@ -3379,8 +3400,10 @@ export const useDeviceStore = create<DeviceState>()(
 
           pushNotice(
             'info',
-            `تم فك قفل المقبس ${portIndex + 1}`,
-            'يمكنك الآن إعادة تشغيل المقبس بأمان بعد التحقق من الحمل.'
+            translate('common:notices.portUnlockedTitle', {
+              number: portIndex + 1,
+            }),
+            translate('common:notices.portUnlockedMsg')
           );
 
           return { ok: true, timestamp };
@@ -3450,9 +3473,10 @@ export const useDeviceStore = create<DeviceState>()(
             if (!unlockRes.ok) {
               pushPresentedError({
                 subsystem: 'Protection',
-                userTitle: 'تعذر إرسال أمر إعادة التفعيل',
+                userTitle: translate('common:notices.unlockAllFailedTitle'),
                 userMessage:
-                  unlockRes.errorMessage ?? 'المشترك غير متصل حالياً.',
+                  unlockRes.errorMessage ??
+                  translate('common:errors.stripCurrentlyOfflineSentence'),
                 rawError: unlockRes.errorMessage,
                 code: unlockRes.errorCode,
               });
@@ -3471,11 +3495,11 @@ export const useDeviceStore = create<DeviceState>()(
             unlockedTitle &&
               !unlockedTitle.includes('totalCurrent.unlockedNoticeTitle')
               ? unlockedTitle
-              : 'تمت إعادة تفعيل حماية المشترك (16A)',
+              : 'Strip Protection Re-enabled (16A)',
             unlockedMsg &&
               !unlockedMsg.includes('totalCurrent.unlockedNoticeMsg')
               ? unlockedMsg
-              : 'تم فك قفل الحماية الكلية — يمكنك تشغيل المقابس بأمان.'
+              : 'Master overload lock cleared — you can safely turn sockets back ON.'
           );
 
           return { ok: true, timestamp };
