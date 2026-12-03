@@ -67,28 +67,30 @@
 
 ### Features, Hooks, Constants, Utils
 - `features/scenes/quickScenes.ts` — `QUICK_SCENE_PRESETS`, `planQuickScene`, `executeQuickScene` (`work`/`sleep`/`entertainment`/`eco`; respects `isConfigured` + `protectedFromMasterOff`).
+- `features/voice/` — `voiceTools.ts` (`runVoiceTool`: `control_outlet` + `get_strip_status`), `stripAdapter.ts` (`createStripAdapter` → `useDeviceStore` actions), `liveSession.ts` (`startLiveSession` Gemini Live WebSocket), `nativeAudio.ts` (`createNativeAudio`), `voiceLog.ts` (`logVoice`, `getVoiceLog`, `clearVoiceLog`).
 - `features/dashboard/selectors.ts`, `features/activity/helpers.ts` (`localizeActivityDescription`).
-- `hooks/useDeviceController.ts` (UI facade: store + confirmations + haptics), `hooks/useLiveTelemetryRefresh.ts` (passive foreground fallback `STATUS` guard only when no `report/status` arrived in `>=20s`, throttled by `SMARTNEST_IDLE_REPORT_PING_THROTTLE_MS = 25000`), `hooks/useAutomationScheduler.ts`, `hooks/useTheme.ts`, `hooks/useHaptics.ts`, `hooks/useReducedMotion.ts`.
+- `hooks/useDeviceController.ts` (UI facade: store + confirmations + haptics), `hooks/useVoiceAssistant.ts` (Gemini Live session lifecycle, gated by `EXPO_PUBLIC_VOICE_ENABLED`), `hooks/useLiveTelemetryRefresh.ts` (passive foreground fallback `STATUS` guard only when no `report/status` arrived in `>=20s`, throttled by `SMARTNEST_IDLE_REPORT_PING_THROTTLE_MS = 25000`), `hooks/useAutomationScheduler.ts`, `hooks/useTheme.ts`, `hooks/useHaptics.ts`, `hooks/useReducedMotion.ts`.
 - `constants/defaults.ts` (default outlets, `DEFAULT_DEVICE_INFO`), `constants/smartnest.ts`, `constants/developerMode.ts`.
 - `utils/format.ts` (`isOutletConfigured`, `getOutletDisplayName`, `getOutletShortName`, `formatChannelCode`, `localizeDefaultLabel`), `utils/localizeDisplayText.ts` + `utils/localizedDisplayText.ts` (centralized AR→EN display localizer & zero-Arabic English-mode safeguard), `utils/direction.ts`, `utils/errorPresenter.ts`, `utils/safeNavigate.ts` (`safeTriggerAction`, `safeGoBack` w/ `canGoBack()` → `replace('/(tabs)')` fallback), `src/utils/errorPresenter.ts`.
 - `types/index.ts` — `Outlet`, `DeviceInfo`, `HardwareConnectionConfig`, `HardwareCredentials`, `HardwareInboundMessage`, `SmartnestOutletMap`, `PortTelemetry`, `CommandResult`, …
-- `i18n/index.ts` (`i18n`, `translate`, `useTranslation`, language-matched fallback bundle), `locales/ar/{common,dashboard,settings}.json`, `locales/en/{common,dashboard,settings}.json` (strict 100% AR/EN key parity, 0 Arabic chars in `locales/en/`).
+- `i18n/index.ts` (`i18n`, `translate`, `useTranslation`, language-matched fallback bundle), `locales/ar/{common,dashboard,settings,voice}.json`, `locales/en/{common,dashboard,settings,voice}.json` (strict 100% AR/EN key parity, 0 Arabic chars in `locales/en/`).
 - `theme/` (`colors.ts`, `typography.ts`, `spacing.ts`, `radii.ts`, `shadows.ts`, `animations.ts`, `index.ts` → `createTheme`, `ACCENT_LIST`).
 
 ### Components (`components/`)
-- `components/device/`: `OutletModule.tsx` (calls `onToggle(outlet)`), `MasterPowerControl.tsx`, `StripStatusHeader.tsx`, `OutletEditorSheet.tsx`, `DeviceRenameSheet.tsx`, `SimulationSheet.tsx`, `ApplianceIcon.tsx`, `Esp32PairingModal.tsx` (SoftAP + Supabase claim wizard), `SmartnestWebViewModal.tsx` (Smartnest login capture).
+- `components/device/`: `OutletModule.tsx` (calls `onToggle(outlet)`), `MasterPowerControl.tsx`, `VoiceAssistantCard.tsx` (`ErrorBoundary`-wrapped dashboard voice card), `StripStatusHeader.tsx`, `OutletEditorSheet.tsx`, `DeviceRenameSheet.tsx`, `SimulationSheet.tsx`, `ApplianceIcon.tsx`, `Esp32PairingModal.tsx` (SoftAP + Supabase claim wizard), `SmartnestWebViewModal.tsx` (Smartnest login capture).
 - `components/illustrations/`: `InteractiveStripIllustration.tsx`, `DeviceIcon3D.tsx`, `OutletSocketIllustration.tsx`, `ConnectionStateIllustration.tsx`, `EmptyStateIllustration.tsx`.
 - `components/settings/GoogleAccountSyncCard.tsx`, `components/QuickScenesModal.tsx`.
 - `components/ui/`: `Typography.tsx`, `Button.tsx`, `Surface.tsx`, `Badge.tsx`, `BottomSheet.tsx`, `ConfirmDialog.tsx`, `StatusBanner.tsx`, `ToastOverlay.tsx`, `Switch.tsx`, `SegmentedControl.tsx`, `PageHeader.tsx`, `SectionHeader.tsx`, `ScreenContainer.tsx`, `TimePickerField.tsx`, `AccentColorPicker.tsx`, `IconPicker.tsx`, `ProfileAvatar.tsx`, `BrandedSplashScreen.tsx`, `ElectronovaLogo.tsx`, `BreathingDot.tsx`, `EmptyState.tsx`, `SkeletonCard.tsx`, `GoogleLogoIcon.tsx`.
 
 ### Native, Firmware, Standalone, Backend
+- `modules/audio-stream/` — Local Android-only Expo module (`expo.modules.audiostream.AudioStreamModule`: `AudioRecord` 16 kHz PCM16 `VOICE_COMMUNICATION` + AEC/NS/AGC, `AudioTrack` 24 kHz PCM16 + instant `flush()`).
 - `plugins/withNativeMqttTcp.js` — Expo config plugin: adds Paho dependency, permissions, ProGuard keep rules, registers `MqttTcpPackage`, copies Kotlin sources.
 - `plugins/android-mqtt/MqttTcpModule.kt`, `plugins/android-mqtt/MqttTcpPackage.kt` — **source of truth** copied on prebuild.
 - `android/app/src/main/java/com/smartpower/stripmobile/mqtt/MqttTcpModule.kt` + `MqttTcpPackage.kt` — generated/prebuilt copy used by `npx expo run:android`. **Keep both copies identical.** Methods: `connect`, `subscribe`, `publish`, `ping`, `isConnected`, `disconnect`, `unbindProcessFromSoftAp`, `reconnectToHomeWifi`, …
 - `firmware/electronova_esp32_wokwi/sketch.ino` — Wokwi reference sketch (**legacy `v2.4.0-esp32`**: handles `<id>/directive/powerState` + `reportState`/`status` only; it does NOT parse `RELAY:`/`SET_*`). Production firmware is **`v3.1.0-esp32`** (contract in §3). Update the sketch before using it with the current app.
 - `bridge/smartnest-bridge.js` (LAN WS↔MQTT bridge, JSON + binary passthrough), `server/cloudSyncServer.js` (reference REST sync).
-- `supabase/user_profiles.sql`, `supabase/rls_security.sql`.
-- `tests/qaVerification.test.ts`, `tests/authSyncVerification.test.ts`, `tests/ts-loader.mjs`.
+- `supabase/user_profiles.sql`, `supabase/rls_security.sql`, `supabase/functions/voice-live-token/index.ts` (ephemeral Gemini Live token minting Edge Function).
+- `tests/qaVerification.test.ts`, `tests/authSyncVerification.test.ts`, `tests/voiceAssistant.test.ts`, `tests/ts-loader.mjs`.
 
 ---
 
@@ -145,6 +147,12 @@ Subscriptions: `${id}/report/+` and `${id}/directive/#` for each unique non-empt
 - `DEFAULT_COMMAND_TIMEOUT_MS = 12000` (`services/credentialStorage.ts`). **Non-destructive timeout**: if MQTT is still connected and the port isn't tripped/thermal-cut, keep the optimistic state, no error toast, force a `STATUS` probe and log to DEV · MQTT logs (`useDeviceStore` ~L2511).
 - **ESP32_OFFLINE watchdog**: probe `STATUS` after 35s silence (`ESP32_HEARTBEAT_PROBE_MS`), wait ≥20s post-probe grace (`ESP32_POST_PROBE_GRACE_MS`), offline after 55s (`ESP32_HEARTBEAT_WATCHDOG_MS`) or 120s when live telemetry was seen (`ESP32_TELEMETRY_WATCHDOG_GRACE_MS`). Any live `report/status` immediately clears offline. Retained `report/online=false` while MQTT is connected is ignored.
 
+### Voice assistant (Gemini Live) — features/voice/, hooks/useVoiceAssistant.ts, modules/audio-stream/
+- Online-only. Flag: EXPO_PUBLIC_VOICE_ENABLED. Session = 1 WebSocket to Gemini Live using an ephemeral token from the Supabase Edge Function `voice-live-token` (GEMINI_API_KEY lives in Supabase secrets only).
+- Tools (validated in features/voice/voiceTools.ts): control_outlet(target "1".."4"|"all", state, confirmed), get_strip_status. No rename. Commands always use an absolute state and go through features/voice/stripAdapter.ts -> useDeviceStore actions. Never publish MQTT from the voice layer.
+- Native: local Expo module `audio-stream` (AudioRecord 16 kHz VOICE_COMMUNICATION + AEC, AudioTrack 24 kHz). Android only; native rebuild required.
+- Session closes on offline, background, 60 s silence, 8 min cap. No Arabic literals in source (prompt is English; UI strings in locales/*/voice.json).
+
 ---
 
 ## 4. Native Android & Build Notes
@@ -192,4 +200,4 @@ npx expo run:android                  # native dev build
 ---
 
 ## 8. Required `.env` Keys (names only)
-`EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID`, `EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID`, `EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID` (optional), `EXPO_PUBLIC_SUPABASE_URL`, `EXPO_PUBLIC_SUPABASE_ANON_KEY`, `EXPO_PUBLIC_EMQX_URL` (`wss://<deployment>.emqxsl.com:8084/mqtt`), `EXPO_PUBLIC_EMQX_USERNAME`, `EXPO_PUBLIC_EMQX_PASSWORD` (never synced), `EXPO_PUBLIC_CLOUD_SYNC_URL` (optional).
+`EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID`, `EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID`, `EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID` (optional), `EXPO_PUBLIC_SUPABASE_URL`, `EXPO_PUBLIC_SUPABASE_ANON_KEY`, `EXPO_PUBLIC_EMQX_URL` (`wss://<deployment>.emqxsl.com:8084/mqtt`), `EXPO_PUBLIC_EMQX_USERNAME`, `EXPO_PUBLIC_EMQX_PASSWORD` (never synced), `EXPO_PUBLIC_CLOUD_SYNC_URL` (optional), `EXPO_PUBLIC_VOICE_ENABLED` (optional, default off; `GEMINI_API_KEY` lives strictly in Supabase Edge Function secrets, never in `.env` or `EXPO_PUBLIC_*`).

@@ -1,0 +1,22 @@
+{
+  "title": "Voice assistant",
+  "tapToTalk": "Tap and talk",
+  "stop": "Stop",
+  "preparing": "Getting ready...",
+  "connecting": "Connecting...",
+  "listening": "Listening",
+  "speaking": "Speaking...",
+  "youSaid": "You said",
+  "assistantSaid": "Assistant",
+  "needsInternet": "The voice assistant needs an internet connection",
+  "unsupported": "The voice assistant is not available on this device",
+  "logEmpty": "No voice log entries yet",
+  "error": {
+    "not_signed_in": "Sign in first to use the voice assistant",
+    "mic_denied": "Microphone permission is needed so I can hear you",
+    "token_failed": "Could not start the session, please try again",
+    "connect_failed": "Could not connect to the assistant, please try again",
+    "session_error": "Something went wrong with the voice session",
+    "offline": "Internet dropped, the voice assistant was closed"
+  }
+}

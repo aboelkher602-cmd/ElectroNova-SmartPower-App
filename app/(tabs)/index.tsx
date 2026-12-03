@@ -20,6 +20,7 @@ import { OutletEditorSheet } from '../../components/device/OutletEditorSheet';
 import { OutletModule } from '../../components/device/OutletModule';
 import { SimulationSheet } from '../../components/device/SimulationSheet';
 import { StripStatusHeader } from '../../components/device/StripStatusHeader';
+import { VoiceAssistantCard } from '../../components/device/VoiceAssistantCard';
 import { QuickScenesModal } from '../../components/QuickScenesModal';
 import { Badge } from '../../components/ui/Badge';
 import { BottomSheet } from '../../components/ui/BottomSheet';
@@ -515,6 +516,9 @@ export default function ControlDashboardScreen() {
         onPressToggle={handleMasterToggleRequest}
         onDismissError={clearMasterError}
       />
+
+      {/* Live Voice Assistant (Gemini Live, gated by EXPO_PUBLIC_VOICE_ENABLED) */}
+      <VoiceAssistantCard />
 
       {/* Compact Live Total Strip Current Entry Card -> /total-current */}
       <Pressable

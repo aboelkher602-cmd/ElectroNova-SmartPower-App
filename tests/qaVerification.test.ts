@@ -24,9 +24,13 @@ import {
 import arCommon from '../locales/ar/common.json';
 import arDashboard from '../locales/ar/dashboard.json';
 import arSettings from '../locales/ar/settings.json';
+import arVoice from '../locales/ar/voice.json';
 import enCommon from '../locales/en/common.json';
 import enDashboard from '../locales/en/dashboard.json';
 import enSettings from '../locales/en/settings.json';
+import enVoice from '../locales/en/voice.json';
+import { createStripAdapter } from '../features/voice/stripAdapter';
+import { runVoiceAssistantTests } from './voiceAssistant.test';
 import {
   buildSmartnestConnectionConfig,
   credentialStorage,
@@ -6758,6 +6762,7 @@ async function runAllTests(): Promise<void> {
       ['common.json', arCommon as Record<string, unknown>, enCommon as Record<string, unknown>],
       ['dashboard.json', arDashboard as Record<string, unknown>, enDashboard as Record<string, unknown>],
       ['settings.json', arSettings as Record<string, unknown>, enSettings as Record<string, unknown>],
+      ['voice.json', arVoice as Record<string, unknown>, enVoice as Record<string, unknown>],
     ];
 
     for (const [fileName, arBundle, enBundle] of localeBundles) {
@@ -7361,6 +7366,51 @@ async function runAllTests(): Promise<void> {
     );
 
     pass('19. Zero-Delay Live Telemetry During Optimistic Guard, Interpolation & Preset Auto-Fill');
+  }
+
+  // ==========================================================================
+  // SUITE 20: Voice Assistant (Gemini Live Tools, Session Protocol & StripAdapter)
+  // ==========================================================================
+  {
+    await runVoiceAssistantTests();
+
+    // Verify real StripAdapter against useDeviceStore in Demo Mode
+    await useDeviceStore.getState().setTransportEnvironment('mock');
+    useDeviceStore.getState().setOfflineMode(false);
+    useDeviceStore.getState().renameOutlet('outlet-2', 'Desk Fan');
+    useDeviceStore.setState({ temperatureC: 37.4, totalAmps: 1.8, totalWatts: 396 });
+
+    const realAdapter = createStripAdapter();
+    const snapBefore = realAdapter.snapshot();
+    assert(
+      snapBefore.mode === 'demo' &&
+        snapBefore.online === true &&
+        snapBefore.temperatureC === 37.4 &&
+        snapBefore.totalAmps === 1.8 &&
+        snapBefore.totalWatts === 396,
+      'Suite 20a: createStripAdapter reads temperatureC, totalAmps, totalWatts, and online status from useDeviceStore'
+    );
+    const fanOutlet = snapBefore.outlets.find((o) => o.channel === 2);
+    assert(
+      Boolean(fanOutlet && fanOutlet.bound && fanOutlet.name === 'Desk Fan'),
+      'Suite 20a: createStripAdapter marks configured outlet-2 as bound with its real name'
+    );
+
+    const applyRes = await realAdapter.setOutlet('outlet-2', true);
+    assert(
+      applyRes.ok === true &&
+        applyRes.status === 'applied' &&
+        useDeviceStore.getState().outlets.find((o) => o.id === 'outlet-2')?.isOn === true,
+      'Suite 20b: createStripAdapter.setOutlet sets explicit target state via useDeviceStore.toggleOutlet'
+    );
+
+    assert(
+      translate('voice:tapToTalk', undefined, 'en') === 'Tap and talk' &&
+        translate('voice:needsInternet', undefined, 'ar').length > 0,
+      'Suite 20c: voice i18n namespace resolves keys in both English and Arabic'
+    );
+
+    pass('20. Voice Assistant Tools, Live Session Protocol & Real StripAdapter Integration');
   }
 
   console.log(`\nALL ${results.length} QA VERIFICATION SUITES PASSED.`);

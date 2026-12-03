@@ -1,0 +1,7 @@
+{
+  "name": "audio-stream",
+  "version": "0.1.0",
+  "description": "Local Android full-duplex PCM audio module for Gemini Live",
+  "main": "index.ts",
+  "types": "index.ts"
+}

@@ -21,12 +21,13 @@ import { StatusBanner } from '../components/ui/StatusBanner';
 import { Surface } from '../components/ui/Surface';
 import { Typography } from '../components/ui/Typography';
 import { useDeviceController } from '../hooks/useDeviceController';
+import { getVoiceLog } from '../features/voice/voiceLog';
 import { useHaptics } from '../hooks/useHaptics';
 import { useTheme } from '../hooks/useTheme';
 import { useTranslation } from '../i18n';
 import { deviceConnectionService } from '../services/deviceConnectionService';
 import { isNativeMqttTcpAvailable } from '../services/nativeMqttTcpTransport';
-import { formatRelativeTime } from '../utils/format';
+import { formatRelativeTime, formatTimeStamp } from '../utils/format';
 
 export default function DiagnosticsScreen() {
   const router = useRouter();
@@ -273,6 +274,67 @@ export default function DiagnosticsScreen() {
           </Typography>
         </View>
       </Surface>
+
+      {(typeof __DEV__ !== 'undefined' && __DEV__) ||
+      controller.developerMode ? (
+        <>
+          <SectionHeader title={t('voice:title')} />
+          <Surface
+            variant="recessed"
+            padding="md"
+            radius="lg"
+            style={styles.card}
+          >
+            {(() => {
+              const entries = getVoiceLog().slice().reverse();
+              if (entries.length === 0) {
+                return (
+                  <Typography variant="small" tone="secondary">
+                    {t('voice:logEmpty')}
+                  </Typography>
+                );
+              }
+              return entries.map((entry, idx) => {
+                const timeStr = formatTimeStamp(
+                  new Date(entry.t).toISOString()
+                );
+                const payloadStr =
+                  entry.data === undefined
+                    ? ''
+                    : typeof entry.data === 'string'
+                      ? entry.data
+                      : JSON.stringify(entry.data);
+                return (
+                  <View
+                    key={`${entry.t}-${idx}`}
+                    style={styles.voiceLogEntry}
+                  >
+                    <View
+                      style={[styles.row, { flexDirection: rowDirection }]}
+                    >
+                      <Typography variant="mono" tone="accent">
+                        {entry.kind}
+                      </Typography>
+                      <Typography variant="mono" tone="tertiary">
+                        {timeStr}
+                      </Typography>
+                    </View>
+                    {payloadStr ? (
+                      <Typography
+                        variant="mono"
+                        tone="secondary"
+                        selectable
+                      >
+                        {payloadStr}
+                      </Typography>
+                    ) : null}
+                  </View>
+                );
+              });
+            })()}
+          </Surface>
+        </>
+      ) : null}
     </ScreenContainer>
   );
 }
@@ -319,5 +381,8 @@ const styles = StyleSheet.create({
   },
   divider: {
     height: 1,
+  },
+  voiceLogEntry: {
+    gap: 4,
   },
 });
