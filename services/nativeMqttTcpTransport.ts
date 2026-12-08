@@ -81,6 +81,8 @@ export interface NativeMqttTcpModuleLike {
   ping(): Promise<boolean | NativeMqttOperationResult>;
   isConnected?(): Promise<boolean>;
   disconnect(): Promise<boolean | NativeMqttOperationResult>;
+  bindToSoftApWifi?(): Promise<boolean | NativeMqttOperationResult>;
+  unbindNetwork?(): Promise<boolean | NativeMqttOperationResult>;
   unbindProcessFromSoftAp?(): Promise<boolean | NativeMqttOperationResult>;
   reconnectToHomeWifi?(
     ssid: string,

@@ -11,7 +11,9 @@ import {
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   StyleSheet,
   View,
@@ -258,12 +260,12 @@ export function SmartnestWebViewModal({
       // Immediately run DOM + storage + active same-origin fetch probes
       webViewRef.current?.injectJavaScript(buildSmartnestDomScannerScript());
 
-      // Continuous 400ms hydration poll until real username & 32-hex API-key render in DOM
+      // Continuous 400ms hydration poll until real username, 32-hex API-key, and all 4 devices render
       if (!hydrationPollRef.current) {
         hydrationPollRef.current = setInterval(() => {
           if (hasHandledCaptureRef.current) return;
           const curr = pendingCaptureRef.current;
-          if (isSmartnestCaptureComplete(curr)) {
+          if (isSmartnestCaptureComplete(curr, { minDevices: 4 })) {
             void finalizeCapture(curr);
             return;
           }
@@ -273,11 +275,12 @@ export function SmartnestWebViewModal({
         }, 400);
       }
 
-      // Silent hidden WebView crawler Step 1 (+900ms): open hamburger menu -> Account if apiKey missing
+      // Silent hidden WebView crawler Step 1 (+900ms): open hamburger menu -> Account if apiKey missing,
+      // or navigate to /profile when fewer than 4 devices have been fetched yet
       const step1Timer = setTimeout(() => {
         if (hasHandledCaptureRef.current) return;
         const curr = pendingCaptureRef.current;
-        if (isSmartnestCaptureComplete(curr)) {
+        if (isSmartnestCaptureComplete(curr, { minDevices: 4 })) {
           void finalizeCapture(curr);
           return;
         }
@@ -293,7 +296,7 @@ export function SmartnestWebViewModal({
               true;
             `);
           }
-        } else if (curr.devices.length === 0 && !curr.scannedDevicesView) {
+        } else if (curr.devices.length < 4 && !curr.scannedDevicesView) {
           const devTarget = curr.devicesRouteHint || `${baseOrigin}/profile`;
           navigateHiddenWebViewSilently(devTarget);
         }
@@ -303,14 +306,14 @@ export function SmartnestWebViewModal({
       const step2Timer = setTimeout(() => {
         if (hasHandledCaptureRef.current) return;
         const curr = pendingCaptureRef.current;
-        if (isSmartnestCaptureComplete(curr)) {
+        if (isSmartnestCaptureComplete(curr, { minDevices: 4 })) {
           void finalizeCapture(curr);
           return;
         }
         if (!curr.username || !curr.apiKey) {
           const accTarget = curr.accountRouteHint || `${baseOrigin}/account`;
           navigateHiddenWebViewSilently(accTarget);
-        } else if (curr.devices.length === 0 && !curr.scannedDevicesView) {
+        } else if (curr.devices.length < 4 && !curr.scannedDevicesView) {
           pendingCaptureRef.current = {
             ...curr,
             scannedDevicesView: true,
@@ -420,7 +423,7 @@ export function SmartnestWebViewModal({
           activatePostLoginSync(currentUrl);
         }
 
-        if (isSmartnestCaptureComplete(merged)) {
+        if (isSmartnestCaptureComplete(merged, { minDevices: 4 })) {
           await finalizeCapture(merged);
         }
         return;
@@ -447,6 +450,7 @@ export function SmartnestWebViewModal({
 
         if (
           isSmartnestCaptureComplete(merged, {
+            minDevices: timedOutFallback ? undefined : 4,
             allowZeroDevices: timedOutFallback,
           })
         ) {
@@ -653,7 +657,10 @@ export function SmartnestWebViewModal({
         ) : null}
 
         {/* Embedded WebView + Full-Modal Post-Login Syncing Overlay */}
-        <View style={styles.webViewContainer}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.webViewContainer}
+        >
           {NativeWebViewComponent ? (
             <NativeWebViewComponent
               ref={webViewRef}
@@ -773,7 +780,7 @@ export function SmartnestWebViewModal({
               </Surface>
             </View>
           ) : null}
-        </View>
+        </KeyboardAvoidingView>
 
         {/* Footer Security Trust Note */}
         <View

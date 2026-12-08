@@ -34,6 +34,7 @@ export interface InteractiveStripIllustrationProps {
   sockets: StripSocketItem[];
   connectivity?: ConnectivityState;
   interactiveHint?: string;
+  compact?: boolean;
   onPressSocket?: (socket: StripSocketItem) => void;
 }
 
@@ -172,6 +173,7 @@ export const InteractiveStripIllustration = memo(
     sockets,
     connectivity = 'online',
     interactiveHint,
+    compact = false,
     onPressSocket,
   }: InteractiveStripIllustrationProps) {
     const theme = useTheme();
@@ -247,6 +249,7 @@ export const InteractiveStripIllustration = memo(
       <View
         style={[
           styles.chassisOuter,
+          compact ? styles.chassisOuterCompact : null,
           {
             backgroundColor: theme.isDark ? '#0B1018' : '#E6ECF5',
             borderColor: theme.isDark
@@ -261,7 +264,11 @@ export const InteractiveStripIllustration = memo(
 
         {/* Corner Machined Screw / Hardware Detail & Side Power Inlet */}
         <View
-          style={[styles.inletBar, { flexDirection: rowDirection }]}
+          style={[
+            styles.inletBar,
+            compact ? styles.inletBarCompact : null,
+            { flexDirection: rowDirection },
+          ]}
           pointerEvents="none"
         >
           <View
@@ -308,7 +315,9 @@ export const InteractiveStripIllustration = memo(
         </View>
 
         {/* Live Power Bus Rail: Energy flows visibly only to active channels */}
-        <View style={styles.busTrack}>
+        <View
+          style={[styles.busTrack, compact ? styles.busTrackCompact : null]}
+        >
           <View style={[styles.busNodesRow, { flexDirection: rowDirection }]}>
             {sockets.map((socket, index) => {
               const active = resolveEffectiveIsOn(socket);
@@ -368,6 +377,7 @@ export const InteractiveStripIllustration = memo(
               commandStatus={socket.commandStatus}
               reduceMotion={reduceMotion}
               interactive={interactive}
+              compact={compact}
               onPressById={handlePressById}
             />
           ))}
@@ -377,6 +387,7 @@ export const InteractiveStripIllustration = memo(
           <View
             style={[
               styles.hintFooter,
+              compact ? styles.hintFooterCompact : null,
               { borderTopColor: theme.colors.borderSubtle },
             ]}
           >
@@ -401,6 +412,7 @@ interface SocketReceptacleUnitProps {
   commandStatus?: CommandStatus;
   reduceMotion: boolean;
   interactive: boolean;
+  compact?: boolean;
   onPressById: (id: string) => void;
 }
 
@@ -415,6 +427,7 @@ const SocketReceptacleUnit = memo(function SocketReceptacleUnit({
   commandStatus,
   reduceMotion,
   interactive,
+  compact = false,
   onPressById,
 }: SocketReceptacleUnitProps) {
   const theme = useTheme();
@@ -460,6 +473,7 @@ const SocketReceptacleUnit = memo(function SocketReceptacleUnit({
       accessibilityLabel={accessibilityLabel}
       style={({ pressed }) => [
         styles.socketCard,
+        compact ? styles.socketCardCompact : null,
         {
           backgroundColor: isEnergized
             ? theme.isDark
@@ -502,6 +516,7 @@ const SocketReceptacleUnit = memo(function SocketReceptacleUnit({
       <View
         style={[
           styles.recessedWell,
+          compact ? styles.recessedWellCompact : null,
           {
             backgroundColor: isEnergized
               ? theme.isDark
@@ -520,7 +535,7 @@ const SocketReceptacleUnit = memo(function SocketReceptacleUnit({
       >
         <DeviceIcon3D
           name={icon}
-          size={30}
+          size={compact ? 24 : 30}
           isOn={isEnergized}
           accentColor={accent.color}
           instanceId={`strip_${channelNumber}`}
@@ -727,5 +742,30 @@ const styles = StyleSheet.create({
     marginTop: 8,
     paddingTop: 6,
     borderTopWidth: 1,
+  },
+  chassisOuterCompact: {
+    paddingTop: 8,
+    paddingBottom: 8,
+  },
+  inletBarCompact: {
+    marginBottom: 4,
+  },
+  busTrackCompact: {
+    height: 16,
+    marginBottom: 1,
+  },
+  socketCardCompact: {
+    paddingTop: 5,
+    paddingBottom: 6,
+    gap: 2,
+  },
+  recessedWellCompact: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+  },
+  hintFooterCompact: {
+    marginTop: 6,
+    paddingTop: 5,
   },
 });

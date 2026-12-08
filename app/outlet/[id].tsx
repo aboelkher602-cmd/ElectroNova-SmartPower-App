@@ -696,7 +696,7 @@ export default function OutletDetailScreen() {
             style={[
               styles.heroPowerPill,
               {
-                flexDirection: rowDirection,
+                flexDirection: isRTL ? 'row-reverse' : 'row',
                 backgroundColor: isPending
                   ? theme.colors.statusPendingMuted
                   : isTripped
@@ -716,45 +716,55 @@ export default function OutletDetailScreen() {
               dialAnimStyle,
             ]}
           >
-            {isPending ? (
-              <ActivityIndicator
-                size="small"
-                color={theme.colors.statusPending}
-              />
-            ) : isTripped ? (
-              <LockOpen
-                size={18}
-                color={theme.colors.statusError}
-                strokeWidth={2}
-              />
-            ) : (
-              <Power
-                size={19}
-                color={isEnergized ? theme.onAccent : theme.colors.textPrimary}
-                strokeWidth={2.2}
-              />
-            )}
-            <Typography
-              variant="subheadline"
-              color={
-                isPending
-                  ? theme.colors.statusPending
-                  : isTripped
-                    ? theme.colors.statusError
-                    : isEnergized
-                      ? theme.onAccent
-                      : theme.colors.textPrimary
-              }
-              allowFontScaling={false}
+            <View
+              style={[
+                styles.heroPowerPillContent,
+                { flexDirection: isRTL ? 'row-reverse' : 'row' },
+              ]}
             >
-              {isPending
-                ? t('dashboard:outletDetails.waitAck')
-                : isTripped
-                  ? t('common:actions.unlockPort')
-                  : outlet.isOn
-                    ? t('dashboard:outletDetails.turnOffSocket')
-                    : t('dashboard:outletDetails.turnOnSocket')}
-            </Typography>
+              {isPending ? (
+                <ActivityIndicator
+                  size="small"
+                  color={theme.colors.statusPending}
+                />
+              ) : isTripped ? (
+                <LockOpen
+                  size={18}
+                  color={theme.colors.statusError}
+                  strokeWidth={2}
+                />
+              ) : (
+                <Power
+                  size={19}
+                  color={isEnergized ? theme.onAccent : theme.colors.textPrimary}
+                  strokeWidth={2.2}
+                />
+              )}
+              <Typography
+                variant="subheadline"
+                color={
+                  isPending
+                    ? theme.colors.statusPending
+                    : isTripped
+                      ? theme.colors.statusError
+                      : isEnergized
+                        ? theme.onAccent
+                        : theme.colors.textPrimary
+                }
+                align="center"
+                numberOfLines={1}
+                allowFontScaling={false}
+                style={styles.heroPowerPillLabel}
+              >
+                {isPending
+                  ? t('dashboard:outletDetails.waitAck')
+                  : isTripped
+                    ? t('common:actions.unlockPort')
+                    : outlet.isOn
+                      ? t('dashboard:outletDetails.turnOffSocket')
+                      : t('dashboard:outletDetails.turnOnSocket')}
+              </Typography>
+            </View>
           </AnimatedPressable>
         </View>
 
@@ -900,11 +910,15 @@ export default function OutletDetailScreen() {
             <Typography
               variant="mono"
               tone="secondary"
-              style={styles.tabularSmall}
+              numberOfLines={1}
+              style={[
+                styles.limitCaptionText,
+                { writingDirection: isRTL ? 'rtl' : 'ltr' },
+              ]}
             >
               {t('dashboard:outletDetails.limitShortLabel', {
                 max: portMaxAmps.toFixed(1),
-              })}
+              }).replace(/(\d+(?:\.\d+)?)\s*A/, '\u2066$1A\u2069')}
             </Typography>
           </View>
         </View>
@@ -1050,6 +1064,9 @@ export default function OutletDetailScreen() {
             <View style={[styles.limitPresetRow, { flexDirection: rowDirection }]}>
               {[2.0, 3.0, 5.0, 7.5, 9.0].map((preset) => {
                 const selected = Math.abs(draftLimitAmps - preset) < 0.05;
+                const presetLabel = Number.isInteger(preset)
+                  ? `${preset}A`
+                  : `${preset.toFixed(1)}A`;
                 return (
                   <Pressable
                     key={preset}
@@ -1070,10 +1087,14 @@ export default function OutletDetailScreen() {
                     <Typography
                       variant="mono"
                       color={selected ? theme.onAccent : theme.colors.textSecondary}
+                      align="center"
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.85}
                       allowFontScaling={false}
                       style={styles.presetChipText}
                     >
-                      {`\u2066${preset}A\u2069`}
+                      {`\u2066${presetLabel}\u2069`}
                     </Typography>
                   </Pressable>
                 );
@@ -1376,13 +1397,22 @@ const styles = StyleSheet.create({
   heroPowerPill: {
     minWidth: 176,
     minHeight: 48,
-    paddingHorizontal: 22,
+    paddingHorizontal: 24,
     paddingVertical: 11,
     borderRadius: 999,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
+  },
+  heroPowerPillContent: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  heroPowerPillLabel: {
+    textAlign: 'center',
+    includeFontPadding: false,
   },
   metricsTriadRow: {
     width: '100%',
@@ -1430,6 +1460,9 @@ const styles = StyleSheet.create({
   tabularSmall: {
     fontVariant: ['tabular-nums'],
     writingDirection: 'ltr',
+  },
+  limitCaptionText: {
+    fontVariant: ['tabular-nums'],
   },
   card: {
     marginBottom: 20,
@@ -1498,6 +1531,8 @@ const styles = StyleSheet.create({
   },
   presetChip: {
     flex: 1,
+    minWidth: 0,
+    paddingHorizontal: 4,
     paddingVertical: 8,
     borderRadius: 9,
     borderWidth: 1,
@@ -1505,7 +1540,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   presetChipText: {
+    width: '100%',
     fontSize: 12,
+    textAlign: 'center',
     writingDirection: 'ltr',
     fontVariant: ['tabular-nums'],
     ...(Platform.OS === 'web'

@@ -23,6 +23,7 @@ export interface MasterPowerControlProps {
   error: string | null;
   disabled?: boolean;
   onPressToggle: (targetState: boolean) => void;
+  onOfflineTap?: () => void;
   onDismissError: () => void;
 }
 
@@ -34,6 +35,7 @@ export const MasterPowerControl = memo(function MasterPowerControl({
   error,
   disabled = false,
   onPressToggle,
+  onOfflineTap,
   onDismissError,
 }: MasterPowerControlProps) {
   const theme = useTheme();
@@ -43,22 +45,37 @@ export const MasterPowerControl = memo(function MasterPowerControl({
   const scale = useSharedValue(1);
 
   const isOffline = connectivity === 'offline';
-  const anyActive = summary.activeCount > 0;
+  const anyActive = summary.activeCount > 0 && !isOffline;
   const targetState = !anyActive;
-  const isLocked = disabled;
+  const isLocked = disabled || isOffline;
 
   const animatedBtn = useAnimatedStyle(() => ({
     transform: [{ scale: scale.value }],
   }));
 
-  const stateTitle = summary.allOn
-    ? t('dashboard:master.allEnergized')
-    : anyActive
-      ? t('dashboard:master.partialActive', {
-          active: summary.activeCount,
-          total: summary.totalCount,
-        })
-      : t('dashboard:master.standby');
+  const stateTitle = isOffline
+    ? t('dashboard:master.pausedOffline')
+    : summary.allOn
+      ? t('dashboard:master.allEnergized')
+      : anyActive
+        ? t('dashboard:master.partialActive', {
+            active: summary.activeCount,
+            total: summary.totalCount,
+          })
+        : t('dashboard:master.standby');
+
+  const actionLabel = anyActive
+    ? t('dashboard:master.turnAllOffBtn')
+    : t('dashboard:master.turnAllOnBtn');
+
+  const actionContentColor =
+    isLocked || isOffline
+      ? theme.isDark
+        ? '#94A3B8'
+        : theme.colors.textTertiary
+      : anyActive
+        ? theme.onAccent
+        : theme.colors.textPrimary;
 
   return (
     <Surface
@@ -68,19 +85,28 @@ export const MasterPowerControl = memo(function MasterPowerControl({
       style={[
         styles.card,
         {
-          backgroundColor: theme.colors.surface,
+          backgroundColor:
+            isOffline && theme.isDark ? '#11161F' : theme.colors.surface,
           borderColor: error
             ? theme.colors.statusError
-            : anyActive
-              ? theme.accentBorder
-              : theme.colors.borderDefault,
+            : isOffline
+              ? theme.isDark
+                ? 'rgba(255, 255, 255, 0.06)'
+                : theme.colors.borderDefault
+              : anyActive
+                ? theme.accentBorder
+                : theme.colors.borderDefault,
           borderTopColor: error
             ? theme.colors.statusError
-            : anyActive
-              ? theme.accentBorder
-              : theme.isDark
-                ? 'rgba(255, 255, 255, 0.12)'
-                : theme.colors.borderDefault,
+            : isOffline
+              ? theme.isDark
+                ? 'rgba(255, 255, 255, 0.06)'
+                : theme.colors.borderDefault
+              : anyActive
+                ? theme.accentBorder
+                : theme.isDark
+                  ? 'rgba(255, 255, 255, 0.12)'
+                  : theme.colors.borderDefault,
         },
       ]}
     >
@@ -88,13 +114,20 @@ export const MasterPowerControl = memo(function MasterPowerControl({
         {/* Start Side (Right in RTL): Reactive Accent Glowing Dot + Single-Line Status Text */}
         <View style={[styles.titleGroup, { flexDirection: rowDirection }]}>
           <BreathingDot
-            color={anyActive ? theme.accent : '#475569'}
+            color={anyActive ? theme.accent : '#64748B'}
             active={anyActive && !isOffline}
             size={8}
           />
 
           <Typography
             variant="subheadline"
+            color={
+              isOffline
+                ? theme.isDark
+                  ? '#94A3B8'
+                  : theme.colors.textSecondary
+                : theme.colors.textPrimary
+            }
             align={isRTL ? 'right' : 'left'}
             numberOfLines={1}
             style={styles.stateTitle}
@@ -102,7 +135,7 @@ export const MasterPowerControl = memo(function MasterPowerControl({
             {stateTitle}
           </Typography>
 
-          {summary.protectedActiveCount > 0 ? (
+          {!isOffline && summary.protectedActiveCount > 0 ? (
             <View
               style={[
                 styles.protectedChip,
@@ -132,21 +165,26 @@ export const MasterPowerControl = memo(function MasterPowerControl({
           ) : null}
         </View>
 
-        {/* End Side (Left in RTL): Single Tactile Power Toggle Button driven by theme.accent */}
+        {/* End Side (Left in RTL): Tactile Pill Power Button with Icon + Explicit Action Label */}
         <AnimatedPressable
           onPress={() => {
+            if (isOffline) {
+              onOfflineTap?.();
+              return;
+            }
+            if (isLocked) return;
             void haptics.triggerLightImpact();
             onPressToggle(targetState);
           }}
-          disabled={isLocked}
+          disabled={isLocked && !isOffline}
           unstable_pressDelay={0}
-          hitSlop={8}
+          hitSlop={6}
           accessibilityRole="button"
-          accessibilityLabel={stateTitle}
+          accessibilityLabel={`${actionLabel} — ${stateTitle}`}
           accessibilityState={{ disabled: isLocked }}
           onPressIn={() => {
             if (!isLocked && !reduceMotion) {
-              scale.value = withSpring(0.91, theme.animations.springTactile);
+              scale.value = withSpring(0.94, theme.animations.springTactile);
             }
           }}
           onPressOut={() => {
@@ -157,22 +195,44 @@ export const MasterPowerControl = memo(function MasterPowerControl({
           style={[
             styles.actuatorBtn,
             {
-              backgroundColor: anyActive
-                ? theme.accent
-                : theme.colors.surfaceElevated,
-              borderColor: anyActive
-                ? theme.accentBorder
-                : theme.colors.borderDefault,
-              opacity: isOffline ? 0.78 : 1,
+              flexDirection: isRTL ? 'row-reverse' : 'row',
+              backgroundColor:
+                isLocked || isOffline
+                  ? theme.isDark
+                    ? '#1B202E'
+                    : theme.colors.surfaceElevated
+                  : anyActive
+                    ? theme.accent
+                    : theme.colors.surfaceElevated,
+              borderColor:
+                isLocked || isOffline
+                  ? theme.isDark
+                    ? 'rgba(255, 255, 255, 0.08)'
+                    : theme.colors.borderDefault
+                  : anyActive
+                    ? theme.accentBorder
+                    : theme.colors.borderDefault,
+              opacity: isLocked || isOffline ? 0.55 : 1,
             },
             animatedBtn,
           ]}
         >
           <Power
-            size={17}
-            color={anyActive ? theme.onAccent : theme.colors.textSecondary}
-            strokeWidth={2.2}
+            size={15}
+            color={actionContentColor}
+            strokeWidth={2.3}
           />
+          <Typography
+            variant="small"
+            color={actionContentColor}
+            align="center"
+            numberOfLines={1}
+            adjustsFontSizeToFit={false}
+            allowFontScaling={false}
+            style={styles.actuatorLabel}
+          >
+            {actionLabel}
+          </Typography>
         </AnimatedPressable>
       </View>
 
@@ -262,13 +322,22 @@ const styles = StyleSheet.create({
     lineHeight: 14,
   },
   actuatorBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    minHeight: 38,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 6,
     flexShrink: 0,
+  },
+  actuatorLabel: {
+    fontSize: 12.5,
+    lineHeight: 16,
+    fontWeight: '700',
+    flexShrink: 0,
+    paddingHorizontal: 2,
   },
   errorBar: {
     marginTop: 8,

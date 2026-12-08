@@ -1,16 +1,45 @@
 import {
+  formatMqttHostPort,
+  generateUniqueSmartnestClientId,
   getAppSmartnestClientId,
+  getDedicatedAppSmartnestDeviceId,
+  getOrCreateSmartnestMqttClientId,
   getPrimarySmartnestDeviceId,
+  hasConfiguredSmartnestOutlets,
+  hydrateOrCreateSmartnestClientId,
+  inspectSmartnestOutletMap,
   isElectroNovaStripSerial,
+  isStaleSmartnestDeviceId,
   isTcpMqttEndpoint,
+  isValidAppMqttClientId,
+  isValidRegisteredSmartnestDeviceId,
+  MAX_MQTT_CLIENT_ID_LENGTH,
   normalizeSmartnestOutletMap,
+  resetSmartnestClientIdCacheForTests,
+  resolveDynamicSmartnestOutletMap,
+  resolveRegisteredSmartnestFallbackClientId,
+  resolveSmartnestCredentialsWithDefaults,
+  resolveSmartnestOutletMapWithDefaults,
   resolveSmartnestWssFallbackEndpoint,
+  sanitizeSmartnestOutletDeviceId,
+  SMARTNEST_APP_CLIENT_ID,
+  SMARTNEST_APP_DEFAULT_CLIENT_ID,
+  SMARTNEST_CLIENT_ID_PREFIX,
+  SMARTNEST_DEFAULT_API_KEY,
   SMARTNEST_DEFAULT_ENDPOINT,
+  SMARTNEST_DEFAULT_HOST,
   SMARTNEST_DEFAULT_OUTLET_IDS,
+  SMARTNEST_DEFAULT_PORT,
+  SMARTNEST_DEFAULT_USERNAME,
+  SMARTNEST_ESP32_DEFAULT_OUTLET_IDS,
+  SMARTNEST_INSTALL_CLIENT_ID_STORAGE_KEY,
   SMARTNEST_TCP_ENDPOINT,
   SMARTNEST_WSS_FALLBACK_ENDPOINT,
   smartnestOutletMapToArray,
+  type DynamicSmartnestOutletSources,
   type SmartnestOnlineDevicesInput,
+  type SmartnestOutletInspectionResult,
+  type SmartnestOutletSlotKey,
 } from '../constants/smartnest';
 import { translate } from '../i18n';
 import type {
@@ -23,18 +52,47 @@ import { credentialStorage } from './credentialStorage';
 import type { OutboundHardwareCommand } from './deviceConnectionService';
 
 export {
+  formatMqttHostPort,
+  generateUniqueSmartnestClientId,
   getAppSmartnestClientId,
+  getDedicatedAppSmartnestDeviceId,
+  getOrCreateSmartnestMqttClientId,
   getPrimarySmartnestDeviceId,
+  hasConfiguredSmartnestOutlets,
+  hydrateOrCreateSmartnestClientId,
+  inspectSmartnestOutletMap,
   isElectroNovaStripSerial,
+  isStaleSmartnestDeviceId,
   isTcpMqttEndpoint,
+  isValidAppMqttClientId,
+  isValidRegisteredSmartnestDeviceId,
+  MAX_MQTT_CLIENT_ID_LENGTH,
   normalizeSmartnestOutletMap,
+  resetSmartnestClientIdCacheForTests,
+  resolveDynamicSmartnestOutletMap,
+  resolveRegisteredSmartnestFallbackClientId,
+  resolveSmartnestCredentialsWithDefaults,
+  resolveSmartnestOutletMapWithDefaults,
   resolveSmartnestWssFallbackEndpoint,
+  sanitizeSmartnestOutletDeviceId,
+  SMARTNEST_APP_CLIENT_ID,
+  SMARTNEST_APP_DEFAULT_CLIENT_ID,
+  SMARTNEST_CLIENT_ID_PREFIX,
+  SMARTNEST_DEFAULT_API_KEY,
   SMARTNEST_DEFAULT_ENDPOINT,
+  SMARTNEST_DEFAULT_HOST,
   SMARTNEST_DEFAULT_OUTLET_IDS,
+  SMARTNEST_DEFAULT_PORT,
+  SMARTNEST_DEFAULT_USERNAME,
+  SMARTNEST_ESP32_DEFAULT_OUTLET_IDS,
+  SMARTNEST_INSTALL_CLIENT_ID_STORAGE_KEY,
   SMARTNEST_TCP_ENDPOINT,
   SMARTNEST_WSS_FALLBACK_ENDPOINT,
   smartnestOutletMapToArray,
+  type DynamicSmartnestOutletSources,
   type SmartnestOnlineDevicesInput,
+  type SmartnestOutletInspectionResult,
+  type SmartnestOutletSlotKey,
 };
 
 export interface SmartnestOutboundDirective {
@@ -89,10 +147,10 @@ export const ESP32_HEARTBEAT_WATCHDOG_MS = 55_000;
 export const ESP32_TELEMETRY_WATCHDOG_GRACE_MS = 120_000;
 
 /**
- * Minimum grace window (20 seconds) after sending a silent `"STATUS"` probe
+ * Minimum grace window (25 seconds) after sending a silent `"STATUS"` probe
  * before the watchdog may consider the ESP32 offline.
  */
-export const ESP32_POST_PROBE_GRACE_MS = 20_000;
+export const ESP32_POST_PROBE_GRACE_MS = 25_000;
 
 /**
  * Resolves the dynamic primary Smartnest Device ID across slots 1..4 (never assuming
@@ -315,25 +373,22 @@ export function buildSmartnestReportStateDirectives(
 }
 
 /**
- * Resolves the MQTT `clientId` for Smartnest connections using `getAppSmartnestClientId`:
- * prefers an online ID distinct from `primaryDeviceId` when 2+ valid IDs exist,
- * falls back to the last non-empty trimmed Device ID, and then `primaryDeviceId`
- * when only 1 Device ID exists — always returning an exact unmodified Device ID.
+ * Resolves the dedicated 5th registered Smartnest Device ID
+ * (`SMARTNEST_APP_DEFAULT_CLIENT_ID` = `"6b149bd9e52f7e8a70f698aa"`) for Smartnest
+ * MQTT connections, completely separate from ALL 4 ESP32 outlet Device IDs
+ * (`deviceIds[0..3]`).
+ * Returns `undefined` when zero valid Smartnest Device IDs are configured.
  */
 export function resolveSmartnestClientId(
   outletMap?: Partial<SmartnestOutletMap>,
   fallbackDeviceId?: string,
-  onlineDeviceIds?: SmartnestOnlineDevicesInput
+  _onlineDeviceIds?: SmartnestOnlineDevicesInput
 ): string | undefined {
-  if (outletMap !== undefined) {
-    const appClientId = getAppSmartnestClientId(outletMap, onlineDeviceIds);
-    if (appClientId) return appClientId;
+  const primary = resolvePrimarySmartnestDeviceId(outletMap, fallbackDeviceId);
+  if (!primary) {
+    return undefined;
   }
-  const cleanFallback = (fallbackDeviceId ?? '').trim();
-  if (cleanFallback && !isElectroNovaStripSerial(cleanFallback)) {
-    return cleanFallback;
-  }
-  return undefined;
+  return getDedicatedAppSmartnestDeviceId(outletMap);
 }
 
 /**
@@ -411,15 +466,33 @@ export function buildSmartnestRelayDirective(
 }
 
 /**
+ * Builds the per-slot Smartnest powerState directive on `${slotDeviceId}/directive/powerState`:
+ * `"ON"` or `"OFF"` for the bound channel's virtual Smartnest Device ID.
+ */
+export function buildSmartnestPowerStateDirective(
+  channelNumber: 1 | 2 | 3 | 4,
+  targetState: boolean,
+  slotDeviceId: string
+): SmartnestOutboundDirective {
+  const cleanSlotId = slotDeviceId.trim();
+  return {
+    channelNumber,
+    outletDeviceId: cleanSlotId,
+    topic: buildSmartnestCommandTopic(cleanSlotId),
+    payload: targetState ? 'ON' : 'OFF',
+    viaPrimaryFallback: false,
+  };
+}
+
+/**
  * Translates an outbound app command (single outlet or Master Power sweep) into
- * deterministic physical relay directives — ALWAYS
- * `<primaryDeviceId>/directive/status` -> `"RELAY:<0..3>:<ON|OFF>"`.
- *
- * Why: firmware `v3.1.0-esp32` handles `RELAY:<i>` on the exact physical relay `i` and
- * mirrors the new state to both `report/status` (`ports[i]`) and the bound slot's
- * `<deviceIds[i]>/report/powerState`. Publishing to `<deviceIds[i]>/directive/powerState`
- * would instead depend on the ESP32's Device ID order matching the app's, which caused
- * the wrong-socket toggle bug when IDs were reordered / partially empty.
+ * deterministic Smartnest directives for every targeted channel (`1..4`, relay `0..3`):
+ * 1. ALWAYS `<primaryDeviceId>/directive/status` -> `"RELAY:<0..3>:<ON|OFF>"`
+ *    (guarantees instant deterministic relay switching on ESP32 firmware `v3.x`,
+ *    especially port 4 / index 3 regardless of slot ordering or secondary MQTT client lag).
+ * 2. IN ADDITION, `<slotDeviceId>/directive/powerState` -> `"ON" | "OFF"` whenever
+ *    the slot has a configured Smartnest Device ID (keeps Smartnest cloud / Alexa /
+ *    Google Home virtual devices and per-slot MQTT clients immediately in sync).
  *
  * The relay index is derived only from `command.channelNumber(s)` (physical channel),
  * never from Device ID order, `appClientId`, or visible card position.
@@ -429,6 +502,7 @@ export function buildSmartnestDirectivesForCommand(
   outletMap?: Partial<SmartnestOutletMap>,
   fallbackPrimaryId?: string
 ): SmartnestOutboundDirective[] {
+  const normalizedMap = normalizeSmartnestOutletMap(outletMap);
   const primaryId = resolvePrimarySmartnestDeviceId(
     outletMap,
     fallbackPrimaryId
@@ -436,10 +510,24 @@ export function buildSmartnestDirectivesForCommand(
   if (!primaryId) return [];
   const targetState = Boolean(command.targetState);
 
+  const appendChannelDirectives = (
+    ch: 1 | 2 | 3 | 4,
+    list: SmartnestOutboundDirective[]
+  ) => {
+    list.push(buildSmartnestRelayDirective(ch, targetState, primaryId));
+    const slotKey = String(ch) as '1' | '2' | '3' | '4';
+    const slotDeviceId = normalizedMap[slotKey];
+    if (slotDeviceId) {
+      list.push(buildSmartnestPowerStateDirective(ch, targetState, slotDeviceId));
+    }
+  };
+
   if (command.targetType === 'outlet') {
     const ch = command.channelNumber;
     if (ch !== 1 && ch !== 2 && ch !== 3 && ch !== 4) return [];
-    return [buildSmartnestRelayDirective(ch, targetState, primaryId)];
+    const directives: SmartnestOutboundDirective[] = [];
+    appendChannelDirectives(ch, directives);
+    return directives;
   }
 
   if (command.targetType === 'master') {
@@ -449,7 +537,7 @@ export function buildSmartnestDirectivesForCommand(
     for (const ch of targetChannels) {
       if ((ch !== 1 && ch !== 2 && ch !== 3 && ch !== 4) || seen.has(ch)) continue;
       seen.add(ch);
-      directives.push(buildSmartnestRelayDirective(ch, targetState, primaryId));
+      appendChannelDirectives(ch, directives);
     }
     return directives;
   }
@@ -982,12 +1070,18 @@ export function mergeSmartnestPartialCapture(
  */
 export function isSmartnestCaptureComplete(
   pending: SmartnestPendingCapture,
-  options?: { allowZeroDevices?: boolean }
+  options?: { allowZeroDevices?: boolean; minDevices?: number }
 ): boolean {
   const hasCredentials =
     isValidSmartnestUsername(pending.username) &&
     isValidSmartnestApiKey(pending.apiKey);
   if (!hasCredentials) return false;
+  if (options?.minDevices && options.minDevices > 0) {
+    return (
+      pending.devices.length >= options.minDevices ||
+      Boolean(options.allowZeroDevices)
+    );
+  }
   return (
     pending.devices.length > 0 ||
     pending.scannedDevicesView ||
@@ -1307,13 +1401,16 @@ export interface SmartnestCapturePersistResult {
   config: HardwareConnectionConfig;
   username: string;
   apiKey: string;
+  clientId?: string;
   linkedDeviceCount: number;
 }
 
 /**
  * Validates and persists captured Smartnest credentials exclusively in SecureStore
- * (`credentialStorage.saveCredentials` with `rememberOnDevice: true`) and maps up to
- * 4 discovered device IDs into the scoped Smartnest connection configuration.
+ * (`credentialStorage.saveCredentials` with `rememberOnDevice: true`) and
+ * UNCONDITIONALLY replaces all 4 stored `smartnestOutletDeviceIds` (including slot 4)
+ * with the freshly fetched Device IDs from the authenticated Smartnest account
+ * (never preserving stale cached or default IDs like `6b0b3634e52f7e8a70f6988a`).
  */
 export async function persistCapturedSmartnestCredentials(
   payload: SmartnestCapturedPayload
@@ -1328,16 +1425,24 @@ export async function persistCapturedSmartnestCredentials(
   }
 
   const existingConfig = await credentialStorage.getConnectionConfig();
-  const nextOutletMap =
-    payload.devices.length > 0
-      ? mapCapturedSmartnestDevicesToOutlets(payload.devices)
-      : normalizeSmartnestOutletMap(existingConfig.smartnestOutletDeviceIds);
+  // Unconditionally overwrite all 4 slots with freshly fetched devices (no stale fallback merge)
+  const nextOutletMap: SmartnestOutletMap =
+    Array.isArray(payload.devices) && payload.devices.length > 0
+      ? mapCapturedSmartnestDevicesToOutlets(payload.devices, {
+          '1': '',
+          '2': '',
+          '3': '',
+          '4': '',
+        })
+      : { '1': '', '2': '', '3': '', '4': '' };
 
   const configuredIds = Object.values(nextOutletMap).filter(
     (id) => id.trim().length > 0
   );
-  const primaryDeviceId =
-    getPrimarySmartnestDeviceId(nextOutletMap) ?? 'sp-strip-s4-01';
+  const primaryDeviceId = getPrimarySmartnestDeviceId(nextOutletMap) ?? '';
+  // Always keep the dedicated 5th Smartnest Device ID as the mobile app's MQTT clientId —
+  // never replace it with any of the 4 ESP32 outlet Device IDs.
+  const dedicatedAppClientId = SMARTNEST_APP_DEFAULT_CLIENT_ID;
 
   const existingTrimmedUrl = existingConfig.endpointUrl.trim();
   const isLegacyDefaultOrBridgeUrl =
@@ -1356,22 +1461,26 @@ export async function persistCapturedSmartnestCredentials(
     protocol: 'smartnest',
     endpointUrl: nextEndpoint,
     deviceId: primaryDeviceId,
+    topicPrefix: `smartpower/${primaryDeviceId || 'sp-strip-s4-01'}`,
     smartnestOutletDeviceIds: nextOutletMap,
   };
 
+  // Save connection config FIRST, then save credentials with dedicated 5th app clientId in SecureStore
   await credentialStorage.saveConnectionConfig(nextConfig);
   await credentialStorage.saveCredentials(
     {
-      username: payload.username.trim(),
-      passwordOrToken: payload.apiKey.trim(),
+      username: cleanUsername,
+      passwordOrToken: cleanApiKey,
+      clientId: dedicatedAppClientId,
     },
     { rememberOnDevice: true }
   );
 
   return {
     config: nextConfig,
-    username: payload.username.trim(),
-    apiKey: payload.apiKey.trim(),
+    username: cleanUsername,
+    apiKey: cleanApiKey,
+    clientId: dedicatedAppClientId,
     linkedDeviceCount: configuredIds.length,
   };
 }

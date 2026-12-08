@@ -2,7 +2,10 @@ import React, { memo } from 'react';
 import {
   ActivityIndicator,
   Pressable,
+  type StyleProp,
   StyleSheet,
+  type TextProps,
+  type TextStyle,
   View,
   type ViewStyle,
 } from 'react-native';
@@ -29,7 +32,10 @@ export interface ButtonProps {
   spinnerColor?: string;
   fullWidth?: boolean;
   icon?: React.ReactNode;
-  style?: ViewStyle;
+  style?: StyleProp<ViewStyle>;
+  labelStyle?: StyleProp<TextStyle>;
+  adjustsFontSizeToFit?: boolean;
+  ellipsizeMode?: TextProps['ellipsizeMode'];
   accessibilityLabel?: string;
 }
 
@@ -46,10 +52,13 @@ export const Button = memo(function Button({
   fullWidth = false,
   icon,
   style,
+  labelStyle,
+  adjustsFontSizeToFit,
+  ellipsizeMode,
   accessibilityLabel,
 }: ButtonProps) {
   const theme = useTheme();
-  const { rowDirection } = useTranslation();
+  const { isRTL } = useTranslation();
   const reduceMotion = useReducedMotion();
   const scale = useSharedValue(1);
   const isDisabled = disabled || loading;
@@ -60,7 +69,7 @@ export const Button = memo(function Button({
 
   // Minimum 44-56dp height with hitSlop ensuring >= 48dp accessible touch target
   const height = { sm: 44, md: 48, lg: 56 }[size];
-  const paddingHorizontal = { sm: 16, md: 20, lg: 24 }[size];
+  const paddingHorizontal = { sm: 16, md: 18, lg: 20 }[size];
 
   const palette = {
     primary: {
@@ -110,7 +119,7 @@ export const Button = memo(function Button({
       style={[
         styles.base,
         {
-          height,
+          minHeight: height,
           paddingHorizontal,
           borderRadius: theme.radii.md,
           backgroundColor: palette.bg,
@@ -123,7 +132,12 @@ export const Button = memo(function Button({
         style,
       ]}
     >
-      <View style={[styles.content, { flexDirection: rowDirection }]}>
+      <View
+        style={[
+          styles.content,
+          { flexDirection: isRTL ? 'row-reverse' : 'row' },
+        ]}
+      >
         {loading ? (
           <View style={styles.spinnerSlot}>
             <ActivityIndicator
@@ -139,8 +153,11 @@ export const Button = memo(function Button({
           variant={size === 'sm' ? 'small' : 'subheadline'}
           color={loading && spinnerColor ? spinnerColor : palette.text}
           align="center"
+          numberOfLines={1}
+          adjustsFontSizeToFit={adjustsFontSizeToFit}
+          ellipsizeMode={ellipsizeMode}
           allowFontScaling={false}
-          style={styles.label}
+          style={[styles.label, labelStyle]}
         >
           {label}
         </Typography>
@@ -159,10 +176,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
+    flexShrink: 1,
   },
   iconSlot: {
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
   spinnerSlot: {
     width: 20,
@@ -177,5 +196,6 @@ const styles = StyleSheet.create({
   },
   label: {
     fontWeight: '600',
+    flexShrink: 1,
   },
 });

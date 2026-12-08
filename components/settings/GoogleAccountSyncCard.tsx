@@ -258,7 +258,9 @@ function GoogleAccountSyncCardImpl() {
                 <Typography
                   variant="headline"
                   numberOfLines={1}
-                  style={styles.fullWidth}
+                  ellipsizeMode="tail"
+                  adjustsFontSizeToFit={false}
+                  style={[styles.fullWidth, styles.accountName]}
                 >
                   {user.name}
                 </Typography>
@@ -266,6 +268,8 @@ function GoogleAccountSyncCardImpl() {
                   variant="small"
                   tone="secondary"
                   numberOfLines={1}
+                  ellipsizeMode="tail"
+                  adjustsFontSizeToFit={false}
                   style={styles.fullWidth}
                 >
                   {user.email}
@@ -276,6 +280,7 @@ function GoogleAccountSyncCardImpl() {
                 label={badgeInfo.label}
                 tone={badgeInfo.tone}
                 showDot
+                style={styles.statusBadge}
               />
             </View>
 
@@ -322,7 +327,7 @@ function GoogleAccountSyncCardImpl() {
               />
             ) : null}
 
-            <View style={[styles.actionsRow, { flexDirection: rowDirection }]}>
+            <View style={styles.actionsContainer}>
               <Button
                 label={
                   isSyncing
@@ -331,35 +336,50 @@ function GoogleAccountSyncCardImpl() {
                 }
                 variant="primary"
                 size="sm"
+                fullWidth
                 loading={isSyncing}
                 disabled={isSyncing || isLoading}
+                adjustsFontSizeToFit={false}
+                ellipsizeMode="tail"
                 icon={
                   !isSyncing ? (
-                    <RefreshCw size={14} color={theme.colors.onAccent} />
+                    <RefreshCw size={15} color={theme.colors.onAccent} />
                   ) : undefined
                 }
                 onPress={() => {
                   void handleSyncNow();
                 }}
-                style={styles.flex1}
+                style={styles.actionButton}
+                labelStyle={styles.actionButtonLabel}
               />
-              <Button
-                label={t('settings:settings.googleSync.switchAccountBtn')}
-                variant="secondary"
-                size="sm"
-                disabled={isLoading || isSyncing}
-                icon={<UserCheck size={14} color={theme.colors.textPrimary} />}
-                onPress={handleGoogleSignIn}
-                style={styles.flex1}
-              />
-              <Button
-                label={t('settings:settings.googleSync.signOutBtn')}
-                variant="secondary"
-                size="sm"
-                disabled={isLoading}
-                icon={<LogOut size={14} color={theme.colors.statusError} />}
-                onPress={handleSignOut}
-              />
+              <View
+                style={[styles.secondaryActionsRow, { flexDirection: rowDirection }]}
+              >
+                <Button
+                  label={t('settings:settings.googleSync.switchAccountBtn')}
+                  variant="secondary"
+                  size="sm"
+                  disabled={isLoading || isSyncing}
+                  adjustsFontSizeToFit={false}
+                  ellipsizeMode="tail"
+                  icon={<UserCheck size={14} color={theme.colors.textPrimary} />}
+                  onPress={handleGoogleSignIn}
+                  style={[styles.flex1, styles.actionButton]}
+                  labelStyle={styles.actionButtonLabel}
+                />
+                <Button
+                  label={t('settings:settings.googleSync.signOutBtn')}
+                  variant="secondary"
+                  size="sm"
+                  disabled={isLoading}
+                  adjustsFontSizeToFit={false}
+                  ellipsizeMode="tail"
+                  icon={<LogOut size={14} color={theme.colors.statusError} />}
+                  onPress={handleSignOut}
+                  style={[styles.flex1, styles.actionButton]}
+                  labelStyle={styles.actionButtonLabel}
+                />
+              </View>
             </View>
           </>
         )}
@@ -382,9 +402,18 @@ const styles = StyleSheet.create({
   },
   flex1: {
     flex: 1,
+    minWidth: 0,
   },
   fullWidth: {
     width: '100%',
+  },
+  accountName: {
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: '700',
+  },
+  statusBadge: {
+    flexShrink: 0,
   },
   googleBadgeBox: {
     width: 44,
@@ -420,9 +449,21 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderWidth: 1,
   },
-  actionsRow: {
+  actionsContainer: {
+    gap: 10,
+  },
+  secondaryActionsRow: {
     gap: 8,
-    flexWrap: 'wrap',
+    alignItems: 'stretch',
+  },
+  actionButton: {
+    minHeight: 44,
+    paddingHorizontal: 12,
+  },
+  actionButtonLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+    lineHeight: 18,
   },
 });
 

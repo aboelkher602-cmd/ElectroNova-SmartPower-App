@@ -8,10 +8,22 @@ import type {
 import {
   getAppSmartnestClientId,
   getPrimarySmartnestDeviceId,
+  hasConfiguredSmartnestOutlets,
+  hydrateOrCreateSmartnestClientId,
+  inspectSmartnestOutletMap,
   isElectroNovaStripSerial,
+  isStaleSmartnestDeviceId,
+  isValidAppMqttClientId,
   normalizeSmartnestOutletMap,
+  resolveDynamicSmartnestOutletMap,
+  resolveSmartnestCredentialsWithDefaults,
+  resolveSmartnestOutletMapWithDefaults,
+  sanitizeSmartnestOutletDeviceId,
+  SMARTNEST_DEFAULT_API_KEY,
   SMARTNEST_DEFAULT_ENDPOINT,
   SMARTNEST_DEFAULT_OUTLET_IDS,
+  SMARTNEST_DEFAULT_USERNAME,
+  SMARTNEST_ESP32_DEFAULT_OUTLET_IDS,
   smartnestOutletMapToArray,
 } from '../constants/smartnest';
 import { sanitizeSecureStoreKey, secureVault } from './secureVault';
@@ -20,8 +32,27 @@ import { persistentStorage } from './storage';
 export {
   getAppSmartnestClientId,
   getPrimarySmartnestDeviceId,
+  hasConfiguredSmartnestOutlets,
+  inspectSmartnestOutletMap,
+  isStaleSmartnestDeviceId,
+  isValidAppMqttClientId,
+  resolveDynamicSmartnestOutletMap,
+  resolveSmartnestCredentialsWithDefaults,
+  resolveSmartnestOutletMapWithDefaults,
+  sanitizeSmartnestOutletDeviceId,
+  SMARTNEST_DEFAULT_API_KEY,
+  SMARTNEST_DEFAULT_USERNAME,
+  SMARTNEST_ESP32_DEFAULT_OUTLET_IDS,
   smartnestOutletMapToArray,
 };
+
+/**
+ * Ensures the app's unique, per-installation MQTT `clientId` (`electronova-<installId>`)
+ * is hydrated from (or generated and saved to) `persistentStorage`.
+ */
+export async function ensurePersistedSmartnestClientId(): Promise<string> {
+  return hydrateOrCreateSmartnestClientId(persistentStorage);
+}
 
 export const DEFAULT_ANDROID_BRIDGE_URL = 'ws://10.0.2.2:8088';
 export const DEFAULT_LOCAL_BRIDGE_URL = 'ws://localhost:8088';
@@ -102,8 +133,10 @@ export function buildSmartnestConnectionConfig(params: {
   deviceId: string;
   smartnestOutletDeviceIds?: Partial<SmartnestOutletMap>;
   endpointUrlOverride?: string;
+  useDefaultOutletIdsWhenEmpty?: boolean;
 }): HardwareConnectionConfig {
   const rawInputId = params.deviceId.trim();
+  const cleanFallbackInputId = sanitizeSmartnestOutletDeviceId(rawInputId);
   const explicitMapProvided = params.smartnestOutletDeviceIds !== undefined;
   const normalizedMap = normalizeSmartnestOutletMap(
     params.smartnestOutletDeviceIds
@@ -111,16 +144,18 @@ export function buildSmartnestConnectionConfig(params: {
   const hasAnyOutletId = Object.values(normalizedMap).some(
     (id) => id.length > 0
   );
-  const resolvedOutletMap: SmartnestOutletMap =
-    explicitMapProvided ||
-    hasAnyOutletId ||
-    !rawInputId ||
-    isElectroNovaStripSerial(rawInputId)
+  const candidateOutletMap: SmartnestOutletMap =
+    explicitMapProvided || hasAnyOutletId || !cleanFallbackInputId
       ? normalizedMap
       : {
           ...normalizedMap,
-          '1': rawInputId,
+          '1': cleanFallbackInputId,
         };
+  const resolvedOutletMap: SmartnestOutletMap =
+    resolveDynamicSmartnestOutletMap({
+      userInput: candidateOutletMap,
+      allowInitialDefaultFallback: Boolean(params.useDefaultOutletIdsWhenEmpty),
+    });
 
   const primaryId = getPrimarySmartnestDeviceId(resolvedOutletMap);
   const resolvedDeviceId =
@@ -429,10 +464,15 @@ export class CredentialStorageService implements ICredentialStorage {
   private memoryCredentials: HardwareCredentials = {};
   private hydratedConfig = false;
   private hydratedCredentials = false;
+  private explicitlyClearedCredentials = false;
   private configListeners = new Set<() => void>();
 
   getActiveScope(): string {
     return this.activeScope;
+  }
+
+  wasCredentialsExplicitlyCleared(): boolean {
+    return this.explicitlyClearedCredentials;
   }
 
   /**
@@ -448,6 +488,7 @@ export class CredentialStorageService implements ICredentialStorage {
     this.memoryCredentials = {};
     this.hydratedConfig = false;
     this.hydratedCredentials = false;
+    this.explicitlyClearedCredentials = false;
   }
 
   resetInMemoryCache(): void {
@@ -455,6 +496,7 @@ export class CredentialStorageService implements ICredentialStorage {
     this.memoryCredentials = {};
     this.hydratedConfig = false;
     this.hydratedCredentials = false;
+    this.explicitlyClearedCredentials = false;
   }
 
   onConfigChanged(listener: () => void): () => void {
@@ -610,11 +652,23 @@ export class CredentialStorageService implements ICredentialStorage {
       }
       if (raw) {
         const parsed = JSON.parse(raw) as HardwareCredentials;
+        const rawClientId = parsed.clientId?.trim();
+        const activeOutletMap = this.memoryConfig?.smartnestOutletDeviceIds;
+        const safeClientId =
+          rawClientId && isValidAppMqttClientId(rawClientId, activeOutletMap)
+            ? rawClientId
+            : undefined;
         this.memoryCredentials = {
           username: parsed.username?.trim() || undefined,
           passwordOrToken: parsed.passwordOrToken?.trim() || undefined,
-          clientId: parsed.clientId?.trim() || undefined,
+          clientId: safeClientId,
         };
+        if (rawClientId && !safeClientId) {
+          // Purge stale/device clientId from SecureStore so it never resurfaces
+          void secureVault
+            .setItem(vaultKey, JSON.stringify(this.memoryCredentials))
+            .catch(() => {});
+        }
       }
     } catch {
       this.memoryCredentials = {};
@@ -628,14 +682,21 @@ export class CredentialStorageService implements ICredentialStorage {
     credentials: HardwareCredentials,
     options?: { rememberOnDevice?: boolean }
   ): Promise<void> {
+    const activeOutletMap = this.memoryConfig?.smartnestOutletDeviceIds;
+    const safeClientId =
+      credentials.clientId &&
+      isValidAppMqttClientId(credentials.clientId, activeOutletMap)
+        ? credentials.clientId.trim()
+        : undefined;
     const cleaned: HardwareCredentials = {
       username: credentials.username?.trim() || undefined,
       passwordOrToken: credentials.passwordOrToken?.trim() || undefined,
-      clientId: credentials.clientId?.trim() || undefined,
+      clientId: safeClientId,
     };
 
     this.memoryCredentials = cleaned;
     this.hydratedCredentials = true;
+    this.explicitlyClearedCredentials = false;
 
     const vaultKey = buildScopedSecretKey(this.activeScope);
     // Ensure legacy plaintext vault is always purged
@@ -651,6 +712,7 @@ export class CredentialStorageService implements ICredentialStorage {
   async clearCredentials(): Promise<void> {
     this.memoryCredentials = {};
     this.hydratedCredentials = true;
+    this.explicitlyClearedCredentials = true;
     await secureVault.deleteItem(buildScopedSecretKey(this.activeScope));
     await persistentStorage.removeItem(LEGACY_PLAINTEXT_CREDENTIALS_KEY);
   }
@@ -662,10 +724,12 @@ export class CredentialStorageService implements ICredentialStorage {
       );
       if (!raw) return false;
       const parsed = JSON.parse(raw) as HardwareCredentials;
+      const activeOutletMap = this.memoryConfig?.smartnestOutletDeviceIds;
       return Boolean(
         parsed.username?.trim() ||
           parsed.passwordOrToken?.trim() ||
-          parsed.clientId?.trim()
+          (parsed.clientId?.trim() &&
+            isValidAppMqttClientId(parsed.clientId, activeOutletMap))
       );
     } catch {
       return false;

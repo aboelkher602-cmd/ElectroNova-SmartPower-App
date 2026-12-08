@@ -13,6 +13,7 @@ import type {
 } from '../types';
 import { createId } from '../utils/format';
 import {
+  ensurePersistedSmartnestClientId,
   getHiveMqCloudConfig,
   isLocalLaptopBridgeUrl,
 } from './credentialStorage';
@@ -40,17 +41,24 @@ import {
   ESP32_HEARTBEAT_WATCHDOG_MS,
   ESP32_POST_PROBE_GRACE_MS,
   ESP32_TELEMETRY_WATCHDOG_GRACE_MS,
+  formatMqttHostPort,
+  generateUniqueSmartnestClientId,
+  getDedicatedAppSmartnestDeviceId,
+  getOrCreateSmartnestMqttClientId,
   getPrimarySmartnestDeviceId,
   isElectroNovaStripSerial,
   isTcpMqttEndpoint,
+  isValidAppMqttClientId,
   normalizeSmartnestOutletMap,
   parseSmartnestInboundMessage,
   resolvePrimarySmartnestDeviceId,
   resolveSmartnestClientId,
   resolveSmartnestWssFallbackEndpoint,
+  SMARTNEST_APP_DEFAULT_CLIENT_ID,
   SMARTNEST_MIN_PUBLISH_SPACING_MS,
   SMARTNEST_REPORT_STATE_SPACING_MS,
   SMARTNEST_TCP_ENDPOINT,
+  smartnestOutletMapToArray,
   validateSmartnestConfig,
   type SmartnestOnlineDevicesInput,
 } from './smartnestService';
@@ -64,6 +72,15 @@ export {
 };
 
 export const DEFAULT_CLOUD_TRANSPORT_PROTOCOL: HardwareProtocol = 'smartnest';
+
+/**
+ * Foreground hardware-alive fail-safe (25 seconds without ANY inbound MQTT
+ * message from the ESP32 transitions `isHardwareOnline` to `false` and locks controls).
+ * Tolerates Wokwi simulation speed (~30%) and transient Wi-Fi jitter without flapping.
+ */
+export const HARDWARE_HEARTBEAT_TIMEOUT_MS = 25_000;
+/** Background foreground heartbeat check cadence (2.5 seconds). */
+export const HARDWARE_HEARTBEAT_CHECK_INTERVAL_MS = 2_500;
 
 export interface ElectronovaCloudTopics {
   cmdTopic: string;
@@ -152,9 +169,35 @@ export const SMARTNEST_IDLE_REPORT_PING_THROTTLE_MS = 25_000;
  * so unreachable endpoints never spam logs or block the JS thread.
  */
 export const DEFAULT_RECONNECT_BASE_DELAY_MS = 5_000;
+export const SMARTNEST_RATE_LIMIT_COOLDOWN_MS = 10_000;
 export const MAX_RECONNECT_DELAY_MS = 30_000;
 
 export type ActiveTransportKind = 'none' | 'native-tcp' | 'websocket';
+
+export interface MqttConnectAttemptDetails {
+  timestamp: string;
+  transport: 'native-tcp' | 'websocket' | 'bridge';
+  protocol: HardwareProtocol;
+  endpointUrl: string;
+  hostPort: string;
+  clientId: string;
+  username: string;
+  primaryDeviceId: string;
+  deviceIds: [string, string, string, string];
+  outcome: 'connecting' | 'connected' | 'rejected' | 'error' | 'timeout';
+  returnCode?: number;
+  reason?: string;
+}
+
+export function formatMqttConnectAttemptSummary(
+  attempt: MqttConnectAttemptDetails | null | undefined
+): string {
+  if (!attempt) return '';
+  const rcPart =
+    attempt.returnCode !== undefined ? ` rc=${attempt.returnCode}` : '';
+  const reasonPart = attempt.reason ? ` reason="${attempt.reason}"` : '';
+  return `clientId="${attempt.clientId}" username="${attempt.username}" host="${attempt.hostPort}" transport="${attempt.transport}" deviceIds=[${attempt.deviceIds.join(',')}]${rcPart}${reasonPart}`;
+}
 
 export type EspOnlineListener = (
   espOnline: boolean,
@@ -167,6 +210,8 @@ export interface IDeviceConnectionService {
   getActiveConfig(): HardwareConnectionConfig | null;
   getActiveTransportKind(): ActiveTransportKind;
   getResolvedEndpointUrl(): string | null;
+  getActiveClientId(): string | null;
+  getLastConnectAttempt(): MqttConnectAttemptDetails | null;
   isNetworkReachable(): boolean;
   isMqttConnected(): boolean;
   isEspOnline(): boolean;
@@ -177,6 +222,7 @@ export interface IDeviceConnectionService {
   getHardwareOfflineReason(): string | null;
   getLastPublishAtMs(): number;
   markEspHeartbeat(nowMs?: number): void;
+  markHardwareHeartbeatTimedOut(reason?: string): void;
   setEspOnline(online: boolean, reason?: string): void;
   checkEspHeartbeatWatchdog(nowMs?: number): boolean;
   canSendCommandWithGrace(nowMs?: number): {
@@ -539,9 +585,17 @@ function extractPortsArray(
             : undefined;
     const sensorOk =
       typeof rec.sensorOk === 'boolean' ? rec.sensorOk : undefined;
+    const rawOn = parseBooleanState(
+      rec.on ??
+        rec.isOn ??
+        rec.state ??
+        (typeof rec.power !== 'number' ? rec.power : undefined)
+    );
+    const on = tripped === true ? false : rawOn;
 
     result.push({
       i: portIdx,
+      on,
       a,
       w,
       kwh,
@@ -635,7 +689,9 @@ function extractTelemetryFields(parsed: Record<string, unknown>): {
     parsed.maxTotalA ?? parsed.maxStripAmps
   );
   const maxTotalA =
-    rawMaxTotalA !== undefined && rawMaxTotalA > 0 ? rawMaxTotalA : undefined;
+    rawMaxTotalA !== undefined && rawMaxTotalA > 0
+      ? Math.min(rawMaxTotalA, MAX_TOTAL_STRIP_AMPS)
+      : undefined;
   const effectiveMaxTotalA = maxTotalA ?? MAX_TOTAL_STRIP_AMPS;
 
   const rawVoltage = parseFiniteMetric(parsed.voltage ?? parsed.volts);
@@ -663,9 +719,12 @@ function extractTelemetryFields(parsed: Record<string, unknown>): {
       )
     : undefined;
   const candidateTotalA = totalA ?? portsSumA ?? amps;
+  const normalizedLastTrip =
+    typeof lastTrip === 'string' ? lastTrip.trim().toUpperCase() : '';
   const isOverload16ATrip =
-    typeof lastTrip === 'string' &&
-    lastTrip.trim().toUpperCase() === 'OVERLOAD_16A';
+    normalizedLastTrip === 'OVERLOAD_14A' ||
+    normalizedLastTrip === 'OVERLOAD_15A' ||
+    normalizedLastTrip === 'OVERLOAD_16A';
   const totalOverload: boolean | undefined =
     typeof parsed.totalOverload === 'boolean'
       ? parsed.totalOverload ||
@@ -1060,7 +1119,7 @@ export function normalizeInboundHardwarePayload(
       parsed.isOn ?? parsed.state ?? parsed.power
     );
 
-    if (singleChannel && singleState !== undefined) {
+    if (singleChannel && singleState !== undefined && !Array.isArray(parsed.ports)) {
       return {
         type: commandId ? 'command_ack' : 'outlet_state_changed',
         commandId,
@@ -1164,7 +1223,7 @@ function extractChannelStatesMap(
       const portIdx = parsePortIndex(rec.i ?? rec.index ?? rec.port, idx);
       const ch = (portIdx + 1) as 1 | 2 | 3 | 4;
       const explicitOn = parseBooleanState(
-        rec.isOn ?? rec.state ?? rec.power ?? rec.on
+        rec.on ?? rec.isOn ?? rec.state ?? rec.power
       );
       if (explicitOn !== undefined) {
         result[ch] = explicitOn;
@@ -1175,7 +1234,7 @@ function extractChannelStatesMap(
     });
   }
 
-  // Over-Temperature (> 65°C) OR 16A Master Strip Overload (`totalOverload` / `OVERLOAD_16A`): ALL 4 sockets turned OFF immediately
+  // Over-Temperature (> 65°C) OR 14A Master Strip Overload (`totalOverload` / `OVERLOAD_16A` / `OVERLOAD_15A`): ALL 4 sockets turned OFF immediately
   const rawTemp = parseFiniteMetric(
     obj.temp ?? obj.tempExt ?? obj.temperature ?? obj.temperatureC
   );
@@ -1183,12 +1242,17 @@ function extractChannelStatesMap(
   const rawTotalA = parseFiniteMetric(
     obj.totalA ?? obj.totalAmps ?? obj.totalCurrent
   );
-  const rawMaxTotalA =
-    parseFiniteMetric(obj.maxTotalA ?? obj.maxStripAmps) ?? MAX_TOTAL_STRIP_AMPS;
+  const rawMaxTotalA = Math.min(
+    parseFiniteMetric(obj.maxTotalA ?? obj.maxStripAmps) ?? MAX_TOTAL_STRIP_AMPS,
+    MAX_TOTAL_STRIP_AMPS
+  );
+  const rawTripUpper =
+    typeof obj.lastTrip === 'string' ? obj.lastTrip.trim().toUpperCase() : '';
   const isOverload16A =
     obj.totalOverload === true ||
-    (typeof obj.lastTrip === 'string' &&
-      obj.lastTrip.trim().toUpperCase() === 'OVERLOAD_16A') ||
+    rawTripUpper === 'OVERLOAD_14A' ||
+    rawTripUpper === 'OVERLOAD_15A' ||
+    rawTripUpper === 'OVERLOAD_16A' ||
     (rawTotalA !== undefined && rawTotalA > rawMaxTotalA);
   if (
     obj.thermalCut === true ||
@@ -1280,6 +1344,8 @@ export class DeviceConnectionService implements IDeviceConnectionService {
   private inFlightConnectPromise: Promise<
     CommandResult<{ state: ConnectionLifecycleState }>
   > | null = null;
+  private inFlightConnectClientId: string | null = null;
+  private brokerRateLimitCooldownUntilMs = 0;
   private pendingConnectSettler:
     | ((result: CommandResult<{ state: ConnectionLifecycleState }>) => void)
     | null = null;
@@ -1299,6 +1365,7 @@ export class DeviceConnectionService implements IDeviceConnectionService {
     );
     this.consoleDiagnosticsEnabled = isRnRuntime || isDevGlobal;
     this.bindRuntimeMonitors();
+    void ensurePersistedSmartnestClientId().catch(() => {});
   }
 
   private bindRuntimeMonitors(): void {
@@ -1434,6 +1501,7 @@ export class DeviceConnectionService implements IDeviceConnectionService {
   }
 
   markEspHeartbeat(nowMs: number = Date.now()): void {
+    const wasOnline = this.espOnline;
     this.lastEspHeartbeatMs = nowMs;
     this.lastLivePacketAtMs = nowMs;
     this.hardwareOfflineReason = null;
@@ -1445,6 +1513,20 @@ export class DeviceConnectionService implements IDeviceConnectionService {
       this.setLifecycle('connected');
     }
     this.setEspOnline(true, 'live_esp_heartbeat');
+    // When espOnline was already true, setEspOnline does not emit; notify listeners with the fresh
+    // timestamp so `lastSeenTimestamp` in the store stays up to date on every inbound MQTT frame.
+    if (wasOnline && this.espOnline) {
+      for (const listener of this.espOnlineListeners) {
+        listener(this.espOnline, this.lastEspHeartbeatMs);
+      }
+    }
+  }
+
+  markHardwareHeartbeatTimedOut(reason?: string): void {
+    this.hardwareOfflineReason =
+      reason ?? translate('dashboard:header.offlineStripStopped');
+    this.hasConfirmedLiveOffline = true;
+    this.setEspOnline(false, 'hardware_heartbeat_8s_timeout');
   }
 
   setEspOnline(online: boolean, reason?: string): void {
@@ -1715,8 +1797,13 @@ export class DeviceConnectionService implements IDeviceConnectionService {
         !this.authRejected &&
         this.activeConfig &&
         this.lifecycleState !== 'connected' &&
-        !this.pendingConnectSettler
+        !this.pendingConnectSettler &&
+        !this.inFlightConnectPromise
       ) {
+        if (this.getBrokerRateLimitCooldownRemainingMs() > 0) {
+          this.scheduleReconnectIfNeeded();
+          return;
+        }
         if (this.reconnectTimer) {
           clearTimeout(this.reconnectTimer);
           this.reconnectTimer = null;
@@ -1795,6 +1882,7 @@ export class DeviceConnectionService implements IDeviceConnectionService {
         this.isNetworkOnline &&
         this.activeConfig &&
         !this.pendingConnectSettler &&
+        !this.inFlightConnectPromise &&
         !this.reconnectTimer &&
         (this.lifecycleState === 'disconnected' ||
           this.lifecycleState === 'error' ||
@@ -1803,7 +1891,10 @@ export class DeviceConnectionService implements IDeviceConnectionService {
         const minCooldownMs =
           this.activeConfig.reconnectBaseDelayMs ??
           DEFAULT_RECONNECT_BASE_DELAY_MS;
-        if (Date.now() - this.lastConnectAttemptAtMs < minCooldownMs) {
+        if (
+          this.getBrokerRateLimitCooldownRemainingMs() > 0 ||
+          Date.now() - this.lastConnectAttemptAtMs < minCooldownMs
+        ) {
           this.scheduleReconnectIfNeeded();
           return;
         }
@@ -1815,6 +1906,39 @@ export class DeviceConnectionService implements IDeviceConnectionService {
         void this.connect(this.activeConfig, this.activeCredentials);
       }
     }
+  }
+
+  /**
+   * Returns the remaining broker rate-limit backoff cooldown in milliseconds
+   * (armed for >= 10s on `rc=32109` or `CONNACK rc=5` on `smartnest.cz`).
+   */
+  getBrokerRateLimitCooldownRemainingMs(nowMs = Date.now()): number {
+    return Math.max(0, this.brokerRateLimitCooldownUntilMs - nowMs);
+  }
+
+  private armBrokerRateLimitCooldown(
+    reason: string,
+    config?: HardwareConnectionConfig | null
+  ): number {
+    if (config && config.protocol !== 'smartnest') {
+      return 0;
+    }
+    const cooldownMs =
+      config?.reconnectBaseDelayMs !== undefined
+        ? Math.max(config.reconnectBaseDelayMs, 0)
+        : SMARTNEST_RATE_LIMIT_COOLDOWN_MS;
+    if (cooldownMs <= 0) {
+      return 0;
+    }
+    const targetUntil = Date.now() + cooldownMs;
+    if (targetUntil > this.brokerRateLimitCooldownUntilMs) {
+      this.brokerRateLimitCooldownUntilMs = targetUntil;
+    }
+    this.recordDiagnostic(
+      'CONN',
+      `Armed Smartnest broker rate-limit cooldown (${cooldownMs}ms) after ${reason}`
+    );
+    return cooldownMs;
   }
 
   /**
@@ -1855,12 +1979,17 @@ export class DeviceConnectionService implements IDeviceConnectionService {
     const nextUser = (nextCreds.username ?? '').trim();
     const prevPass = this.activeCredentials.passwordOrToken ?? '';
     const nextPass = nextCreds.passwordOrToken ?? '';
-    const prevClient = (this.activeCredentials.clientId ?? '').trim();
-    const nextClient = (nextCreds.clientId ?? '').trim();
+    const prevResolvedClient =
+      this.activeClientId ||
+      this.resolveSessionMqttClientId(prev, this.activeCredentials);
+    const nextResolvedClient = this.resolveSessionMqttClientId(
+      nextConfig,
+      nextCreds
+    );
     return (
       prevUser === nextUser &&
       prevPass === nextPass &&
-      prevClient === nextClient
+      prevResolvedClient === nextResolvedClient
     );
   }
 
@@ -1880,8 +2009,98 @@ export class DeviceConnectionService implements IDeviceConnectionService {
     return this.activeTransportKind;
   }
 
+  private activeClientId: string | null = null;
+  private lastConnectAttempt: MqttConnectAttemptDetails | null = null;
+
   getResolvedEndpointUrl(): string | null {
     return this.resolvedEndpointUrl;
+  }
+
+  getActiveClientId(): string | null {
+    return this.activeClientId;
+  }
+
+  getLastConnectAttempt(): MqttConnectAttemptDetails | null {
+    return this.lastConnectAttempt
+      ? {
+          ...this.lastConnectAttempt,
+          deviceIds: [...this.lastConnectAttempt.deviceIds] as [
+            string,
+            string,
+            string,
+            string,
+          ],
+        }
+      : null;
+  }
+
+  private recordConnectAttempt(
+    attempt: Omit<MqttConnectAttemptDetails, 'timestamp'>
+  ): MqttConnectAttemptDetails {
+    const entry: MqttConnectAttemptDetails = {
+      ...attempt,
+      deviceIds: [...attempt.deviceIds] as [string, string, string, string],
+      timestamp: new Date().toISOString(),
+    };
+    this.lastConnectAttempt = entry;
+    return entry;
+  }
+
+  private resolveSessionMqttClientId(
+    config: HardwareConnectionConfig,
+    credentials: HardwareCredentials
+  ): string {
+    const rawCustom = credentials.clientId?.trim();
+
+    if (config.protocol === 'smartnest') {
+      const dedicatedAppId =
+        resolveSmartnestClientId(
+          config.smartnestOutletDeviceIds,
+          config.deviceId,
+          this.smartnestDeviceOnlineMap
+        )?.trim() || SMARTNEST_APP_DEFAULT_CLIENT_ID;
+      if (
+        rawCustom &&
+        rawCustom.toLowerCase() !== dedicatedAppId.toLowerCase()
+      ) {
+        this.recordDiagnostic(
+          'CONN',
+          `Discarded non-dedicated/outlet clientId="${rawCustom}" — enforcing dedicated 5th Smartnest app clientId="${dedicatedAppId}"`
+        );
+      }
+      return dedicatedAppId;
+    }
+
+    if (rawCustom) {
+      if (isValidAppMqttClientId(rawCustom, config.smartnestOutletDeviceIds)) {
+        return rawCustom;
+      }
+      const fallbackDynamic = getOrCreateSmartnestMqttClientId();
+      const safeFallback = isValidAppMqttClientId(
+        fallbackDynamic,
+        config.smartnestOutletDeviceIds
+      )
+        ? fallbackDynamic
+        : generateUniqueSmartnestClientId();
+      this.recordDiagnostic(
+        'CONN',
+        `Discarded ESP32/device clientId="${rawCustom}" — using unique app clientId="${safeFallback}"`
+      );
+      return safeFallback;
+    }
+
+    const appClientId = getOrCreateSmartnestMqttClientId();
+    return isValidAppMqttClientId(appClientId, config.smartnestOutletDeviceIds)
+      ? appClientId
+      : generateUniqueSmartnestClientId();
+  }
+
+  /**
+   * True when the current disconnected state resulted from an explicit manual disconnect
+   * rather than a transient MQTT socket drop that is auto-reconnecting.
+   */
+  isManualDisconnect(): boolean {
+    return this.manualDisconnect;
   }
 
   /**
@@ -1998,22 +2217,14 @@ export class DeviceConnectionService implements IDeviceConnectionService {
 
   private buildAuthFailedMessage(
     config: HardwareConnectionConfig,
-    rejectedClientId?: string
+    rejectedClientId?: string,
+    _returnCode?: number
   ): string {
     if (config.protocol === 'smartnest') {
-      const candidate = (
-        rejectedClientId ||
-        resolveSmartnestClientId(
-          config.smartnestOutletDeviceIds,
-          config.deviceId
-        ) ||
-        getPrimarySmartnestDeviceId(config.smartnestOutletDeviceIds) ||
-        config.deviceId ||
-        ''
-      ).trim();
-      if (candidate && !isElectroNovaStripSerial(candidate)) {
+      const actualClientId = (rejectedClientId ?? '').trim();
+      if (actualClientId && !isElectroNovaStripSerial(actualClientId)) {
         return translate('common:errors.smartnestAuthFailedWithId', {
-          deviceId: candidate,
+          deviceId: actualClientId,
         });
       }
       return translate('common:errors.smartnestAuthFailedGeneric');
@@ -2220,6 +2431,35 @@ export class DeviceConnectionService implements IDeviceConnectionService {
     const hiveMq =
       activeProtocol === 'electronova_cloud' ? getHiveMqCloudConfig() : null;
 
+    const normalizedSmartnestMap = normalizeSmartnestOutletMap(
+      config.smartnestOutletDeviceIds
+    );
+    const rawCredentialClientId = credentials.clientId?.trim();
+    const isAllowedCredentialClientId =
+      Boolean(rawCredentialClientId) &&
+      isValidAppMqttClientId(rawCredentialClientId, normalizedSmartnestMap) &&
+      (activeProtocol !== 'smartnest' ||
+        rawCredentialClientId?.toLowerCase() ===
+          SMARTNEST_APP_DEFAULT_CLIENT_ID.toLowerCase());
+    const sanitizedCredentialClientId = isAllowedCredentialClientId
+      ? rawCredentialClientId
+      : activeProtocol === 'smartnest'
+        ? SMARTNEST_APP_DEFAULT_CLIENT_ID
+        : undefined;
+    if (
+      rawCredentialClientId &&
+      (!isAllowedCredentialClientId || !sanitizedCredentialClientId)
+    ) {
+      const replacementClientId =
+        activeProtocol === 'smartnest'
+          ? getDedicatedAppSmartnestDeviceId(normalizedSmartnestMap)
+          : getOrCreateSmartnestMqttClientId();
+      this.recordDiagnostic(
+        'CONN',
+        `Discarded invalid/outlet clientId="${rawCredentialClientId}" from credentials — enforcing ${activeProtocol === 'smartnest' ? 'dedicated 5th Smartnest app' : 'dynamic'} clientId="${replacementClientId}"`
+      );
+    }
+
     const effectiveCredentials: HardwareCredentials =
       activeProtocol === 'electronova_cloud'
         ? {
@@ -2230,21 +2470,18 @@ export class DeviceConnectionService implements IDeviceConnectionService {
               credentials.passwordOrToken?.trim() ||
               hiveMq?.password?.trim() ||
               undefined,
-            clientId: credentials.clientId?.trim() || undefined,
+            clientId: sanitizedCredentialClientId,
           }
         : {
             ...credentials,
             username: credentials.username?.trim() || undefined,
             passwordOrToken: credentials.passwordOrToken?.trim() || undefined,
-            clientId: credentials.clientId?.trim() || undefined,
+            clientId: sanitizedCredentialClientId,
           };
 
     const hasSmartnestCreds = Boolean(
       effectiveCredentials.username?.trim() &&
         effectiveCredentials.passwordOrToken?.trim()
-    );
-    const normalizedSmartnestMap = normalizeSmartnestOutletMap(
-      config.smartnestOutletDeviceIds
     );
     const hasAnySmartnestOutlet = Object.values(normalizedSmartnestMap).some(
       (id) => id.length > 0
@@ -2351,41 +2588,86 @@ export class DeviceConnectionService implements IDeviceConnectionService {
       }
     }
 
-    // Preserve active persistent session if already connected (or connecting) to the exact same target
+    const resolvedTargetClientId = this.resolveSessionMqttClientId(
+      effectiveConfig,
+      effectiveCredentials
+    );
+    const matchesSameSessionTarget = this.isSameSessionTarget(
+      effectiveConfig,
+      effectiveCredentials
+    );
+    const matchesSameClientId =
+      Boolean(resolvedTargetClientId) &&
+      (this.inFlightConnectClientId === resolvedTargetClientId ||
+        (this.activeClientId === resolvedTargetClientId &&
+          this.activeConfig?.protocol === effectiveConfig.protocol &&
+          this.activeConfig?.endpointUrl.trim() ===
+            effectiveConfig.endpointUrl.trim() &&
+          (this.activeCredentials.username ?? '').trim() ===
+            (effectiveCredentials.username ?? '').trim()));
+
+    // Strict Single-Flight Connection Mutex:
+    // 1) Reuse active session when already connected to the exact same target (same endpoint, creds, clientId & 4 outlet IDs).
     if (
       !options?.forceReconnect &&
-      this.isSameSessionTarget(effectiveConfig, effectiveCredentials)
+      matchesSameSessionTarget &&
+      this.lifecycleState === 'connected' &&
+      (this.activeTransportKind === 'native-tcp' ||
+        (this.socket && this.socket.readyState === 1))
     ) {
-      if (
-        this.lifecycleState === 'connected' &&
-        (this.activeTransportKind === 'native-tcp' ||
-          (this.socket && this.socket.readyState === 1))
-      ) {
-        this.manualDisconnect = false;
-        this.activeConfig = { ...effectiveConfig };
-        this.recordDiagnostic(
-          'CONN',
-          `Reusing active persistent session (${effectiveConfig.protocol} -> ${this.resolvedEndpointUrl || effectiveConfig.endpointUrl})`
-        );
-        return {
-          ok: true,
-          data: { state: 'connected' },
-          timestamp,
-        };
-      }
+      this.manualDisconnect = false;
+      this.activeConfig = { ...effectiveConfig };
+      this.recordDiagnostic(
+        'CONN',
+        `Reusing active persistent session (${effectiveConfig.protocol} -> ${this.resolvedEndpointUrl || effectiveConfig.endpointUrl}, clientId=${resolvedTargetClientId})`
+      );
+      return {
+        ok: true,
+        data: { state: 'connected' },
+        timestamp,
+      };
+    }
 
-      if (
-        this.inFlightConnectPromise &&
-        (this.activeTransportKind === 'native-tcp' ||
-          (this.socket &&
-            (this.socket.readyState === 0 || this.socket.readyState === 1)))
-      ) {
-        this.recordDiagnostic(
-          'CONN',
-          `Joining in-flight connection handshake (${effectiveConfig.protocol} -> ${effectiveConfig.endpointUrl})`
-        );
-        return this.inFlightConnectPromise;
+    // 2) Deduplicate concurrent connect() calls by awaiting the existing in-flight handshake
+    //    instead of incrementing nativeSessionToken and opening overlapping sockets to smartnest.cz.
+    if (
+      this.inFlightConnectPromise &&
+      ((!options?.forceReconnect &&
+        (matchesSameSessionTarget || matchesSameClientId)) ||
+        (effectiveConfig.protocol === 'smartnest' &&
+          this.inFlightConnectClientId === resolvedTargetClientId))
+    ) {
+      this.recordDiagnostic(
+        'CONN',
+        `Joining in-flight connection handshake (single-flight mutex, ${effectiveConfig.protocol} -> ${effectiveConfig.endpointUrl}, clientId=${resolvedTargetClientId})`
+      );
+      return this.inFlightConnectPromise;
+    }
+
+    // 3) Respect Smartnest broker rate-limit cooldown (>= 10s after rc=32109 or code=5)
+    //    so callers never burst-retry multiple TCP handshakes within the same second.
+    const brokerCooldownRemainingMs =
+      this.getBrokerRateLimitCooldownRemainingMs();
+    if (
+      !options?.forceReconnect &&
+      effectiveConfig.protocol === 'smartnest' &&
+      brokerCooldownRemainingMs > 0 &&
+      (matchesSameSessionTarget || matchesSameClientId)
+    ) {
+      this.recordDiagnostic(
+        'CONN',
+        `Deferring Smartnest connect for ${brokerCooldownRemainingMs}ms due to broker rate-limit cooldown (clientId=${resolvedTargetClientId})`
+      );
+      if (!this.authRejected) {
+        this.scheduleReconnectIfNeeded();
       }
+      return {
+        ok: false,
+        errorCode: this.authRejected ? 'AUTH_FAILED' : 'OFFLINE',
+        errorMessage:
+          this.lastError || translate('common:errors.hwConnectionLost'),
+        timestamp,
+      };
     }
 
     if (!this.isNetworkOnline) {
@@ -2411,10 +2693,7 @@ export class DeviceConnectionService implements IDeviceConnectionService {
       effectiveConfig.protocol === 'smartnest' ||
       effectiveConfig.protocol === 'electronova_cloud';
 
-    const switchingTarget = !this.isSameSessionTarget(
-      effectiveConfig,
-      effectiveCredentials
-    );
+    const switchingTarget = !matchesSameSessionTarget;
     if (switchingTarget) {
       this.hasStructuredPortsTelemetry = false;
     }
@@ -2437,7 +2716,9 @@ export class DeviceConnectionService implements IDeviceConnectionService {
 
     const isRetry = this.reconnectAttempts > 0;
     this.setLifecycle(isRetry ? 'reconnecting' : 'connecting');
+    this.inFlightConnectClientId = resolvedTargetClientId;
 
+    let settledSync = false;
     const handshakePromise = new Promise<
       CommandResult<{ state: ConnectionLifecycleState }>
     >((resolve) => {
@@ -2448,11 +2729,13 @@ export class DeviceConnectionService implements IDeviceConnectionService {
       ) => {
         if (settled) return;
         settled = true;
+        settledSync = true;
         if (this.pendingConnectSettler === finish) {
           this.pendingConnectSettler = null;
         }
         if (this.inFlightConnectPromise === handshakePromise) {
           this.inFlightConnectPromise = null;
+          this.inFlightConnectClientId = null;
         }
         if (this.connectTimeoutTimer) {
           clearTimeout(this.connectTimeoutTimer);
@@ -2462,13 +2745,41 @@ export class DeviceConnectionService implements IDeviceConnectionService {
       };
       this.pendingConnectSettler = finish;
 
+      const attemptDeviceIds = smartnestOutletMapToArray(
+        effectiveConfig.smartnestOutletDeviceIds
+      );
+      const attemptDeviceIdsLabel = `[${attemptDeviceIds.join(',')}]`;
+      const attemptUsername = effectiveCredentials.username?.trim() || '(none)';
+
       this.connectTimeoutTimer = setTimeout(() => {
         const timeoutMsg = translate('common:errors.hwConnectTimeout', {
           ms: effectiveConfig.connectTimeoutMs,
         });
+        const activeTargetUrl =
+          this.resolvedEndpointUrl || effectiveConfig.endpointUrl;
+        const timeoutHostPort = formatMqttHostPort(activeTargetUrl);
+        const timeoutClientId =
+          this.activeClientId || getOrCreateSmartnestMqttClientId();
+        this.recordConnectAttempt({
+          transport:
+            this.activeTransportKind === 'native-tcp'
+              ? 'native-tcp'
+              : isMqttProtocol
+                ? 'websocket'
+                : 'bridge',
+          protocol: effectiveConfig.protocol,
+          endpointUrl: activeTargetUrl,
+          hostPort: timeoutHostPort,
+          clientId: timeoutClientId,
+          username: attemptUsername,
+          primaryDeviceId: effectiveConfig.deviceId || '',
+          deviceIds: attemptDeviceIds,
+          outcome: 'timeout',
+          reason: `timeout=${effectiveConfig.connectTimeoutMs}ms`,
+        });
         this.recordDiagnostic(
           'DROP',
-          `Connect handshake timed out after ${effectiveConfig.connectTimeoutMs}ms (${effectiveConfig.protocol} -> ${effectiveConfig.endpointUrl})`
+          `Connect handshake timed out after ${effectiveConfig.connectTimeoutMs}ms (${effectiveConfig.protocol} -> ${activeTargetUrl}) host="${timeoutHostPort}" clientId="${timeoutClientId}" username="${attemptUsername}" deviceIds=${attemptDeviceIdsLabel}`
         );
         this.teardownSocketOnly();
         this.setLifecycle('error', timeoutMsg);
@@ -2487,23 +2798,35 @@ export class DeviceConnectionService implements IDeviceConnectionService {
       if (wantsTcpMqtt && nativeMod) {
         this.activeTransportKind = 'native-tcp';
         this.resolvedEndpointUrl = effectiveConfig.endpointUrl;
+        const nativeHostPort = formatMqttHostPort(effectiveConfig.endpointUrl);
         const sessionToken = ++this.nativeSessionToken;
 
-        const smartnestClientId =
-          effectiveConfig.protocol === 'smartnest'
-            ? resolveSmartnestClientId(
-                effectiveConfig.smartnestOutletDeviceIds,
-                effectiveConfig.deviceId,
-                this.smartnestDeviceOnlineMap
-              )?.trim()
-            : undefined;
-        const clientId = (
-          effectiveCredentials.clientId?.trim() ||
-          smartnestClientId ||
-          `electronova_mobile_${Math.random().toString(36).slice(2, 8)}`
-        ).trim();
-
         void (async () => {
+          await ensurePersistedSmartnestClientId().catch(() => {});
+          if (settled || sessionToken !== this.nativeSessionToken) {
+            return;
+          }
+          const clientId = this.resolveSessionMqttClientId(
+            effectiveConfig,
+            effectiveCredentials
+          );
+          this.activeClientId = clientId;
+          this.recordConnectAttempt({
+            transport: 'native-tcp',
+            protocol: effectiveConfig.protocol,
+            endpointUrl: effectiveConfig.endpointUrl,
+            hostPort: nativeHostPort,
+            clientId,
+            username: attemptUsername,
+            primaryDeviceId: effectiveConfig.deviceId || '',
+            deviceIds: attemptDeviceIds,
+            outcome: 'connecting',
+          });
+          this.recordDiagnostic(
+            'CONN',
+            `Initiating Native TCP MQTT connect (${effectiveConfig.protocol} -> ${effectiveConfig.endpointUrl}) host="${nativeHostPort}" clientId=${clientId} username="${attemptUsername}" primaryDeviceId=${effectiveConfig.deviceId || 'none'} deviceIds=${attemptDeviceIdsLabel}`
+          );
+
           try {
             const connectRes = await nativeMod.connect({
               brokerUrl: effectiveConfig.endpointUrl.trim(),
@@ -2524,15 +2847,34 @@ export class DeviceConnectionService implements IDeviceConnectionService {
               const isAuth = rc === 4 || rc === 5;
               const rcDesc = this.formatConnackReason(rc);
               const errMsg = isAuth
-                ? this.buildAuthFailedMessage(effectiveConfig, clientId)
+                ? this.buildAuthFailedMessage(effectiveConfig, clientId, rc)
                 : rc && rc > 0
                   ? translate('common:errors.hwBrokerRejected', { code: rc })
                   : connectRes.errorMessage?.trim() ||
                     translate('common:errors.hwEndpointUnreachable');
+              this.recordConnectAttempt({
+                transport: 'native-tcp',
+                protocol: effectiveConfig.protocol,
+                endpointUrl: effectiveConfig.endpointUrl,
+                hostPort: nativeHostPort,
+                clientId,
+                username: attemptUsername,
+                primaryDeviceId: effectiveConfig.deviceId || '',
+                deviceIds: attemptDeviceIds,
+                outcome: isAuth ? 'rejected' : 'error',
+                returnCode: rc,
+                reason: rcDesc,
+              });
               this.recordDiagnostic(
                 'DROP',
-                `Native TCP MQTT connect failed (${rcDesc}) clientId="${clientId}" username="${effectiveCredentials.username || '(none)'}" transport="native-tcp (${effectiveConfig.endpointUrl})"${isAuth ? ' — AUTH_FAILED halting auto-reconnect' : ''}`
+                `Native TCP MQTT connect failed (${rcDesc}) clientId="${clientId}" username="${attemptUsername}" host="${nativeHostPort}" deviceIds=${attemptDeviceIdsLabel} transport="native-tcp (${effectiveConfig.endpointUrl})"${isAuth ? ' — AUTH_FAILED halting auto-reconnect' : ''}`
               );
+              if (rc === 5 && effectiveConfig.protocol === 'smartnest') {
+                this.armBrokerRateLimitCooldown(
+                  'native TCP CONNACK rc=5 Not Authorized',
+                  effectiveConfig
+                );
+              }
               this.authRejected = isAuth;
               this.manualDisconnect = isAuth;
               this.teardownSocketOnly({ sendDisconnectPacket: false });
@@ -2624,15 +2966,31 @@ export class DeviceConnectionService implements IDeviceConnectionService {
                     'DROP',
                     `Active native TCP MQTT session lost (rc=${evt.reasonCode ?? 0}, reason="${evt.errorMessage || 'connection_lost'}", netOnline=${this.isNetworkOnline})`
                   );
-                  this.setLifecycle(
-                    'disconnected',
-                    translate('common:errors.hwConnectionLost')
-                  );
-                  this.emitInbound({
-                    type: 'device_offline',
-                    timestamp: new Date().toISOString(),
-                  });
-                  this.scheduleReconnectIfNeeded();
+                  if (
+                    effectiveConfig.protocol === 'smartnest' &&
+                    evt.reasonCode === 32109
+                  ) {
+                    this.armBrokerRateLimitCooldown(
+                      'rc=32109 Connection lost',
+                      effectiveConfig
+                    );
+                  }
+                  if (effectiveConfig.autoReconnect && this.isNetworkOnline) {
+                    // Transient socket drop: enter reconnecting immediately without emitting
+                    // a hard device_offline event so live outlet telemetry stays intact
+                    // unless the full 25-second heartbeat timeout expires.
+                    this.scheduleReconnectIfNeeded();
+                  } else {
+                    this.setLifecycle(
+                      'disconnected',
+                      translate('common:errors.hwConnectionLost')
+                    );
+                    this.emitInbound({
+                      type: 'device_offline',
+                      timestamp: new Date().toISOString(),
+                    });
+                    this.scheduleReconnectIfNeeded();
+                  }
                 } else {
                   this.setLifecycle('disconnected');
                 }
@@ -2668,9 +3026,21 @@ export class DeviceConnectionService implements IDeviceConnectionService {
             this.lastActivityAtMs = Date.now();
             this.reconnectAttempts = 0;
             this.authRejected = false;
+            this.recordConnectAttempt({
+              transport: 'native-tcp',
+              protocol: effectiveConfig.protocol,
+              endpointUrl: effectiveConfig.endpointUrl,
+              hostPort: nativeHostPort,
+              clientId,
+              username: attemptUsername,
+              primaryDeviceId: effectiveConfig.deviceId || '',
+              deviceIds: attemptDeviceIds,
+              outcome: 'connected',
+              returnCode: 0,
+            });
             this.recordDiagnostic(
               'CONN',
-              `Persistent Native TCP MQTT session established (${effectiveConfig.protocol} -> ${effectiveConfig.endpointUrl}, clientId=${clientId})`
+              `Persistent Native TCP MQTT session established (${effectiveConfig.protocol} -> ${effectiveConfig.endpointUrl}, host="${nativeHostPort}", clientId=${clientId}, username="${attemptUsername}", deviceIds=${attemptDeviceIdsLabel})`
             );
             this.setLifecycle('connected');
             this.startKeepAlive(effectiveConfig);
@@ -2688,9 +3058,21 @@ export class DeviceConnectionService implements IDeviceConnectionService {
               err instanceof Error && err.message.trim()
                 ? err.message.trim()
                 : translate('common:errors.hwEndpointUnreachable');
+            this.recordConnectAttempt({
+              transport: 'native-tcp',
+              protocol: effectiveConfig.protocol,
+              endpointUrl: effectiveConfig.endpointUrl,
+              hostPort: nativeHostPort,
+              clientId,
+              username: attemptUsername,
+              primaryDeviceId: effectiveConfig.deviceId || '',
+              deviceIds: attemptDeviceIds,
+              outcome: 'error',
+              reason: errMsg,
+            });
             this.recordDiagnostic(
               'DROP',
-              `Native TCP MQTT exception (${effectiveConfig.protocol} -> ${effectiveConfig.endpointUrl}): ${errMsg}`
+              `Native TCP MQTT exception (${effectiveConfig.protocol} -> ${effectiveConfig.endpointUrl}) host="${nativeHostPort}" clientId="${clientId}" username="${attemptUsername}" deviceIds=${attemptDeviceIdsLabel}: ${errMsg}`
             );
             this.teardownSocketOnly({ sendDisconnectPacket: false });
             this.setLifecycle('error', errMsg);
@@ -2720,183 +3102,244 @@ export class DeviceConnectionService implements IDeviceConnectionService {
       this.activeTransportKind = 'websocket';
       this.resolvedEndpointUrl = wsTargetUrl;
 
-      let ws: WebSocketLike;
-      try {
-        ws = isMqttProtocol
-          ? this.wsFactory(wsTargetUrl, 'mqtt')
-          : this.wsFactory(wsTargetUrl);
-        ws.binaryType = 'arraybuffer';
-        this.socket = ws;
-      } catch (err) {
-        const msg =
-          err instanceof Error
-            ? err.message
-            : translate('common:errors.hwTransportUnavailable');
-        this.recordDiagnostic(
-          'DROP',
-          `WebSocket creation failed (${effectiveConfig.protocol}): ${msg}`
-        );
-        this.setLifecycle('error', msg);
-        finish({
-          ok: false,
-          errorCode: 'OFFLINE',
-          errorMessage: msg,
-          timestamp: new Date().toISOString(),
-        });
-        return;
-      }
-
       let attemptedWsClientId = '';
+      const wsHostPort = formatMqttHostPort(wsTargetUrl);
+      void ensurePersistedSmartnestClientId().catch(() => {});
 
-      ws.onopen = () => {
-        this.lastActivityAtMs = Date.now();
-        if (isMqttProtocol) {
-          const smartnestClientId =
-            effectiveConfig.protocol === 'smartnest'
-              ? resolveSmartnestClientId(
-                  effectiveConfig.smartnestOutletDeviceIds,
-                  effectiveConfig.deviceId,
-                  this.smartnestDeviceOnlineMap
-                )?.trim()
-              : undefined;
-          const clientId = (
-            effectiveCredentials.clientId?.trim() ||
-            smartnestClientId ||
-            `electronova_mobile_${Math.random().toString(36).slice(2, 8)}`
-          ).trim();
-          attemptedWsClientId = clientId;
-          const connectPacket = encodeMqttConnectPacket({
-            clientId,
-            username: effectiveCredentials.username?.trim(),
-            password: effectiveCredentials.passwordOrToken?.trim(),
-            keepAliveSec: 60,
-          });
-          try {
-            ws.send(connectPacket);
-          } catch {
-            // handled by onerror/onclose
-          }
-        } else {
-          // Backend Bridge over WSS: only send `auth` frame when a non-empty secret/token is present
-          // so cloud-restored usernames without local API keys never trigger `rc=5` broker rejections.
-          const trimmedSecret = (
-            effectiveCredentials.passwordOrToken ?? ''
-          ).trim();
-          const trimmedUser = (effectiveCredentials.username ?? '').trim();
-          const sentBridgeAuth = Boolean(trimmedSecret);
-
-          if (sentBridgeAuth) {
-            const resolvedBridgeClientId =
-              effectiveCredentials.clientId?.trim() ||
-              resolveSmartnestClientId(
-                effectiveConfig.smartnestOutletDeviceIds
-              ) ||
-              undefined;
-            try {
-              ws.send(
-                JSON.stringify({
-                  type: 'auth',
-                  deviceId: effectiveConfig.deviceId,
-                  clientId: resolvedBridgeClientId,
-                  username: trimmedUser || undefined,
-                  password: trimmedSecret,
-                  apiKey: trimmedSecret,
-                  token: trimmedSecret,
-                  passwordOrToken: trimmedSecret,
-                  outletDeviceIds: effectiveConfig.smartnestOutletDeviceIds,
-                })
-              );
-            } catch {
-              // ignore
-            }
-          } else {
-            this.reconnectAttempts = 0;
-          }
-          this.sessionConnectedAtMs = Date.now();
-          this.espOnline = true;
+      const openWebSocketAttempt = () => {
+        let ws: WebSocketLike;
+        try {
+          ws = isMqttProtocol
+            ? this.wsFactory(wsTargetUrl, 'mqtt')
+            : this.wsFactory(wsTargetUrl);
+          ws.binaryType = 'arraybuffer';
+          this.socket = ws;
+        } catch (err) {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : translate('common:errors.hwTransportUnavailable');
           this.recordDiagnostic(
-            'CONN',
-            `Persistent WebSocket bridge session established (${effectiveConfig.endpointUrl})`
+            'DROP',
+            `WebSocket creation failed (${effectiveConfig.protocol}): ${msg}`
           );
-          this.setLifecycle('connected');
-          this.startKeepAlive(effectiveConfig);
-          this.startEspHeartbeatWatchdog();
+          this.setLifecycle('error', msg);
           finish({
-            ok: true,
-            data: { state: 'connected' },
+            ok: false,
+            errorCode: 'OFFLINE',
+            errorMessage: msg,
             timestamp: new Date().toISOString(),
           });
+          return;
         }
-      };
 
-      ws.onmessage = (event) => {
-        this.lastActivityAtMs = Date.now();
-        if (isMqttProtocol) {
-          const bytes = toUint8Array(event.data);
-          if (!bytes) return;
-          const frames = decodeMqttFrames(bytes);
+        ws.onopen = () => {
+          this.lastActivityAtMs = Date.now();
+          if (isMqttProtocol) {
+            const clientId = this.resolveSessionMqttClientId(
+              effectiveConfig,
+              effectiveCredentials
+            );
+            attemptedWsClientId = clientId;
+            this.activeClientId = clientId;
+            this.recordConnectAttempt({
+              transport: 'websocket',
+              protocol: effectiveConfig.protocol,
+              endpointUrl: wsTargetUrl,
+              hostPort: wsHostPort,
+              clientId,
+              username: attemptUsername,
+              primaryDeviceId: effectiveConfig.deviceId || '',
+              deviceIds: attemptDeviceIds,
+              outcome: 'connecting',
+            });
+            this.recordDiagnostic(
+              'CONN',
+              `Initiating WebSocket MQTT connect (${effectiveConfig.protocol} -> ${wsTargetUrl}) host="${wsHostPort}" clientId=${clientId} username="${attemptUsername}" primaryDeviceId=${effectiveConfig.deviceId || 'none'} deviceIds=${attemptDeviceIdsLabel}`
+            );
+            const connectPacket = encodeMqttConnectPacket({
+              clientId,
+              username: effectiveCredentials.username?.trim(),
+              password: effectiveCredentials.passwordOrToken?.trim(),
+              keepAliveSec: 60,
+            });
+            try {
+              ws.send(connectPacket);
+            } catch {
+              // handled by onerror/onclose
+            }
+          } else {
+            // Backend Bridge over WSS: only send `auth` frame when a non-empty secret/token is present
+            // so cloud-restored usernames without local API keys never trigger `rc=5` broker rejections.
+            const trimmedSecret = (
+              effectiveCredentials.passwordOrToken ?? ''
+            ).trim();
+            const trimmedUser = (effectiveCredentials.username ?? '').trim();
+            const sentBridgeAuth = Boolean(trimmedSecret);
 
-          for (const frame of frames) {
-            if (frame.type === 'CONNACK') {
-              if (frame.returnCode === 0) {
-                this.sessionConnectedAtMs = Date.now();
-                this.lastEspHeartbeatMs = null;
-                this.lastLivePacketAtMs = null;
-                this.lastTelemetryAtMs = null;
-                this.hardwareOfflineReason = null;
-                this.hasConfirmedLiveOffline = false;
-                this.heartbeatProbeSentAtMs = null;
-                this.firstProbeSinceHeartbeatMs = null;
-                this.espOnline = effectiveConfig.protocol !== 'smartnest';
-                this.subscribeMqttTopics(effectiveConfig);
-                void this.dispatchSmartnestStatusCheck(effectiveConfig, {
-                  force: true,
-                });
-                this.scheduleSmartnestReportStateFallback(effectiveConfig);
-                this.reconnectAttempts = 0;
-                this.authRejected = false;
-                this.recordDiagnostic(
-                  'CONN',
-                  `Persistent MQTT session established (${effectiveConfig.protocol} -> ${effectiveConfig.endpointUrl})`
-                );
-                this.setLifecycle('connected');
-                this.startKeepAlive(effectiveConfig);
-                this.startEspHeartbeatWatchdog();
-                finish({
-                  ok: true,
-                  data: { state: 'connected' },
-                  timestamp: new Date().toISOString(),
-                });
-              } else {
-                const isAuth =
-                  frame.returnCode === 4 || frame.returnCode === 5;
-                const rcDesc = this.formatConnackReason(frame.returnCode);
-                const errMsg = isAuth
-                  ? this.buildAuthFailedMessage(
-                      effectiveConfig,
-                      attemptedWsClientId
-                    )
-                  : translate('common:errors.hwBrokerRejected', {
-                      code: frame.returnCode ?? 0,
-                    });
-                this.recordDiagnostic(
-                  'DROP',
-                  `Broker rejected MQTT CONNECT (${rcDesc}) clientId="${attemptedWsClientId}" username="${effectiveCredentials.username || '(none)'}" transport="websocket (${effectiveConfig.endpointUrl})"${isAuth ? ' — AUTH_FAILED halting auto-reconnect' : ''}`
-                );
-                this.authRejected = isAuth;
-                this.manualDisconnect = isAuth; // Do not infinite-loop on rc=4/5 auth failure
-                this.teardownSocketOnly({ sendDisconnectPacket: false });
-                this.setLifecycle('error', errMsg);
-                finish({
-                  ok: false,
-                  errorCode: isAuth ? 'AUTH_FAILED' : 'OFFLINE',
-                  errorMessage: errMsg,
-                  timestamp: new Date().toISOString(),
-                });
-                if (!isAuth) {
-                  this.scheduleReconnectIfNeeded();
-                }
+            if (sentBridgeAuth) {
+              const resolvedBridgeClientId =
+                effectiveCredentials.clientId &&
+                isValidAppMqttClientId(
+                  effectiveCredentials.clientId,
+                  effectiveConfig.smartnestOutletDeviceIds
+                )
+                  ? effectiveCredentials.clientId.trim()
+                  : undefined;
+              if (resolvedBridgeClientId) {
+                this.activeClientId = resolvedBridgeClientId;
               }
+              this.recordConnectAttempt({
+                transport: 'bridge',
+                protocol: effectiveConfig.protocol,
+                endpointUrl: wsTargetUrl,
+                hostPort: wsHostPort,
+                clientId: resolvedBridgeClientId || '(bridge-managed)',
+                username: trimmedUser || '(none)',
+                primaryDeviceId: effectiveConfig.deviceId || '',
+                deviceIds: attemptDeviceIds,
+                outcome: 'connected',
+              });
+              try {
+                ws.send(
+                  JSON.stringify({
+                    type: 'auth',
+                    deviceId: effectiveConfig.deviceId,
+                    clientId: resolvedBridgeClientId,
+                    username: trimmedUser || undefined,
+                    password: trimmedSecret,
+                    apiKey: trimmedSecret,
+                    token: trimmedSecret,
+                    passwordOrToken: trimmedSecret,
+                    outletDeviceIds: effectiveConfig.smartnestOutletDeviceIds,
+                  })
+                );
+              } catch {
+                // ignore
+              }
+            } else {
+              this.reconnectAttempts = 0;
+            }
+            this.sessionConnectedAtMs = Date.now();
+            this.espOnline = true;
+            this.recordDiagnostic(
+              'CONN',
+              `Persistent WebSocket bridge session established (${effectiveConfig.endpointUrl}) host="${wsHostPort}" username="${trimmedUser || '(none)'}" deviceIds=${attemptDeviceIdsLabel}`
+            );
+            this.setLifecycle('connected');
+            this.startKeepAlive(effectiveConfig);
+            this.startEspHeartbeatWatchdog();
+            finish({
+              ok: true,
+              data: { state: 'connected' },
+              timestamp: new Date().toISOString(),
+            });
+          }
+        };
+
+        ws.onmessage = (event) => {
+          this.lastActivityAtMs = Date.now();
+          if (isMqttProtocol) {
+            const bytes = toUint8Array(event.data);
+            if (!bytes) return;
+            const frames = decodeMqttFrames(bytes);
+
+            for (const frame of frames) {
+              if (frame.type === 'CONNACK') {
+                if (frame.returnCode === 0) {
+                  this.sessionConnectedAtMs = Date.now();
+                  this.lastEspHeartbeatMs = null;
+                  this.lastLivePacketAtMs = null;
+                  this.lastTelemetryAtMs = null;
+                  this.hardwareOfflineReason = null;
+                  this.hasConfirmedLiveOffline = false;
+                  this.heartbeatProbeSentAtMs = null;
+                  this.firstProbeSinceHeartbeatMs = null;
+                  this.espOnline = effectiveConfig.protocol !== 'smartnest';
+                  this.subscribeMqttTopics(effectiveConfig);
+                  void this.dispatchSmartnestStatusCheck(effectiveConfig, {
+                    force: true,
+                  });
+                  this.scheduleSmartnestReportStateFallback(effectiveConfig);
+                  this.reconnectAttempts = 0;
+                  this.authRejected = false;
+                  this.recordConnectAttempt({
+                    transport: 'websocket',
+                    protocol: effectiveConfig.protocol,
+                    endpointUrl: wsTargetUrl,
+                    hostPort: wsHostPort,
+                    clientId: attemptedWsClientId,
+                    username: attemptUsername,
+                    primaryDeviceId: effectiveConfig.deviceId || '',
+                    deviceIds: attemptDeviceIds,
+                    outcome: 'connected',
+                    returnCode: 0,
+                  });
+                  this.recordDiagnostic(
+                    'CONN',
+                    `Persistent MQTT session established (${effectiveConfig.protocol} -> ${wsTargetUrl}, host="${wsHostPort}", clientId=${attemptedWsClientId}, username="${attemptUsername}", deviceIds=${attemptDeviceIdsLabel})`
+                  );
+                  this.setLifecycle('connected');
+                  this.startKeepAlive(effectiveConfig);
+                  this.startEspHeartbeatWatchdog();
+                  finish({
+                    ok: true,
+                    data: { state: 'connected' },
+                    timestamp: new Date().toISOString(),
+                  });
+                } else {
+                  const isAuth =
+                    frame.returnCode === 4 || frame.returnCode === 5;
+                  const rcDesc = this.formatConnackReason(frame.returnCode);
+                  const errMsg = isAuth
+                    ? this.buildAuthFailedMessage(
+                        effectiveConfig,
+                        attemptedWsClientId,
+                        frame.returnCode
+                      )
+                    : translate('common:errors.hwBrokerRejected', {
+                        code: frame.returnCode ?? 0,
+                      });
+                  this.recordConnectAttempt({
+                    transport: 'websocket',
+                    protocol: effectiveConfig.protocol,
+                    endpointUrl: wsTargetUrl,
+                    hostPort: wsHostPort,
+                    clientId: attemptedWsClientId,
+                    username: attemptUsername,
+                    primaryDeviceId: effectiveConfig.deviceId || '',
+                    deviceIds: attemptDeviceIds,
+                    outcome: isAuth ? 'rejected' : 'error',
+                    returnCode: frame.returnCode,
+                    reason: rcDesc,
+                  });
+                  this.recordDiagnostic(
+                    'DROP',
+                    `Broker rejected MQTT CONNECT (${rcDesc}) clientId="${attemptedWsClientId}" username="${attemptUsername}" host="${wsHostPort}" deviceIds=${attemptDeviceIdsLabel} transport="websocket (${wsTargetUrl})"${isAuth ? ' — AUTH_FAILED halting auto-reconnect' : ''}`
+                  );
+                  if (
+                    frame.returnCode === 5 &&
+                    effectiveConfig.protocol === 'smartnest'
+                  ) {
+                    this.armBrokerRateLimitCooldown(
+                      'websocket CONNACK rc=5 Not Authorized',
+                      effectiveConfig
+                    );
+                  }
+                  this.authRejected = isAuth;
+                  this.manualDisconnect = isAuth; // Do not infinite-loop on rc=4/5 auth failure
+                  this.teardownSocketOnly({ sendDisconnectPacket: false });
+                  this.setLifecycle('error', errMsg);
+                  finish({
+                    ok: false,
+                    errorCode: isAuth ? 'AUTH_FAILED' : 'OFFLINE',
+                    errorMessage: errMsg,
+                    timestamp: new Date().toISOString(),
+                  });
+                  if (!isAuth) {
+                    this.scheduleReconnectIfNeeded();
+                  }
+                }
             } else if (frame.type === 'PUBACK' && frame.packetId !== undefined) {
               const ackedCmd = this.pendingPubAcks.get(frame.packetId);
               if (ackedCmd) {
@@ -3021,11 +3464,29 @@ export class DeviceConnectionService implements IDeviceConnectionService {
                 rawJson.errorMessage.trim()
                   ? rawJson.errorMessage.trim()
                   : translate('common:errors.hwAuthFailed');
+              const bridgeClientId =
+                (typeof rawJson.clientId === 'string' &&
+                  rawJson.clientId.trim()) ||
+                this.activeClientId ||
+                '(bridge-managed)';
               this.authRejected = true;
               this.manualDisconnect = true;
+              this.recordConnectAttempt({
+                transport: 'bridge',
+                protocol: effectiveConfig.protocol,
+                endpointUrl: wsTargetUrl,
+                hostPort: wsHostPort,
+                clientId: bridgeClientId,
+                username: attemptUsername,
+                primaryDeviceId: effectiveConfig.deviceId || '',
+                deviceIds: attemptDeviceIds,
+                outcome: 'rejected',
+                returnCode: rc ?? 5,
+                reason: authErrMsg,
+              });
               this.recordDiagnostic(
                 'DROP',
-                `Bridge reported MQTT auth rejection rc=${rc ?? 5} (${authErrMsg}) — halting auto-reconnect`
+                `Bridge reported MQTT auth rejection rc=${rc ?? 5} clientId="${bridgeClientId}" username="${attemptUsername}" host="${wsHostPort}" deviceIds=${attemptDeviceIdsLabel} (${authErrMsg}) — halting auto-reconnect`
               );
               this.clearTimers();
               this.teardownSocketOnly({ sendDisconnectPacket: false });
@@ -3140,9 +3601,16 @@ export class DeviceConnectionService implements IDeviceConnectionService {
           this.setLifecycle('disconnected');
         }
       };
+      };
+
+      openWebSocketAttempt();
     });
 
-    this.inFlightConnectPromise = handshakePromise;
+    if (!settledSync) {
+      this.inFlightConnectPromise = handshakePromise;
+    } else if (this.inFlightConnectClientId === resolvedTargetClientId) {
+      this.inFlightConnectClientId = null;
+    }
     return handshakePromise;
   }
 
@@ -3401,19 +3869,26 @@ export class DeviceConnectionService implements IDeviceConnectionService {
       this.manualDisconnect = true;
       return;
     }
-    if (this.reconnectTimer || this.pendingConnectSettler) {
+    if (
+      this.reconnectTimer ||
+      this.pendingConnectSettler ||
+      this.inFlightConnectPromise
+    ) {
       return;
     }
 
     const attempt = this.reconnectAttempts;
     this.reconnectAttempts += 1;
-    // Exponential backoff: 5s -> 10s -> 20s -> 30s cap (or explicit test floor override)
+    // Exponential backoff: 5s -> 10s -> 20s -> 30s cap (or explicit test floor override),
+    // always respecting any active >=10s broker rate-limit cooldown (rc=32109 / code=5).
     const floorMs =
       this.activeConfig.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_DELAY_MS;
-    const baseDelay = Math.max(
+    const expDelay = Math.max(
       floorMs,
       Math.min(MAX_RECONNECT_DELAY_MS, floorMs * Math.pow(2, attempt))
     );
+    const cooldownRemainingMs = this.getBrokerRateLimitCooldownRemainingMs();
+    const baseDelay = Math.max(expDelay, cooldownRemainingMs);
     this.setLifecycle(
       'reconnecting',
       translate('common:errors.hwReconnectingAttempt', {
@@ -3429,7 +3904,8 @@ export class DeviceConnectionService implements IDeviceConnectionService {
       if (
         this.manualDisconnect ||
         !this.isNetworkOnline ||
-        !this.activeConfig
+        !this.activeConfig ||
+        this.inFlightConnectPromise
       ) {
         return;
       }
@@ -3494,6 +3970,8 @@ export class DeviceConnectionService implements IDeviceConnectionService {
     this.reconnectAttempts = 0;
     this.hasStructuredPortsTelemetry = false;
     this.inFlightConnectPromise = null;
+    this.inFlightConnectClientId = null;
+    this.brokerRateLimitCooldownUntilMs = 0;
     if (
       this.activeTransportKind === 'native-tcp' ||
       this.socket ||
@@ -3720,13 +4198,25 @@ export class DeviceConnectionService implements IDeviceConnectionService {
           };
         }
 
-        // Publish each Smartnest directive through the 500ms rate-limiter.
+        // Publish each channel's primary `RELAY:<0..3>:<ON|OFF>` directive through the
+        // rate-limiter, and immediately dispatch its paired `<slotDeviceId>/directive/powerState`
+        // mirror on the companion topic with zero extra delay so port 4 (index 3) and all
+        // other ports respond instantaneously without a 500ms inter-topic stall.
         // Requirement 6: Do NOT emit a fake optimistic command_ack here — wait for
-        // the ESP32 to confirm back via `<deviceIds[i]>/report/powerState` or `report/status`.
+        // the ESP32 to confirm back via `report/status` (`ports[0..3]`) or `<deviceIds[i]>/report/powerState`.
+        let prevChannel: number | null = null;
+        let prevTopic = '';
         for (const directive of directives) {
+          const isPairedPowerStateMirror =
+            directive.viaPrimaryFallback === false &&
+            prevChannel === directive.channelNumber &&
+            directive.topic !== prevTopic;
           await this.transmitMqttPublish(directive.topic, directive.payload, {
             qos: 1,
+            spacingMs: isPairedPowerStateMirror ? 0 : undefined,
           });
+          prevChannel = directive.channelNumber;
+          prevTopic = directive.topic;
         }
         return { ok: true, timestamp };
       }

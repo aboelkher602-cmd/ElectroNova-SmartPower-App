@@ -13,8 +13,6 @@
     "**/*.tsx"
   ],
   "exclude": [
-    "tts-proxy",
-    "supabase/functions",
     "node_modules"
   ]
 }

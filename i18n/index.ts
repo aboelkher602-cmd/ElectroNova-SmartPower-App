@@ -3,15 +3,13 @@ import { Platform } from 'react-native';
 import arCommon from '../locales/ar/common.json';
 import arDashboard from '../locales/ar/dashboard.json';
 import arSettings from '../locales/ar/settings.json';
-import arVoice from '../locales/ar/voice.json';
 import enCommon from '../locales/en/common.json';
 import enDashboard from '../locales/en/dashboard.json';
 import enSettings from '../locales/en/settings.json';
-import enVoice from '../locales/en/voice.json';
 import { usePreferencesStore } from '../store/usePreferencesStore';
 import type { AppLanguage } from '../types';
 
-export type TranslationNamespace = 'common' | 'dashboard' | 'settings' | 'voice';
+export type TranslationNamespace = 'common' | 'dashboard' | 'settings';
 
 const RESOURCES: Record<
   AppLanguage,
@@ -21,13 +19,11 @@ const RESOURCES: Record<
     common: arCommon as Record<string, unknown>,
     dashboard: arDashboard as Record<string, unknown>,
     settings: arSettings as Record<string, unknown>,
-    voice: arVoice as Record<string, unknown>,
   },
   en: {
     common: enCommon as Record<string, unknown>,
     dashboard: enDashboard as Record<string, unknown>,
     settings: enSettings as Record<string, unknown>,
-    voice: enVoice as Record<string, unknown>,
   },
 };
 
@@ -83,12 +79,7 @@ export function translate(
 
   if (key.includes(':')) {
     const [ns, rest] = key.split(':', 2);
-    if (
-      ns === 'common' ||
-      ns === 'dashboard' ||
-      ns === 'settings' ||
-      ns === 'voice'
-    ) {
+    if (ns === 'common' || ns === 'dashboard' || ns === 'settings') {
       namespace = ns;
       keyPath = rest;
     }
@@ -96,10 +87,7 @@ export function translate(
     const parts = key.split('.');
     const first = parts[0];
     if (
-      (first === 'common' ||
-        first === 'dashboard' ||
-        first === 'settings' ||
-        first === 'voice') &&
+      (first === 'common' || first === 'dashboard' || first === 'settings') &&
       parts.length > 1 &&
       RESOURCES[lang]?.[first as TranslationNamespace]?.[parts[1]] !== undefined
     ) {
@@ -114,7 +102,6 @@ export function translate(
     resolveNestedPath(bundle.common, pathParts) ??
     resolveNestedPath(bundle.dashboard, pathParts) ??
     resolveNestedPath(bundle.settings, pathParts) ??
-    resolveNestedPath(bundle.voice, pathParts) ??
     resolveNestedPath(fallbackBundle[namespace], pathParts) ??
     key;
 

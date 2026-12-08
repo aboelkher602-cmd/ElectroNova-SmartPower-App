@@ -13,6 +13,21 @@ const PAHO_DEPENDENCY =
 const MQTT_PACKAGE_IMPORT =
   'import com.smartpower.stripmobile.mqtt.MqttTcpPackage';
 
+const NETWORK_SECURITY_CONFIG_XML = `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+  <base-config cleartextTrafficPermitted="true">
+    <trust-anchors>
+      <certificates src="system" />
+    </trust-anchors>
+  </base-config>
+  <domain-config cleartextTrafficPermitted="true">
+    <domain includeSubdomains="true">192.168.4.1</domain>
+    <domain includeSubdomains="true">localhost</domain>
+    <domain includeSubdomains="true">10.0.2.2</domain>
+  </domain-config>
+</network-security-config>
+`;
+
 const PROGUARD_SNIPPET = `
 # Eclipse Paho MQTT v3 TCP/SSL client & ElectroNova native MQTT module
 -keep class org.eclipse.paho.client.mqttv3.** { *; }
@@ -45,6 +60,7 @@ function withNativeMqttTcp(config) {
     const mainApp = manifest.application?.[0];
     if (mainApp && mainApp.$) {
       mainApp.$['android:usesCleartextTraffic'] = 'true';
+      mainApp.$['android:networkSecurityConfig'] = '@xml/network_security_config';
     }
     return mod;
   });
@@ -172,8 +188,16 @@ function withNativeMqttTcp(config) {
         }
       }
 
-      // 4. Enforce ElectroNova dark obsidian splash & icon background (#07101F) in colors.xml & styles.xml
+      // 4. Enforce ElectroNova dark obsidian splash & icon background (#07101F) in colors.xml & styles.xml,
+      //    plus explicit cleartext HTTP permission for ESP32 SoftAP (http://192.168.4.1)
       const resDir = path.join(platformRoot, 'app', 'src', 'main', 'res');
+      const xmlDir = path.join(resDir, 'xml');
+      fs.mkdirSync(xmlDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(xmlDir, 'network_security_config.xml'),
+        NETWORK_SECURITY_CONFIG_XML,
+        'utf8'
+      );
       const colorsXmlPath = path.join(resDir, 'values', 'colors.xml');
       if (fs.existsSync(colorsXmlPath)) {
         fs.writeFileSync(

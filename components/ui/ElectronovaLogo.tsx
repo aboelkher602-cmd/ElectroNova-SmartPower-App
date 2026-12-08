@@ -23,7 +23,7 @@ export interface ElectronovaLogoProps {
    * - 'emblem': Precision vector EN orbital emblem (used in Empty States)
    */
   variant?: 'hero' | 'badge' | 'emblem';
-  size?: 'sm' | 'md' | 'lg' | 'xl';
+  size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl';
   showTagline?: boolean;
   /** Render the crisp high-DPI vector EN emblem on pure Obsidian canvas */
   useVectorMark?: boolean;
@@ -145,8 +145,17 @@ export function ElectronovaLogo({
   }
 
   // 'hero' variant: seamless Obsidian card + crisp EN emblem + full ELECTRONOVA lockup
+  const isCompactHero = size === 'xs';
   const imgSize =
-    size === 'sm' ? 96 : size === 'xl' ? 168 : size === 'lg' ? 140 : 124;
+    size === 'xs'
+      ? 58
+      : size === 'sm'
+        ? 96
+        : size === 'xl'
+          ? 168
+          : size === 'lg'
+            ? 140
+            : 124;
   const frameRadius = Math.round(imgSize * 0.25);
 
   const resolvedFrameBorder =
@@ -161,6 +170,7 @@ export function ElectronovaLogo({
     <View
       style={[
         styles.heroFrame,
+        isCompactHero ? { marginBottom: 0 } : null,
         {
           width: imgSize,
           height: imgSize,
@@ -193,7 +203,12 @@ export function ElectronovaLogo({
   );
 
   const wordmarkBlock = (
-    <View style={styles.heroTextStack}>
+    <View
+      style={[
+        styles.heroTextStack,
+        isCompactHero ? { gap: 3 } : null,
+      ]}
+    >
       <View style={styles.heroWordmarkWrap}>
         <Typography
           variant="monoLarge"
@@ -202,7 +217,10 @@ export function ElectronovaLogo({
           numberOfLines={1}
           adjustsFontSizeToFit
           allowFontScaling={false}
-          style={styles.heroWordmark}
+          style={[
+            styles.heroWordmark,
+            isCompactHero ? { fontSize: 17, lineHeight: 21 } : null,
+          ]}
         >
           ELECTRO
           <Text style={{ color: theme.colors.electricBlue }}>NOVA</Text>
@@ -217,7 +235,10 @@ export function ElectronovaLogo({
           numberOfLines={1}
           adjustsFontSizeToFit
           allowFontScaling={false}
-          style={styles.heroTagline}
+          style={[
+            styles.heroTagline,
+            isCompactHero ? { fontSize: 9, letterSpacing: 1.2 } : null,
+          ]}
         >
           ENGINEERING THE NEXT GENERATION
         </Typography>
@@ -226,7 +247,13 @@ export function ElectronovaLogo({
   );
 
   return (
-    <View style={[styles.heroContainer, style]}>
+    <View
+      style={[
+        styles.heroContainer,
+        isCompactHero ? { gap: 6 } : null,
+        style,
+      ]}
+    >
       {frameWrapper ? frameWrapper(frameElement) : frameElement}
       {wordmarkWrapper ? wordmarkWrapper(wordmarkBlock) : wordmarkBlock}
     </View>

@@ -1,7 +1,16 @@
 import { Linking, NativeModules, Platform } from 'react-native';
+import {
+  getOrCreateSmartnestMqttClientId,
+  resolveDynamicSmartnestOutletMap,
+  resolveSmartnestCredentialsWithDefaults,
+  SMARTNEST_DEFAULT_ENDPOINT,
+} from '../constants/smartnest';
 import { translate } from '../i18n';
 import { copyTextToClipboard } from '../utils/errorPresenter';
-import { credentialStorage } from './credentialStorage';
+import {
+  buildSmartnestConnectionConfig,
+  credentialStorage,
+} from './credentialStorage';
 import { deviceConnectionService } from './deviceConnectionService';
 import { deviceRepository } from './deviceRepository';
 import {
@@ -18,11 +27,19 @@ export const ANDROID_INTERNET_PANEL_ACTION =
   'android.settings.panel.action.INTERNET_CONNECTIVITY';
 
 /**
- * Default timeout (15 seconds) for automatic home Wi-Fi reconnection after SoftAP `/provision`.
+ * Default timeout (20 seconds) for automatic home Wi-Fi reconnection after SoftAP `/provision`.
  */
-export const HOME_WIFI_RECONNECT_TIMEOUT_MS = 15_000;
+export const HOME_WIFI_RECONNECT_TIMEOUT_MS = 20_000;
 
 export const HOME_WIFI_RECONNECT_POLL_INTERVAL_MS = 750;
+
+/**
+ * Post-provision Smartnest online verification window (20 seconds) allowing a physical ESP32
+ * (`WOKWI_SIMULATION 0`, `v3.3.3-esp32-4mqtt`) time to execute `shouldReboot = true`,
+ * associate with the home 2.4GHz router via DHCP, establish its MQTT sessions, and report
+ * `online: true` / `report/status`.
+ */
+export const ESP32_POST_PROVISION_VERIFY_MS = 20_000;
 
 export const AUTO_RECONNECT_PROGRESS_MESSAGE_AR = translate(
   'common:wifiReconnect.reconnectingAuto',
@@ -43,6 +60,7 @@ export interface AutoReconnectHomeWifiParams {
   deviceId?: string;
   timeoutMs?: number;
   pollIntervalMs?: number;
+  verifyEspTimeoutMs?: number;
   isSimulated?: boolean;
   onProgress?: (status: {
     stage:
@@ -424,7 +442,14 @@ export async function autoReconnectToHomeWifiAfterProvision(
   const timeoutMs = params.timeoutMs ?? HOME_WIFI_RECONNECT_TIMEOUT_MS;
   const pollIntervalMs =
     params.pollIntervalMs ?? HOME_WIFI_RECONNECT_POLL_INTERVAL_MS;
+  const verifyEspTimeoutMs =
+    params.verifyEspTimeoutMs ?? ESP32_POST_PROVISION_VERIFY_MS;
   const reconnectProgressMsg = translate('common:wifiReconnect.reconnectingAuto');
+
+  deviceConnectionService.logDiagnostic(
+    'CONN',
+    `[PROVISION FLOW] Unbinding SoftAP and reconnecting phone to home Wi-Fi SSID="${cleanSsid}" (clientId=${getOrCreateSmartnestMqttClientId()})`
+  );
 
   params.onProgress?.({
     stage: 'unbinding_softap',
@@ -490,6 +515,10 @@ export async function autoReconnectToHomeWifiAfterProvision(
   // 4. Graceful Android OS Fallback if internet was not restored within timeoutMs
   if (!internetRestored) {
     const ssidCopied = cleanSsid ? await copyTextToClipboard(cleanSsid) : false;
+    deviceConnectionService.logDiagnostic(
+      'DROP',
+      `[PROVISION FLOW] Phone internet not restored within ${timeoutMs}ms for SSID="${cleanSsid}" — prompting Android quick Wi-Fi panel`
+    );
     params.onProgress?.({
       stage: 'fallback_panel_required',
       elapsedMs: Date.now() - startMs,
@@ -509,6 +538,10 @@ export async function autoReconnectToHomeWifiAfterProvision(
   }
 
   // 5. Once internet is restored, automatically initialize/reconnect MQTT to Smartnest and confirm ESP32 is online
+  deviceConnectionService.logDiagnostic(
+    'CONN',
+    `[PROVISION FLOW] Phone internet restored (${Date.now() - startMs}ms) — connecting MQTT to Smartnest (clientId=${getOrCreateSmartnestMqttClientId()})`
+  );
   params.onProgress?.({
     stage: 'connecting_mqtt',
     elapsedMs: Date.now() - startMs,
@@ -539,10 +572,49 @@ export async function autoReconnectToHomeWifiAfterProvision(
   let mqttConnected = false;
   let espVerifiedOnline = false;
   try {
-    const hasEndpoint = await credentialStorage.hasConfiguredEndpoint();
+    let hasEndpoint = await credentialStorage.hasConfiguredEndpoint();
+    if (!hasEndpoint && !credentialStorage.wasCredentialsExplicitlyCleared()) {
+      const existingCfg = await credentialStorage.getConnectionConfig();
+      const existingCreds = await credentialStorage.getCredentials();
+      const dynamicOutletMap = resolveDynamicSmartnestOutletMap({
+        persistedStorage: existingCfg.smartnestOutletDeviceIds,
+        allowInitialDefaultFallback: true,
+      });
+      const fallbackCfg = buildSmartnestConnectionConfig({
+        deviceId: params.deviceId ?? existingCfg.deviceId,
+        smartnestOutletDeviceIds: dynamicOutletMap,
+        endpointUrlOverride:
+          existingCfg.endpointUrl.trim() || SMARTNEST_DEFAULT_ENDPOINT,
+        useDefaultOutletIdsWhenEmpty: true,
+      });
+      const fallbackCreds = resolveSmartnestCredentialsWithDefaults(
+        existingCreds,
+        { allowFallbackDefaults: true }
+      );
+      await credentialStorage.saveConnectionConfig(fallbackCfg);
+      await credentialStorage.saveCredentials(fallbackCreds, {
+        rememberOnDevice: false,
+      });
+      hasEndpoint = true;
+    }
+
     if (hasEndpoint) {
-      const connRes = await deviceRepository.connectWithStoredConfig();
-      mqttConnected = connRes.ok && deviceRepository.isMqttConnected();
+      // Bounded retry loop (up to 3 attempts) because Android DNS/TCP routing
+      // can take 1-2s to settle immediately after switching from SoftAP to home Wi-Fi.
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const connRes = await deviceRepository.connectWithStoredConfig();
+        mqttConnected = connRes.ok && deviceRepository.isMqttConnected();
+        if (mqttConnected || connRes.errorCode === 'AUTH_FAILED') {
+          break;
+        }
+        if (attempt < 3) {
+          deviceConnectionService.logDiagnostic(
+            'CONN',
+            `[PROVISION FLOW] MQTT connect attempt ${attempt}/3 deferred while home Wi-Fi settles — retrying in 1.5s`
+          );
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
       if (mqttConnected) {
         params.onProgress?.({
           stage: 'verifying_esp',
@@ -550,12 +622,21 @@ export async function autoReconnectToHomeWifiAfterProvision(
           messageAr: translate('common:wifiReconnect.verifyingSmartnestMsg'),
         });
         await deviceRepository.publishStatusCheck();
-        // Wait up to 3.5s for ESP32 heartbeat after rebooting into STA mode
+        let lastStatusProbeMs = Date.now();
+        // Wait up to verifyEspTimeoutMs (12s) for ESP32 heartbeat after rebooting into STA mode
         const verifyStart = Date.now();
-        while (Date.now() - verifyStart < 3500) {
+        while (Date.now() - verifyStart < verifyEspTimeoutMs) {
           if (deviceRepository.isEspOnline()) {
             espVerifiedOnline = true;
+            deviceConnectionService.logDiagnostic(
+              'CONN',
+              `[PROVISION FLOW] ESP32 confirmed online on Smartnest after ${Date.now() - startMs}ms`
+            );
             break;
+          }
+          if (Date.now() - lastStatusProbeMs >= 4000) {
+            lastStatusProbeMs = Date.now();
+            await deviceRepository.publishStatusCheck().catch(() => {});
           }
           await new Promise((r) => setTimeout(r, 250));
         }

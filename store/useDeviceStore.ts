@@ -1,4 +1,4 @@
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import {
@@ -8,8 +8,13 @@ import {
 } from '../constants/defaults';
 import {
   getPrimarySmartnestDeviceId,
+  hasConfiguredSmartnestOutlets,
   isElectroNovaStripSerial,
   normalizeSmartnestOutletMap,
+  resolveDynamicSmartnestOutletMap,
+  resolveSmartnestCredentialsWithDefaults,
+  SMARTNEST_APP_DEFAULT_CLIENT_ID,
+  SMARTNEST_DEFAULT_ENDPOINT,
   SMARTNEST_DEFAULT_OUTLET_IDS,
   smartnestOutletMapToArray,
 } from '../constants/smartnest';
@@ -38,6 +43,9 @@ import {
 } from '../services/dailyEnergyService';
 import {
   deviceConnectionService,
+  formatMqttConnectAttemptSummary,
+  HARDWARE_HEARTBEAT_CHECK_INTERVAL_MS,
+  HARDWARE_HEARTBEAT_TIMEOUT_MS,
   isSmartnestPowerStateTopic,
 } from '../services/deviceConnectionService';
 import { deviceRepository } from '../services/deviceRepository';
@@ -45,6 +53,7 @@ import {
   getDeviceService,
   setDeviceTransport,
 } from '../services/serviceRegistry';
+import type { SmartnestCapturePersistResult } from '../services/smartnestService';
 import {
   flushPersistentStorage,
   persistentStorage,
@@ -85,6 +94,11 @@ import {
 import { useActivityStore } from './useActivityStore';
 import { usePreferencesStore } from './usePreferencesStore';
 
+export {
+  HARDWARE_HEARTBEAT_CHECK_INTERVAL_MS,
+  HARDWARE_HEARTBEAT_TIMEOUT_MS,
+};
+
 export interface ToastNotice {
   id: string;
   tone: 'success' | 'error' | 'warning' | 'info';
@@ -111,6 +125,8 @@ interface DeviceState {
   autoFallbackEnabled: boolean;
   /** True when Demo Mode was activated automatically because hardware was unreachable */
   autoFallbackActive: boolean;
+  /** True when Developer Mode is explicitly enabled (synced with usePreferencesStore) */
+  developerModeEnabled: boolean;
   /** True while the initial startup hardware connection probe is in flight */
   isProbingHardware: boolean;
   connectionLifecycle: ConnectionLifecycleState;
@@ -122,6 +138,10 @@ interface DeviceState {
   connectionMode: HardwareProtocol | 'demo';
   mqttConnected: boolean;
   espOnline: boolean;
+  /** True only while live ESP32 hardware is confirmed online and sending messages within the 8s heartbeat window */
+  isHardwareOnline: boolean;
+  /** Epoch ms timestamp of the latest inbound MQTT payload (`report/status`, `report/powerState`, or `report/online="true"`) */
+  lastSeenTimestamp: number | null;
   lastEspHeartbeatMs: number | null;
   hardwareOfflineReason: string | null;
   telemetry: HardwareTelemetrySnapshot;
@@ -133,6 +153,7 @@ interface DeviceState {
   thermalCooldownSec: number;
   currentAmps: number | null;
   powerWatts: number | null;
+  totalCurrentAmps: number | null;
   totalAmps: number;
   totalWatts: number;
   totalKwh: number;
@@ -140,7 +161,7 @@ interface DeviceState {
   totalOverload: boolean;
   temperature: number | null;
   temperatureC: number | null;
-  voltage: number;
+  voltage: number | null;
   overcurrentCut: boolean;
   safetyAlert: HardwareSafetyAlert;
   lastPresentedError: PresentedError | null;
@@ -209,9 +230,11 @@ interface DeviceState {
     platformOS?: string;
     reconnectBaseDelayMs?: number;
     allowLocalBridgeProbe?: boolean;
+    applySmartnestHardwareDefaults?: boolean;
   }) => Promise<void>;
   setAutoFallbackEnabled: (enabled: boolean) => void;
   setManualDemoOverride: (locked: boolean) => void;
+  setDeveloperModeEnabled: (enabled: boolean) => void;
   setTransportEnvironment: (env: TransportEnvironment) => Promise<void>;
   connectHardware: (
     config: HardwareConnectionConfig,
@@ -230,6 +253,9 @@ interface DeviceState {
     credentials?: HardwareCredentials,
     rememberCredentials?: boolean
   ) => Promise<CommandResult<{ state: ConnectionLifecycleState }>>;
+  relinkSmartnestAccount: (
+    result: SmartnestCapturePersistResult
+  ) => Promise<CommandResult<{ state: ConnectionLifecycleState }>>;
   getVisibleLiveOutlets: () => Outlet[];
   pairElectronovaCloudDevice: (params: {
     deviceId: string;
@@ -239,6 +265,13 @@ interface DeviceState {
   }) => Promise<CommandResult<{ state: ConnectionLifecycleState }>>;
   clearPairedDevice: () => Promise<void>;
   disconnectHardware: () => void;
+  recordHardwareHeartbeat: (timestampMs?: number) => void;
+  evaluateHardwareHeartbeatTimeout: (options?: {
+    nowMs?: number;
+    isForeground?: boolean;
+  }) => boolean;
+  startHardwareHeartbeatMonitor: () => void;
+  stopHardwareHeartbeatMonitor: () => void;
 
   // Customization Actions (persisted)
   renameOutlet: (outletId: string, name: string) => void;
@@ -311,14 +344,75 @@ const INITIAL_TELEMETRY: HardwareTelemetrySnapshot = {
   totalKwh: 0,
   maxTotalA: MAX_TOTAL_STRIP_AMPS,
   totalOverload: false,
-  voltage: DEFAULT_LINE_VOLTAGE,
+  voltage: null,
   overcurrentCut: false,
   alert: 'OK',
   updatedAt: null,
 };
 
+/**
+ * Resets cached live telemetry readings whenever the strip transitions to
+ * disconnected/offline so stale readings (`40.1°C`, `0.0A`, previous voltage)
+ * from prior sessions never leak onto an offline dashboard.
+ */
+function buildOfflineTelemetryResetPatch(
+  state: Pick<DeviceState, 'telemetry' | 'ports'>
+): Pick<
+  DeviceState,
+  | 'sensorsReady'
+  | 'temperature'
+  | 'temperatureC'
+  | 'totalCurrentAmps'
+  | 'currentAmps'
+  | 'powerWatts'
+  | 'totalAmps'
+  | 'totalWatts'
+  | 'voltage'
+  | 'ports'
+  | 'telemetry'
+> {
+  const clearedPorts = state.ports.map((p) => ({
+    ...p,
+    a: null,
+    w: null,
+    currentAmps: null,
+    powerWatts: null,
+  })) as [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry];
+
+  return {
+    sensorsReady: false,
+    temperature: null,
+    temperatureC: null,
+    totalCurrentAmps: null,
+    currentAmps: null,
+    powerWatts: null,
+    totalAmps: 0,
+    totalWatts: 0,
+    voltage: null,
+    ports: clearedPorts,
+    telemetry: {
+      ...state.telemetry,
+      online: false,
+      sensorsReady: false,
+      temp: null,
+      tempExt: null,
+      tempEsp: null,
+      amps: null,
+      watts: null,
+      totalA: 0,
+      totalW: 0,
+      voltage: null,
+      ports: clearedPorts,
+      updatedAt: null,
+    },
+  };
+}
+
 let silentSyncInFlight = false;
 let thermalCooldownInterval: ReturnType<typeof setInterval> | null = null;
+let hardwareHeartbeatMonitorTimer: ReturnType<typeof setInterval> | null = null;
+let lastHeartbeatRecoveryPollAtMs = 0;
+const HEARTBEAT_RECOVERY_POLL_COOLDOWN_MS = 6_000;
 
 export function formatOvercurrentTripWarning(
   maxAmps: number,
@@ -333,11 +427,12 @@ export function formatOvercurrentTripWarning(
   );
 }
 
-export const TOTAL_OVERLOAD_16A_WARNING_AR = translate(
+export const TOTAL_OVERLOAD_14A_WARNING_AR = translate(
   'dashboard:totalCurrent.overloadBannerMsg',
-  { maxAmps: '16' },
+  { maxAmps: '14' },
   'ar'
 );
+export const TOTAL_OVERLOAD_16A_WARNING_AR = TOTAL_OVERLOAD_14A_WARNING_AR;
 
 export function formatTotalOverloadWarning(
   maxTotalAmps: number = MAX_TOTAL_STRIP_AMPS,
@@ -457,6 +552,7 @@ function applyOptimisticPortCurrentOverrides(
 ): Pick<
   DeviceState,
   | 'ports'
+  | 'totalCurrentAmps'
   | 'totalAmps'
   | 'totalWatts'
   | 'totalKwh'
@@ -490,6 +586,7 @@ function applyOptimisticPortCurrentOverrides(
 
   return {
     ports: nextPorts,
+    totalCurrentAmps: curr.sensorsReady ? recomputed.totalA : null,
     totalAmps: recomputed.totalA,
     totalWatts: recomputed.totalW,
     totalKwh: recomputed.totalKwh,
@@ -599,18 +696,23 @@ export const useDeviceStore = create<DeviceState>()(
 
         const dedupeKey = `${input.code ?? ''}:${presented.userMessage}`;
         const nowMs = Date.now();
+        const isAuthRejectionCode =
+          input.code === 'AUTH_FAILED' ||
+          input.code === 4 ||
+          input.code === 5;
         const dedupeWindowMs =
+          isAuthRejectionCode ||
           input.code === 'ESP32_OFFLINE' ||
           input.code === 'OFFLINE' ||
           input.code === 'MQTT_DISCONNECTED'
             ? 8000
             : 2500;
-        const isDuplicateActiveToast =
-          get().notice !== null &&
+        const isDuplicateToast =
           lastPresentedErrorToastKey === dedupeKey &&
-          nowMs - lastPresentedErrorToastAtMs < dedupeWindowMs;
+          nowMs - lastPresentedErrorToastAtMs < dedupeWindowMs &&
+          (isAuthRejectionCode || get().notice !== null);
         set({ lastPresentedError: presented });
-        if (!isDuplicateActiveToast) {
+        if (!isDuplicateToast) {
           lastPresentedErrorToastKey = dedupeKey;
           lastPresentedErrorToastAtMs = nowMs;
           pushNotice(
@@ -771,6 +873,11 @@ export const useDeviceStore = create<DeviceState>()(
           set({
             mqttConnected,
             espOnline,
+            isHardwareOnline: mqttConnected && espOnline,
+            lastSeenTimestamp:
+              mqttConnected && espOnline
+                ? (lastHeartbeatMs ?? Date.now())
+                : curr.lastSeenTimestamp,
             lastEspHeartbeatMs: lastHeartbeatMs,
             hardwareOfflineReason: hwOfflineReason,
           });
@@ -778,6 +885,31 @@ export const useDeviceStore = create<DeviceState>()(
         }
 
         const recoveredOnline = mqttConnected && espOnline;
+        const liveLifecycle = deviceConnectionService.getLifecycleState();
+        const isTransientSocketReconnect =
+          !recoveredOnline &&
+          !mqttConnected &&
+          !deviceConnectionService.isManualDisconnect() &&
+          !deviceConnectionService.isAuthRejected() &&
+          !hwOfflineReason &&
+          (liveLifecycle === 'reconnecting' ||
+            liveLifecycle === 'connecting' ||
+            (liveLifecycle === 'disconnected' &&
+              Boolean(
+                deviceRepository.getActiveConnectionConfig()?.autoReconnect
+              ))) &&
+          curr.lastSeenTimestamp !== null &&
+          Date.now() - curr.lastSeenTimestamp <= HARDWARE_HEARTBEAT_TIMEOUT_MS;
+
+        if (isTransientSocketReconnect) {
+          set({
+            mqttConnected: false,
+            connectionLifecycle: liveLifecycle,
+            lastEspHeartbeatMs: lastHeartbeatMs,
+          });
+          return;
+        }
+
         const nextConnectivity: ConnectivityState = recoveredOnline
           ? 'online'
           : curr.connectionLifecycle === 'connecting' ||
@@ -801,6 +933,10 @@ export const useDeviceStore = create<DeviceState>()(
           return {
             mqttConnected,
             espOnline,
+            isHardwareOnline: recoveredOnline,
+            lastSeenTimestamp: recoveredOnline
+              ? (lastHeartbeatMs ?? Date.now())
+              : state.lastSeenTimestamp,
             lastEspHeartbeatMs: lastHeartbeatMs,
             hardwareOfflineReason: hwOfflineReason,
             connectivity: nextConnectivity,
@@ -814,16 +950,38 @@ export const useDeviceStore = create<DeviceState>()(
               ? null
               : state.lastPresentedError,
             notice: isStaleOfflineNotice ? null : state.notice,
-            telemetry: {
-              ...state.telemetry,
-              online: espOnline,
-            },
+            ...(recoveredOnline
+              ? {
+                  telemetry: {
+                    ...state.telemetry,
+                    online: true,
+                  },
+                }
+              : buildOfflineTelemetryResetPatch(state)),
             deviceInfo: {
               ...state.deviceInfo,
               signalStrength: recoveredOnline ? 'Excellent' : 'Offline',
             },
           };
         });
+        const prevOnline = curr.isHardwareOnline;
+        if (recoveredOnline) {
+          get().startHardwareHeartbeatMonitor();
+        }
+        if (prevOnline !== recoveredOnline) {
+          useActivityStore.getState().recordEvent({
+            source: 'hardware',
+            type: 'connection_changed',
+            outcome: recoveredOnline ? 'success' : 'failure',
+            title: recoveredOnline
+              ? translate('dashboard:activity.events.hwConnectedTitle')
+              : translate('dashboard:activity.events.hwDisconnectedTitle'),
+            description: recoveredOnline
+              ? translate('dashboard:activity.events.hwConnectedDesc')
+              : hwOfflineReason ??
+                translate('dashboard:activity.events.hwDisconnectedDesc'),
+          });
+        }
       });
 
       // Subscribe to unsolicited physical button & telemetry updates from DeviceRepository
@@ -984,8 +1142,15 @@ export const useDeviceStore = create<DeviceState>()(
             newlyTrippedPortAmps = effectiveAmps;
           }
 
+          const resolvedPortOn = isTripped
+            ? false
+            : typeof incomingPort?.on === 'boolean'
+              ? incomingPort.on
+              : prevPort.on;
+
           return {
             i: portIdx,
+            on: resolvedPortOn,
             a: effectiveAmps,
             w: effectiveWatts,
             kwh: dailyKwh,
@@ -1001,6 +1166,25 @@ export const useDeviceStore = create<DeviceState>()(
           };
         }) as [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry];
 
+        // Extract authoritative per-outlet boolean `on` directly from incoming `report/status`
+        // `ports[0..3]` alongside `event.outletStates` so `isOn` stays 100% locked in step
+        // with per-port `currentAmps` / `powerWatts` without waiting for `report/powerState`.
+        const resolvedOutletStatesFromEvent: Partial<Record<string, boolean>> = {
+          ...event.outletStates,
+        };
+        if (Array.isArray(event.ports)) {
+          event.ports.forEach((p, pIdx) => {
+            const portIdx = p.i ?? pIdx;
+            if (portIdx < 0 || portIdx > 3) return;
+            const outletIdKey = `outlet-${portIdx + 1}`;
+            if (p.tripped === true) {
+              resolvedOutletStatesFromEvent[outletIdKey] = false;
+            } else if (typeof p.on === 'boolean') {
+              resolvedOutletStatesFromEvent[outletIdKey] = p.on;
+            }
+          });
+        }
+
         const computedTotals = computeStripTotals(nextPorts, {
           reportedTotalA: event.totalA,
           reportedTotalW: event.totalW,
@@ -1010,9 +1194,12 @@ export const useDeviceStore = create<DeviceState>()(
           lastTrip: event.lastTrip,
           voltage: nextVoltage,
         });
+        const normalizedEventTrip = (event.lastTrip ?? '').trim().toUpperCase();
         const explicitOverloadCleared =
           event.totalOverload === false &&
-          (event.lastTrip ?? '').trim().toUpperCase() !== 'OVERLOAD_16A' &&
+          normalizedEventTrip !== 'OVERLOAD_16A' &&
+          normalizedEventTrip !== 'OVERLOAD_14A' &&
+          normalizedEventTrip !== 'OVERLOAD_15A' &&
           computedTotals.totalA <= computedTotals.maxTotalA;
         const isTotalOverloadNow = computedTotals.totalOverload
           ? true
@@ -1025,7 +1212,7 @@ export const useDeviceStore = create<DeviceState>()(
         );
 
         const hasAuthoritativeOutletReport =
-          Object.keys(event.outletStates).length > 0 ||
+          Object.keys(resolvedOutletStatesFromEvent).length > 0 ||
           isOverTempNow ||
           isTotalOverloadNow ||
           newlyTrippedPortIndex !== null;
@@ -1036,10 +1223,22 @@ export const useDeviceStore = create<DeviceState>()(
               if (ch >= 0 && ch <= 3 && nextPorts[ch as 0 | 1 | 2 | 3].tripped) {
                 return false;
               }
+              const incomingVal = resolvedOutletStatesFromEvent[id];
+              const currOutlet = curr.outlets.find((item) => item.id === id);
+              // Immediately release pending lock when authoritative report/status confirms the target state
+              if (
+                incomingHasStructuredPorts &&
+                incomingVal !== undefined &&
+                currOutlet &&
+                incomingVal === currOutlet.isOn
+              ) {
+                clearOptimisticOutletGuard(id);
+                return false;
+              }
               if (event.origin === 'telemetry_sync') {
                 return true;
               }
-              return event.outletStates[id] === undefined;
+              return incomingVal === undefined;
             })
           : curr.pendingOutletIds;
 
@@ -1063,7 +1262,7 @@ export const useDeviceStore = create<DeviceState>()(
             };
           }
 
-          // 16A Master Strip Overload (`v3.2.0-esp32` totalOverload / OVERLOAD_16A): ALL 4 sockets turned OFF immediately
+          // 14A Master Strip Overload (`v3.2.0-esp32` totalOverload / OVERLOAD_16A): ALL 4 sockets turned OFF immediately
           if (isTotalOverloadNow) {
             clearOptimisticOutletGuard(o.id);
             if (o.isOn) {
@@ -1096,7 +1295,26 @@ export const useDeviceStore = create<DeviceState>()(
             };
           }
 
-          const incoming = event.outletStates[o.id];
+          const incoming = resolvedOutletStatesFromEvent[o.id];
+          // If authoritative report/status (`ports[0..3]`) confirms the outlet's current state,
+          // settle pending status immediately with zero lag.
+          const confirmedByStructuredReport =
+            incomingHasStructuredPorts &&
+            incoming !== undefined &&
+            incoming === o.isOn;
+          if (confirmedByStructuredReport) {
+            clearOptimisticOutletGuard(o.id);
+            if (o.commandStatus === 'pending' || o.lastError !== null) {
+              return {
+                ...o,
+                isOn: incoming,
+                commandStatus: 'idle' as CommandStatus,
+                lastError: null,
+              };
+            }
+            return o;
+          }
+
           // Guard optimistic toggles during the 2500ms in-flight window so stale periodic telemetry never reverts an optimistic flip
           // A fresh optimistic `RELAY:i` guard also shields the exact slot from stale/retained
           // `<deviceIds[i]>/report/powerState` frames (non-telemetry origins) that disagree with the target.
@@ -1228,10 +1446,14 @@ export const useDeviceStore = create<DeviceState>()(
               ) ||
                 (curr.notice?.message ?? '').toLowerCase().includes('offline'))));
 
+        const nowSeenMs = Date.now();
         set({
           mqttConnected,
           espOnline: recoveredOnline ? true : espOnline,
-          lastEspHeartbeatMs: deviceRepository.getLastEspHeartbeatMs(),
+          isHardwareOnline: recoveredOnline ? true : espOnline,
+          lastSeenTimestamp: nowSeenMs,
+          lastEspHeartbeatMs:
+            deviceRepository.getLastEspHeartbeatMs() ?? nowSeenMs,
           hardwareOfflineReason: hwOfflineReason,
           connectivity: recoveredOnline ? 'online' : curr.connectivity,
           connectionLifecycle: recoveredOnline
@@ -1263,6 +1485,7 @@ export const useDeviceStore = create<DeviceState>()(
           thermalCut: nextThermalCut,
           currentAmps: nextTelemetry.amps,
           powerWatts: nextTelemetry.watts,
+          totalCurrentAmps: nextSensorsReady ? computedTotals.totalA : null,
           totalAmps: computedTotals.totalA,
           totalWatts: computedTotals.totalW,
           totalKwh: computedTotals.totalKwh,
@@ -1306,7 +1529,7 @@ export const useDeviceStore = create<DeviceState>()(
             });
             useActivityStore.getState().recordEvent({
               source: 'hardware',
-              type: 'command_failed',
+              type: 'protection_trip',
               outcome: 'failure',
               title: thermalTitle,
               description: thermalMsg,
@@ -1322,7 +1545,7 @@ export const useDeviceStore = create<DeviceState>()(
             overloadTitle &&
             !overloadTitle.includes('totalCurrent.overloadBannerTitle')
               ? overloadTitle
-              : 'Master Strip Trip — Total Current > 16A';
+              : 'Master Strip Trip — Total Current > 14A';
           pushPresentedError({
             subsystem: 'Protection',
             userTitle: safeTitle,
@@ -1336,7 +1559,7 @@ export const useDeviceStore = create<DeviceState>()(
           });
           useActivityStore.getState().recordEvent({
             source: 'hardware',
-            type: 'command_failed',
+            type: 'protection_trip',
             outcome: 'failure',
             title: safeTitle,
             description: totalOverloadMsg,
@@ -1362,7 +1585,7 @@ export const useDeviceStore = create<DeviceState>()(
           });
           useActivityStore.getState().recordEvent({
             source: 'hardware',
-            type: 'command_failed',
+            type: 'protection_trip',
             outcome: 'failure',
             title: tripTitle,
             description: tripMsg,
@@ -1446,6 +1669,13 @@ export const useDeviceStore = create<DeviceState>()(
               connectionDetail: null,
               mqttConnected,
               espOnline,
+              isHardwareOnline: mqttConnected && espOnline,
+              lastSeenTimestamp:
+                mqttConnected && espOnline
+                  ? (deviceRepository.getLastEspHeartbeatMs() ??
+                    state.lastSeenTimestamp ??
+                    Date.now())
+                  : state.lastSeenTimestamp,
               hasStructuredPortsTelemetry:
                 deviceConnectionService.hasReceivedStructuredPortsTelemetry(),
               lastEspHeartbeatMs: deviceRepository.getLastEspHeartbeatMs(),
@@ -1486,6 +1716,7 @@ export const useDeviceStore = create<DeviceState>()(
           if (wasNotConnected) {
             void get().syncDevice({ silent: true });
           }
+          get().startHardwareHeartbeatMonitor();
           return;
         }
 
@@ -1499,45 +1730,97 @@ export const useDeviceStore = create<DeviceState>()(
 
         const mqttConnected = deviceRepository.isMqttConnected();
         const espOnline = deviceRepository.isEspOnline();
+        const isManualOrAuthStopped =
+          deviceConnectionService.isManualDisconnect() ||
+          deviceConnectionService.isAuthRejected();
+        const hasFreshHeartbeat =
+          curr.lastSeenTimestamp !== null &&
+          Date.now() - curr.lastSeenTimestamp <= HARDWARE_HEARTBEAT_TIMEOUT_MS;
+        const isTransientSocketReconnect =
+          !mqttConnected &&
+          !isManualOrAuthStopped &&
+          !deviceRepository.getHardwareOfflineReason() &&
+          hasFreshHeartbeat &&
+          (lifecycle === 'reconnecting' ||
+            lifecycle === 'connecting' ||
+            (lifecycle === 'disconnected' &&
+              Boolean(
+                deviceRepository.getActiveConnectionConfig()?.autoReconnect
+              )));
+
         const nextConnectivity: ConnectivityState =
           lifecycle === 'connected' && mqttConnected && espOnline
             ? 'online'
-            : lifecycle === 'connecting' ||
-                lifecycle === 'reconnecting' ||
-                (lifecycle === 'connected' && !espOnline)
-              ? 'syncing'
-              : 'offline';
+            : isTransientSocketReconnect
+              ? curr.connectivity === 'online'
+                ? 'online'
+                : 'syncing'
+              : lifecycle === 'connecting' ||
+                  lifecycle === 'reconnecting' ||
+                  (lifecycle === 'connected' && !espOnline)
+                ? 'syncing'
+                : 'offline';
 
         const prevConnectivity = curr.connectivity;
         const hwOfflineReason =
           lifecycle === 'connected' && espOnline
             ? null
-            : deviceRepository.getHardwareOfflineReason() ?? detail ?? null;
+            : isTransientSocketReconnect
+              ? null
+              : deviceRepository.getHardwareOfflineReason() ?? detail ?? null;
+        const resolvedConnectivity: ConnectivityState =
+          !isTransientSocketReconnect &&
+          (lifecycle === 'disconnected' ||
+            lifecycle === 'error' ||
+            lifecycle === 'unconfigured')
+            ? 'offline'
+            : nextConnectivity;
+        const shouldResetOfflineTelemetry =
+          !isTransientSocketReconnect &&
+          (resolvedConnectivity === 'offline' ||
+            lifecycle === 'disconnected' ||
+            lifecycle === 'error' ||
+            lifecycle === 'unconfigured');
+        const nextHardwareOnline =
+          lifecycle === 'connected' && mqttConnected && espOnline
+            ? true
+            : isTransientSocketReconnect
+              ? curr.isHardwareOnline
+              : false;
         set((state) => ({
           connectionLifecycle: lifecycle,
           connectionDetail:
-            lifecycle === 'connected' && espOnline
+            (lifecycle === 'connected' && espOnline) ||
+            isTransientSocketReconnect
               ? null
               : detail ?? hwOfflineReason ?? null,
           hardwareOfflineReason:
-            lifecycle === 'connected' && espOnline ? null : hwOfflineReason,
+            (lifecycle === 'connected' && espOnline) ||
+            isTransientSocketReconnect
+              ? null
+              : hwOfflineReason,
           lastPresentedError:
             lifecycle === 'connected' && espOnline
               ? null
               : state.lastPresentedError,
           mqttConnected,
-          espOnline,
+          espOnline: isTransientSocketReconnect ? state.espOnline : espOnline,
+          isHardwareOnline: nextHardwareOnline,
+          lastSeenTimestamp: shouldResetOfflineTelemetry
+            ? null
+            : state.lastSeenTimestamp,
           lastEspHeartbeatMs: deviceRepository.getLastEspHeartbeatMs(),
-          connectivity:
-            lifecycle === 'disconnected' ||
-            lifecycle === 'error' ||
-            lifecycle === 'unconfigured'
-              ? 'offline'
-              : nextConnectivity,
+          connectivity: resolvedConnectivity,
+          ...(shouldResetOfflineTelemetry
+            ? buildOfflineTelemetryResetPatch(state)
+            : {}),
           deviceInfo: {
             ...state.deviceInfo,
             signalStrength:
-              lifecycle === 'connected' && espOnline ? 'Excellent' : 'Offline',
+              (lifecycle === 'connected' && espOnline) ||
+              (isTransientSocketReconnect && state.isHardwareOnline)
+                ? 'Excellent'
+                : 'Offline',
           },
         }));
 
@@ -1574,6 +1857,9 @@ export const useDeviceStore = create<DeviceState>()(
         manualDemoOverride: false,
         autoFallbackEnabled: false,
         autoFallbackActive: false,
+        developerModeEnabled: Boolean(
+          usePreferencesStore.getState().developerMode
+        ),
         isProbingHardware: false,
         connectionLifecycle: 'connecting',
         connectionDetail: null,
@@ -1582,6 +1868,8 @@ export const useDeviceStore = create<DeviceState>()(
         connectionMode: 'smartnest',
         mqttConnected: false,
         espOnline: false,
+        isHardwareOnline: false,
+        lastSeenTimestamp: null,
         lastEspHeartbeatMs: null,
         hardwareOfflineReason: null,
         telemetry: {
@@ -1596,6 +1884,7 @@ export const useDeviceStore = create<DeviceState>()(
         thermalCooldownSec: 0,
         currentAmps: null,
         powerWatts: null,
+        totalCurrentAmps: null,
         totalAmps: 0,
         totalWatts: 0,
         totalKwh: 0,
@@ -1603,7 +1892,7 @@ export const useDeviceStore = create<DeviceState>()(
         totalOverload: false,
         temperature: null,
         temperatureC: null,
-        voltage: DEFAULT_LINE_VOLTAGE,
+        voltage: null,
         overcurrentCut: false,
         safetyAlert: 'OK',
         lastPresentedError: null,
@@ -1640,6 +1929,17 @@ export const useDeviceStore = create<DeviceState>()(
 
         setAutoFallbackEnabled: (autoFallbackEnabled) =>
           set({ autoFallbackEnabled }),
+
+        setDeveloperModeEnabled: (enabled) => {
+          const nextEnabled = Boolean(enabled);
+          set({ developerModeEnabled: nextEnabled });
+          if (usePreferencesStore.getState().developerMode !== nextEnabled) {
+            usePreferencesStore.getState().setDeveloperMode(nextEnabled);
+          }
+          if (!nextEnabled) {
+            void get().exitDeveloperSimulationMode();
+          }
+        },
 
         setManualDemoOverride: (locked) => {
           if (locked) {
@@ -1754,8 +2054,53 @@ export const useDeviceStore = create<DeviceState>()(
 
           bootProbeInFlight = true;
           try {
-            const storedConfig = await credentialStorage.getConnectionConfig();
-            const creds = await credentialStorage.getCredentials();
+            let storedConfig = await credentialStorage.getConnectionConfig();
+            let creds = await credentialStorage.getCredentials();
+
+            if (storedConfig.protocol === 'smartnest') {
+              const allowInitialDefaults =
+                Boolean(options?.applySmartnestHardwareDefaults) &&
+                !credentialStorage.wasCredentialsExplicitlyCleared();
+              if (allowInitialDefaults) {
+                creds = resolveSmartnestCredentialsWithDefaults(creds, {
+                  allowFallbackDefaults: true,
+                });
+              }
+              if (
+                !hasConfiguredSmartnestOutlets(
+                  storedConfig.smartnestOutletDeviceIds
+                )
+              ) {
+                const dynamicSlots = resolveDynamicSmartnestOutletMap({
+                  persistedStorage: storedConfig.smartnestOutletDeviceIds,
+                  runtimeState: get().smartnestOutletDeviceIds,
+                  allowInitialDefaultFallback: allowInitialDefaults,
+                });
+                const resolvedPrimary =
+                  getPrimarySmartnestDeviceId(dynamicSlots) ?? '';
+                if (resolvedPrimary) {
+                  storedConfig = {
+                    ...storedConfig,
+                    deviceId: resolvedPrimary,
+                    topicPrefix: `smartpower/${resolvedPrimary || 'sp-strip-s4-01'}`,
+                    endpointUrl:
+                      storedConfig.endpointUrl.trim() ||
+                      SMARTNEST_DEFAULT_ENDPOINT,
+                    smartnestOutletDeviceIds: dynamicSlots,
+                  };
+                  set((state) => ({
+                    pairedDeviceId: resolvedPrimary || state.pairedDeviceId,
+                    smartnestOutletDeviceIds: dynamicSlots,
+                    connectionMode: 'smartnest',
+                    deviceInfo: {
+                      ...state.deviceInfo,
+                      id: resolvedPrimary || state.deviceInfo.id,
+                    },
+                  }));
+                }
+              }
+            }
+
             const bootConfig = resolveBootHardwareConfig(
               storedConfig,
               options?.platformOS ?? Platform.OS,
@@ -1805,6 +2150,7 @@ export const useDeviceStore = create<DeviceState>()(
               } else {
                 setDeviceTransport('hardware');
                 set((state) => ({
+                  ...buildOfflineTelemetryResetPatch(state),
                   isDemoMode: false,
                   transportEnvironment: 'hardware',
                   autoFallbackActive: false,
@@ -1895,6 +2241,7 @@ export const useDeviceStore = create<DeviceState>()(
               }));
             } else {
               set((state) => ({
+                ...buildOfflineTelemetryResetPatch(state),
                 isDemoMode: false,
                 transportEnvironment: 'hardware',
                 autoFallbackActive: false,
@@ -1941,6 +2288,7 @@ export const useDeviceStore = create<DeviceState>()(
               }));
             } else {
               set((state) => ({
+                ...buildOfflineTelemetryResetPatch(state),
                 isProbingHardware: false,
                 connectivity: 'offline',
                 connectionLifecycle: 'error',
@@ -2030,6 +2378,7 @@ export const useDeviceStore = create<DeviceState>()(
                 : state.outlets,
             savedHardwareOutletsBackup: null,
             hasLiveHardwareTruth: Object.keys(liveRepoStates).length > 0,
+            ...(hasEndpoint ? {} : buildOfflineTelemetryResetPatch(state)),
             connectivity: hasEndpoint ? 'syncing' : 'offline',
             connectionLifecycle: hasEndpoint ? 'connecting' : 'unconfigured',
             connectionDetail: hasEndpoint
@@ -2164,6 +2513,13 @@ export const useDeviceStore = create<DeviceState>()(
               autoFallbackActive: false,
               mqttConnected,
               espOnline,
+              isHardwareOnline: mqttConnected && espOnline,
+              lastSeenTimestamp:
+                mqttConnected && espOnline
+                  ? (deviceRepository.getLastEspHeartbeatMs() ??
+                    state.lastSeenTimestamp ??
+                    Date.now())
+                  : state.lastSeenTimestamp,
               hasStructuredPortsTelemetry:
                 deviceConnectionService.hasReceivedStructuredPortsTelemetry(),
               lastEspHeartbeatMs: deviceRepository.getLastEspHeartbeatMs(),
@@ -2190,13 +2546,18 @@ export const useDeviceStore = create<DeviceState>()(
             );
             void get().syncDevice({ silent: true });
           } else {
+            const lastAttempt = deviceConnectionService.getLastConnectAttempt();
+            const attemptSummary = formatMqttConnectAttemptSummary(lastAttempt);
             const presented = pushPresentedError({
               subsystem: 'MQTT',
               userTitle: translate('common:notices.hwConnectFailedTitle'),
               userMessage:
                 result.errorMessage ?? translate('common:errors.hwDisconnected'),
-              rawError: result.errorMessage,
-              code: result.errorCode,
+              rawError: attemptSummary
+                ? `${result.errorMessage ?? 'MQTT_CONNECT_FAILED'} | ${attemptSummary}`
+                : result.errorMessage,
+              code: lastAttempt?.returnCode ?? result.errorCode,
+              payload: attemptSummary || undefined,
             });
             set((state) => ({
               mqttConnected: false,
@@ -2224,16 +2585,30 @@ export const useDeviceStore = create<DeviceState>()(
         }) => {
           const cleanId = deviceId.trim();
           const existingConfig = await credentialStorage.getConnectionConfig();
-          const storedCreds = await credentialStorage.getCredentials();
+          const rawStoredCreds = await credentialStorage.getCredentials();
+          const allowFallbackDefaults =
+            !credentialStorage.wasCredentialsExplicitlyCleared();
+          const storedCreds = resolveSmartnestCredentialsWithDefaults(
+            rawStoredCreds,
+            {
+              allowFallbackDefaults,
+            }
+          );
+          const dynamicOutletMap = resolveDynamicSmartnestOutletMap({
+            userInput: smartnestOutletDeviceIds,
+            persistedStorage: existingConfig.smartnestOutletDeviceIds,
+            runtimeState: get().smartnestOutletDeviceIds,
+            allowInitialDefaultFallback: allowFallbackDefaults,
+          });
           const smartnestConfig = buildSmartnestConnectionConfig({
             deviceId: cleanId,
-            smartnestOutletDeviceIds:
-              smartnestOutletDeviceIds ?? existingConfig.smartnestOutletDeviceIds,
+            smartnestOutletDeviceIds: dynamicOutletMap,
             endpointUrlOverride:
               endpointUrl?.trim() ||
               (existingConfig.protocol === 'smartnest'
                 ? existingConfig.endpointUrl.trim()
                 : ''),
+            useDefaultOutletIdsWhenEmpty: allowFallbackDefaults,
           });
           const dynamicPrimary = getPrimarySmartnestDeviceId(
             smartnestConfig.smartnestOutletDeviceIds
@@ -2363,6 +2738,97 @@ export const useDeviceStore = create<DeviceState>()(
           return get().connectHardware(nextConfig, storedCreds, hasStoredSecret);
         },
 
+        relinkSmartnestAccount: async (result) => {
+          // Unconditionally replace all 4 stored outlet Device IDs (including slot 4) with
+          // the live Device IDs freshly fetched from the authenticated Smartnest account,
+          // while ALWAYS preserving the dedicated 5th Smartnest app clientId.
+          const freshOutletMap = normalizeSmartnestOutletMap(
+            result.config.smartnestOutletDeviceIds
+          );
+          const nextPrimary = getPrimarySmartnestDeviceId(freshOutletMap);
+          const dedicatedAppClientId = SMARTNEST_APP_DEFAULT_CLIENT_ID;
+          const cleanUsername = result.username.trim();
+          const cleanApiKey = result.apiKey.trim();
+
+          // Tear down any previous MQTT session / cooldown so reconnect fires immediately
+          deviceRepository.disconnectHardware('smartnest_relink');
+
+          const nextConfig: HardwareConnectionConfig = {
+            ...result.config,
+            protocol: 'smartnest',
+            endpointUrl:
+              result.config.endpointUrl.trim() || SMARTNEST_DEFAULT_ENDPOINT,
+            deviceId: nextPrimary ?? '',
+            topicPrefix: `smartpower/${nextPrimary || 'sp-strip-s4-01'}`,
+            smartnestOutletDeviceIds: freshOutletMap,
+          };
+
+          // Persist refreshed 4 outlet Device IDs FIRST, then persist credentials with dedicated 5th app clientId in SecureStore
+          await credentialStorage.saveConnectionConfig(nextConfig);
+          await credentialStorage.saveCredentials(
+            {
+              username: cleanUsername,
+              passwordOrToken: cleanApiKey,
+              clientId: dedicatedAppClientId,
+            },
+            { rememberOnDevice: true }
+          );
+
+          set((state) => ({
+            pairedDeviceId: nextPrimary,
+            smartnestOutletDeviceIds: freshOutletMap,
+            connectionMode: 'smartnest',
+            mqttConnected: false,
+            espOnline: false,
+            isHardwareOnline: false,
+            outlets: !nextPrimary
+              ? state.outlets.map((o) => ({
+                  ...o,
+                  isOn: false,
+                  commandStatus: 'idle' as CommandStatus,
+                  lastError: null,
+                }))
+              : state.outlets,
+            deviceInfo: {
+              ...state.deviceInfo,
+              id: nextPrimary || DEFAULT_DEVICE_INFO.id,
+              transportMode: 'hardware-smartnest',
+            },
+          }));
+          flushDevicePersistenceIfLive(get());
+
+          if (!nextPrimary) {
+            set((state) => ({
+              connectivity: 'offline',
+              connectionLifecycle: 'unconfigured',
+              connectionDetail: translate(
+                'common:errors.smartnestOutletRequired'
+              ),
+              deviceInfo: {
+                ...state.deviceInfo,
+                id: DEFAULT_DEVICE_INFO.id,
+                signalStrength: 'Offline',
+              },
+            }));
+            return {
+              ok: false,
+              errorCode: 'UNCONFIGURED',
+              errorMessage: translate('common:errors.smartnestOutletRequired'),
+              timestamp: new Date().toISOString(),
+            };
+          }
+
+          return get().connectHardware(
+            nextConfig,
+            {
+              username: cleanUsername,
+              passwordOrToken: cleanApiKey,
+              clientId: dedicatedAppClientId,
+            },
+            true
+          );
+        },
+
         getVisibleLiveOutlets: () => {
           const state = get();
           return getVisibleOutletsForHome({
@@ -2425,11 +2891,15 @@ export const useDeviceStore = create<DeviceState>()(
               connectionDetail: null,
               connectivity: 'online',
               telemetry: { ...INITIAL_TELEMETRY },
+              sensorsReady: false,
               currentAmps: null,
               powerWatts: null,
+              totalCurrentAmps: null,
+              totalAmps: 0,
+              totalWatts: 0,
               temperature: null,
               temperatureC: null,
-              voltage: 220,
+              voltage: null,
               overcurrentCut: false,
               safetyAlert: 'OK',
               deviceInfo: {
@@ -2452,8 +2922,10 @@ export const useDeviceStore = create<DeviceState>()(
             connectionDetail: translate('common:errors.hwUnconfigured'),
             connectivity: 'offline',
             telemetry: { ...INITIAL_TELEMETRY },
+            sensorsReady: false,
             currentAmps: null,
             powerWatts: null,
+            totalCurrentAmps: null,
             totalAmps: 0,
             totalWatts: 0,
             totalKwh: 0,
@@ -2461,7 +2933,7 @@ export const useDeviceStore = create<DeviceState>()(
             totalOverload: false,
             temperature: null,
             temperatureC: null,
-            voltage: 220,
+            voltage: null,
             overcurrentCut: false,
             safetyAlert: 'OK',
             deviceInfo: {
@@ -2473,19 +2945,183 @@ export const useDeviceStore = create<DeviceState>()(
         },
 
         disconnectHardware: () => {
+          get().stopHardwareHeartbeatMonitor();
           deviceRepository.disconnectHardware(
             translate('common:notices.hwDisconnectedTitle')
           );
           set((state) => ({
             connectionLifecycle: 'disconnected',
             connectionDetail: translate('common:status.disconnected'),
+            mqttConnected: false,
+            espOnline: false,
+            isHardwareOnline: false,
+            lastSeenTimestamp: null,
             hasStructuredPortsTelemetry: false,
+            ...(state.transportEnvironment === 'hardware'
+              ? buildOfflineTelemetryResetPatch(state)
+              : {}),
             connectivity:
               state.transportEnvironment === 'hardware'
                 ? 'offline'
                 : state.connectivity,
+            deviceInfo:
+              state.transportEnvironment === 'hardware'
+                ? { ...state.deviceInfo, signalStrength: 'Offline' }
+                : state.deviceInfo,
           }));
           pushNotice('info', translate('common:notices.hwDisconnectedTitle'));
+        },
+
+        recordHardwareHeartbeat: (timestampMs = Date.now()) => {
+          const curr = get();
+          if (curr.isDemoMode || curr.transportEnvironment !== 'hardware') {
+            set({ lastSeenTimestamp: timestampMs });
+            return;
+          }
+          const mqttConnected = deviceRepository.isMqttConnected();
+          set((state) => ({
+            lastSeenTimestamp: timestampMs,
+            lastEspHeartbeatMs: timestampMs,
+            mqttConnected: mqttConnected || state.mqttConnected,
+            espOnline: true,
+            isHardwareOnline: true,
+            connectivity: 'online',
+            connectionLifecycle: 'connected',
+            connectionDetail: null,
+            hardwareOfflineReason: null,
+            telemetry: {
+              ...state.telemetry,
+              online: true,
+            },
+            deviceInfo: {
+              ...state.deviceInfo,
+              signalStrength: 'Excellent',
+            },
+          }));
+        },
+
+        evaluateHardwareHeartbeatTimeout: (options) => {
+          const curr = get();
+          if (curr.isDemoMode || curr.transportEnvironment !== 'hardware') {
+            return curr.isHardwareOnline;
+          }
+          const isForeground =
+            options?.isForeground !== undefined
+              ? options.isForeground
+              : !AppState.currentState || AppState.currentState === 'active';
+          if (!isForeground) {
+            return curr.isHardwareOnline;
+          }
+
+          const nowMs = options?.nowMs ?? Date.now();
+          if (
+            curr.lastSeenTimestamp !== null &&
+            nowMs > curr.lastSeenTimestamp + HARDWARE_HEARTBEAT_TIMEOUT_MS
+          ) {
+            const stoppedReason = translate(
+              'dashboard:header.offlineStripStopped'
+            );
+            if (
+              curr.isHardwareOnline ||
+              curr.espOnline ||
+              curr.connectivity === 'online'
+            ) {
+              const wasHardwareOnline = curr.isHardwareOnline;
+              if (deviceRepository.isMqttConnected()) {
+                deviceRepository.markHardwareHeartbeatTimedOut(stoppedReason);
+              }
+              set((state) => ({
+                ...buildOfflineTelemetryResetPatch(state),
+                isHardwareOnline: false,
+                espOnline: false,
+                connectivity: 'offline',
+                hardwareOfflineReason: stoppedReason,
+                connectionDetail: stoppedReason,
+                deviceInfo: {
+                  ...state.deviceInfo,
+                  signalStrength: 'Offline',
+                },
+              }));
+              if (wasHardwareOnline && !deviceRepository.isMqttConnected()) {
+                useActivityStore.getState().recordEvent({
+                  source: 'hardware',
+                  type: 'connection_changed',
+                  outcome: 'failure',
+                  title: translate('dashboard:activity.events.hwDisconnectedTitle'),
+                  description: stoppedReason,
+                });
+              }
+            }
+
+            if (
+              deviceRepository.isMqttConnected() &&
+              nowMs - lastHeartbeatRecoveryPollAtMs >=
+                HEARTBEAT_RECOVERY_POLL_COOLDOWN_MS
+            ) {
+              lastHeartbeatRecoveryPollAtMs = nowMs;
+              void deviceRepository
+                .publishStatusCheck({ force: true })
+                .catch(() => {});
+            }
+            return false;
+          }
+
+          return curr.isHardwareOnline;
+        },
+
+        startHardwareHeartbeatMonitor: () => {
+          if (hardwareHeartbeatMonitorTimer !== null) {
+            return;
+          }
+          const timer = setInterval(() => {
+            const st = get();
+            if (st.isDemoMode || st.transportEnvironment !== 'hardware') {
+              st.stopHardwareHeartbeatMonitor();
+              return;
+            }
+            const isForeground =
+              !AppState.currentState || AppState.currentState === 'active';
+            if (!isForeground) {
+              return;
+            }
+            const nowMs = Date.now();
+            st.evaluateHardwareHeartbeatTimeout({ nowMs, isForeground: true });
+
+            // Keep polling STATUS periodically while broker is connected and hardware is offline
+            // so the dashboard self-recovers as soon as Wokwi / ESP32 resumes.
+            const latest = get();
+            if (
+              !latest.isHardwareOnline &&
+              deviceRepository.isMqttConnected() &&
+              latest.pendingOutletIds.length === 0 &&
+              latest.masterCommandStatus !== 'pending' &&
+              nowMs - lastHeartbeatRecoveryPollAtMs >=
+                HEARTBEAT_RECOVERY_POLL_COOLDOWN_MS
+            ) {
+              lastHeartbeatRecoveryPollAtMs = nowMs;
+              void deviceRepository
+                .publishStatusCheck({ force: true })
+                .catch(() => {});
+            }
+          }, HARDWARE_HEARTBEAT_CHECK_INTERVAL_MS);
+
+          // Ensure background heartbeat interval never prevents Node test runners from exiting
+          if (
+            typeof timer === 'object' &&
+            timer !== null &&
+            'unref' in timer &&
+            typeof (timer as { unref?: () => void }).unref === 'function'
+          ) {
+            (timer as { unref: () => void }).unref();
+          }
+          hardwareHeartbeatMonitorTimer = timer;
+        },
+
+        stopHardwareHeartbeatMonitor: () => {
+          if (hardwareHeartbeatMonitorTimer !== null) {
+            clearInterval(hardwareHeartbeatMonitorTimer);
+            hardwareHeartbeatMonitorTimer = null;
+          }
         },
 
         toggleOutlet: async (outletId, explicitTarget) => {
@@ -2520,7 +3156,7 @@ export const useDeviceStore = create<DeviceState>()(
           const source = service.mode === 'mock' ? 'demo' : 'hardware';
           const portIdx = (outlet.channelNumber - 1) as 0 | 1 | 2 | 3;
 
-          // 16A Master Strip Overload Gate (`v3.2.0-esp32` & Demo Mode): block turning ON sockets while `totalOverload` or `totalA > 16.0A` is active
+          // 14A Master Strip Overload Gate (`v3.2.0-esp32` & Demo Mode): block turning ON sockets while `totalOverload` or `totalA > 14.0A` is active
           const liveStripTotals = computeStripTotals(state.ports, {
             reportedTotalA: state.telemetry.totalA > 0 ? state.telemetry.totalA : undefined,
             reportedMaxTotalA: state.maxTotalAmps,
@@ -2538,7 +3174,7 @@ export const useDeviceStore = create<DeviceState>()(
               overloadTitle &&
               !overloadTitle.includes('totalCurrent.overloadBannerTitle')
                 ? overloadTitle
-                : 'Master Strip Trip — Total Current > 16A';
+                : 'Master Strip Trip — Total Current > 14A';
             const overloadPresented = pushPresentedError({
               subsystem: 'Protection',
               userTitle: safeTitle,
@@ -2616,7 +3252,8 @@ export const useDeviceStore = create<DeviceState>()(
               }
             }
 
-            // Check watchdog (probing at 35s, hard timeout at 55s) and allow commands with recent/unconfirmed activity through + probe status
+            // Check strict 8-second foreground heartbeat fail-safe before allowing command dispatch
+            get().evaluateHardwareHeartbeatTimeout();
             const readiness = deviceRepository.evaluateCommandReadiness();
 
             if (!readiness.allowed) {
@@ -2627,7 +3264,7 @@ export const useDeviceStore = create<DeviceState>()(
                 userMessage: offlineText,
                 rawError: !readiness.mqttConnected
                   ? 'MQTT broker transport is not connected'
-                  : 'ESP32 is offline or has not sent a live heartbeat within 55s',
+                  : 'ESP32 is offline or has not sent a live heartbeat within 8s',
                 code: !readiness.mqttConnected
                   ? 'MQTT_DISCONNECTED'
                   : 'ESP32_OFFLINE',
@@ -2635,6 +3272,7 @@ export const useDeviceStore = create<DeviceState>()(
               set((curr) => ({
                 mqttConnected: readiness.mqttConnected,
                 espOnline: readiness.espOnline,
+                isHardwareOnline: false,
                 hardwareOfflineReason: readiness.hardwareOfflineReason,
                 connectivity: 'offline',
                 deviceInfo: {
@@ -3052,12 +3690,12 @@ export const useDeviceStore = create<DeviceState>()(
               overloadTitle &&
               !overloadTitle.includes('totalCurrent.overloadBannerTitle')
                 ? overloadTitle
-                : 'Master Strip Trip — Total Current > 16A';
+                : 'Master Strip Trip — Total Current > 14A';
             const overloadPresented = pushPresentedError({
               subsystem: 'Protection',
               userTitle: safeTitle,
               userMessage: overloadMsg,
-              rawError: `Master turn-on blocked by 16A total strip overload (${masterLiveTotals.totalA}A)`,
+              rawError: `Master turn-on blocked by 14A total strip overload (${masterLiveTotals.totalA}A)`,
               code: 'OVERLOAD_16A',
               lastTrip: 'OVERLOAD_16A',
             });
@@ -3070,6 +3708,7 @@ export const useDeviceStore = create<DeviceState>()(
           }
 
           if (service.mode === 'hardware') {
+            get().evaluateHardwareHeartbeatTimeout();
             const readiness = deviceRepository.evaluateCommandReadiness();
 
             if (!readiness.allowed) {
@@ -3080,7 +3719,7 @@ export const useDeviceStore = create<DeviceState>()(
                 userMessage: offlineText,
                 rawError: !readiness.mqttConnected
                   ? 'MQTT broker transport is not connected'
-                  : 'ESP32 is offline or has not sent a live heartbeat within 55s',
+                  : 'ESP32 is offline or has not sent a live heartbeat within 8s',
                 code: !readiness.mqttConnected
                   ? 'MQTT_DISCONNECTED'
                   : 'ESP32_OFFLINE',
@@ -3088,6 +3727,7 @@ export const useDeviceStore = create<DeviceState>()(
               set((curr) => ({
                 mqttConnected: readiness.mqttConnected,
                 espOnline: readiness.espOnline,
+                isHardwareOnline: false,
                 hardwareOfflineReason: readiness.hardwareOfflineReason,
                 connectivity: 'offline',
                 deviceInfo: {
@@ -3546,13 +4186,25 @@ export const useDeviceStore = create<DeviceState>()(
             };
           }
 
-          pushNotice(
-            'info',
-            translate('common:notices.portUnlockedTitle', {
-              number: portIndex + 1,
-            }),
-            translate('common:notices.portUnlockedMsg')
-          );
+          const unlockTitle = translate('common:notices.portUnlockedTitle', {
+            number: portIndex + 1,
+          });
+          const unlockMsg = translate('common:notices.portUnlockedMsg');
+          useActivityStore.getState().recordEvent({
+            source:
+              get().transportEnvironment === 'hardware' && !get().isDemoMode
+                ? 'hardware'
+                : 'demo',
+            type: 'protection_unlock',
+            outcome: 'success',
+            title: unlockTitle,
+            description: unlockMsg,
+            outletId,
+            channelNumber: portIndex + 1,
+            timestamp,
+          });
+
+          pushNotice('info', unlockTitle, unlockMsg);
 
           return { ok: true, timestamp };
         },
@@ -3578,14 +4230,18 @@ export const useDeviceStore = create<DeviceState>()(
               : anyPortStillTripped
                 ? 'OVERCURRENT'
                 : 'OK';
+            const prevTripUpper = (state.telemetry.lastTrip ?? '').toUpperCase();
             const nextLastTrip =
-              (state.telemetry.lastTrip ?? '').toUpperCase() === 'OVERLOAD_16A'
+              prevTripUpper === 'OVERLOAD_16A' ||
+              prevTripUpper === 'OVERLOAD_15A' ||
+              prevTripUpper === 'OVERLOAD_14A'
                 ? 'NONE'
                 : state.telemetry.lastTrip;
 
             return {
               ports: nextPorts,
               totalOverload: false,
+              totalCurrentAmps: state.sensorsReady ? recomputed.totalA : null,
               totalAmps: recomputed.totalA,
               totalWatts: recomputed.totalW,
               totalKwh: recomputed.totalKwh,
@@ -3638,17 +4294,28 @@ export const useDeviceStore = create<DeviceState>()(
           const unlockedMsg = translate(
             'dashboard:totalCurrent.unlockedNoticeMsg'
           );
-          pushNotice(
-            'success',
+          const resolvedUnlockTitle =
             unlockedTitle &&
-              !unlockedTitle.includes('totalCurrent.unlockedNoticeTitle')
+            !unlockedTitle.includes('totalCurrent.unlockedNoticeTitle')
               ? unlockedTitle
-              : 'Strip Protection Re-enabled (16A)',
+              : 'Strip Protection Re-enabled (14A)';
+          const resolvedUnlockMsg =
             unlockedMsg &&
-              !unlockedMsg.includes('totalCurrent.unlockedNoticeMsg')
+            !unlockedMsg.includes('totalCurrent.unlockedNoticeMsg')
               ? unlockedMsg
-              : 'Master overload lock cleared — you can safely turn sockets back ON.'
-          );
+              : 'Master overload lock cleared — you can safely turn sockets back ON.';
+          useActivityStore.getState().recordEvent({
+            source:
+              curr.transportEnvironment === 'hardware' && !curr.isDemoMode
+                ? 'hardware'
+                : 'demo',
+            type: 'protection_unlock',
+            outcome: 'success',
+            title: resolvedUnlockTitle,
+            description: resolvedUnlockMsg,
+            timestamp,
+          });
+          pushNotice('success', resolvedUnlockTitle, resolvedUnlockMsg);
 
           return { ok: true, timestamp };
         },
@@ -3723,6 +4390,7 @@ export const useDeviceStore = create<DeviceState>()(
               ports: nextPorts,
               currentAmps: totals.totalA,
               powerWatts: totals.totalW,
+              totalCurrentAmps: totals.totalA,
               totalAmps: totals.totalA,
               totalWatts: totals.totalW,
               totalKwh: totals.totalKwh,
@@ -3765,7 +4433,6 @@ export const useDeviceStore = create<DeviceState>()(
           }
 
           const service = getDeviceService();
-          const source = service.mode === 'mock' ? 'demo' : 'hardware';
           const simulationSnapshot = { ...state.simulation };
 
           if (isSilent) {
@@ -3845,19 +4512,8 @@ export const useDeviceStore = create<DeviceState>()(
                 }),
               }));
               flushDevicePersistenceIfLive(get());
-
-              if (!isSilent) {
-                useActivityStore.getState().recordEvent({
-                  source,
-                  type: 'sync',
-                  outcome: 'success',
-                  title: translate('dashboard:activity.events.syncSuccessTitle'),
-                  description: translate(
-                    'dashboard:activity.events.syncSuccessDesc'
-                  ),
-                  timestamp: result.timestamp,
-                });
-              }
+              // Routine STATUS / heartbeat sync polls are intentionally NOT recorded
+              // into the user-facing activity timeline so meaningful events stay visible.
               return result;
             }
 
@@ -3876,20 +4532,29 @@ export const useDeviceStore = create<DeviceState>()(
             }));
 
             if (!isSilent) {
-              useActivityStore.getState().recordEvent({
-                source,
-                type: 'command_failed',
-                outcome: 'failure',
-                title: translate('dashboard:activity.events.syncFailedTitle'),
-                description: errorMsg,
-                timestamp: result.timestamp,
-              });
+              const lastAttempt =
+                service.mode === 'hardware'
+                  ? deviceConnectionService.getLastConnectAttempt()
+                  : null;
+              const attemptSummary =
+                formatMqttConnectAttemptSummary(lastAttempt);
 
-              pushNotice(
-                'error',
-                translate('common:notices.syncFailedTitle'),
-                errorMsg
-              );
+              if (service.mode === 'hardware' && attemptSummary) {
+                pushPresentedError({
+                  subsystem: 'MQTT',
+                  userTitle: translate('common:notices.syncFailedTitle'),
+                  userMessage: errorMsg,
+                  rawError: `${errorMsg} | ${attemptSummary}`,
+                  code: lastAttempt?.returnCode ?? result.errorCode,
+                  payload: attemptSummary,
+                });
+              } else {
+                pushNotice(
+                  'error',
+                  translate('common:notices.syncFailedTitle'),
+                  errorMsg
+                );
+              }
             }
             return result;
           } finally {
@@ -3996,6 +4661,7 @@ export const useDeviceStore = create<DeviceState>()(
         setOfflineMode: (offline) => {
           set((state) => ({
             connectivity: offline ? 'offline' : 'online',
+            ...(offline ? buildOfflineTelemetryResetPatch(state) : {}),
             deviceInfo: {
               ...state.deviceInfo,
               signalStrength: offline ? 'Offline' : 'Excellent',
@@ -4067,6 +4733,8 @@ export const useDeviceStore = create<DeviceState>()(
             connectionMode: 'demo',
             mqttConnected: false,
             espOnline: false,
+            isHardwareOnline: false,
+            lastSeenTimestamp: null,
             lastEspHeartbeatMs: null,
             telemetry: { ...INITIAL_TELEMETRY, ports: freshPorts },
             ports: freshPorts,
@@ -4077,6 +4745,7 @@ export const useDeviceStore = create<DeviceState>()(
             thermalCooldownSec: 0,
             currentAmps: null,
             powerWatts: null,
+            totalCurrentAmps: null,
             totalAmps: 0,
             totalWatts: 0,
             totalKwh: 0,
@@ -4084,7 +4753,7 @@ export const useDeviceStore = create<DeviceState>()(
             totalOverload: false,
             temperature: null,
             temperatureC: null,
-            voltage: DEFAULT_LINE_VOLTAGE,
+            voltage: null,
             overcurrentCut: false,
             safetyAlert: 'OK',
             lastPresentedError: null,
@@ -4163,6 +4832,7 @@ export const useDeviceStore = create<DeviceState>()(
           setDeviceTransport('hardware');
 
           set({
+            ...(alreadyConnectedLive ? {} : buildOfflineTelemetryResetPatch(curr)),
             deviceInfo: {
               ...cleanDeviceInfo,
               signalStrength: alreadyConnectedLive ? 'Excellent' : 'Offline',
@@ -4324,16 +4994,26 @@ export const useDeviceStore = create<DeviceState>()(
               options?.disconnectHardware === false
                 ? curr.telemetry
                 : { ...INITIAL_TELEMETRY },
+            sensorsReady:
+              options?.disconnectHardware === false ? curr.sensorsReady : false,
             currentAmps:
               options?.disconnectHardware === false ? curr.currentAmps : null,
             powerWatts:
               options?.disconnectHardware === false ? curr.powerWatts : null,
+            totalCurrentAmps:
+              options?.disconnectHardware === false
+                ? curr.totalCurrentAmps
+                : null,
+            totalAmps:
+              options?.disconnectHardware === false ? curr.totalAmps : 0,
+            totalWatts:
+              options?.disconnectHardware === false ? curr.totalWatts : 0,
             temperature:
               options?.disconnectHardware === false ? curr.temperature : null,
             temperatureC:
               options?.disconnectHardware === false ? curr.temperatureC : null,
             voltage:
-              options?.disconnectHardware === false ? curr.voltage : 220,
+              options?.disconnectHardware === false ? curr.voltage : null,
             overcurrentCut:
               options?.disconnectHardware === false
                 ? curr.overcurrentCut
@@ -4455,11 +5135,26 @@ export const useDeviceStore = create<DeviceState>()(
         pairedDeviceId: state.pairedDeviceId,
         smartnestOutletDeviceIds: state.smartnestOutletDeviceIds,
         connectionMode: state.connectionMode,
-        telemetry: state.telemetry,
-        currentAmps: state.currentAmps,
-        powerWatts: state.powerWatts,
-        temperatureC: state.temperatureC,
-        voltage: state.voltage,
+        // Persist non-volatile port limits & daily kWh only; never persist stale live readings
+        // (`temperatureC`, `voltage`, `totalCurrentAmps`, `amps`, `watts`) across offline boots.
+        telemetry: {
+          ...INITIAL_TELEMETRY,
+          maxTotalA: state.telemetry.maxTotalA,
+          totalKwh: state.telemetry.totalKwh,
+          ports: state.telemetry.ports.map((p) => ({
+            ...p,
+            a: null,
+            w: null,
+            currentAmps: null,
+            powerWatts: null,
+          })) as [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry],
+        },
+        currentAmps: null,
+        powerWatts: null,
+        totalCurrentAmps: null,
+        temperature: null,
+        temperatureC: null,
+        voltage: null,
         overcurrentCut: state.overcurrentCut,
         safetyAlert: state.safetyAlert,
         simulation: {
@@ -4472,21 +5167,53 @@ export const useDeviceStore = create<DeviceState>()(
       },
       merge: (persistedState, currentState) => {
         const rawPersisted = (persistedState ?? {}) as Partial<DeviceState>;
+        const liveRepoStates = deviceRepository.getLastKnownChannelStates();
+        const hasLiveTruth =
+          currentState.hasLiveHardwareTruth ||
+          deviceRepository.hasReceivedLiveHardwareState() ||
+          Object.keys(liveRepoStates).length > 0;
         const clampedPersistedPorts = Array.isArray(rawPersisted.telemetry?.ports)
           ? (rawPersisted.telemetry.ports.map((p) => ({
               ...p,
+              a: hasLiveTruth ? (p?.a ?? null) : null,
+              w: hasLiveTruth ? (p?.w ?? null) : null,
+              currentAmps: hasLiveTruth ? (p?.currentAmps ?? p?.a ?? null) : null,
+              powerWatts: hasLiveTruth ? (p?.powerWatts ?? p?.w ?? null) : null,
               maxA: clampPortLimitAmps(p?.maxA ?? DEFAULT_PORT_LIMIT_AMPS),
             })) as [PortTelemetry, PortTelemetry, PortTelemetry, PortTelemetry])
           : undefined;
         const persisted: Partial<DeviceState> = {
           ...rawPersisted,
+          ...(!hasLiveTruth
+            ? {
+                isHardwareOnline: false,
+                lastSeenTimestamp: null,
+                sensorsReady: false,
+                currentAmps: null,
+                powerWatts: null,
+                totalCurrentAmps: null,
+                totalAmps: 0,
+                totalWatts: 0,
+                temperature: null,
+                temperatureC: null,
+                voltage: null,
+              }
+            : {}),
           ...(rawPersisted.telemetry && clampedPersistedPorts
             ? {
-                telemetry: {
-                  ...INITIAL_TELEMETRY,
-                  ...rawPersisted.telemetry,
-                  ports: clampedPersistedPorts,
-                },
+                telemetry: hasLiveTruth
+                  ? {
+                      ...INITIAL_TELEMETRY,
+                      ...rawPersisted.telemetry,
+                      ports: clampedPersistedPorts,
+                    }
+                  : {
+                      ...INITIAL_TELEMETRY,
+                      maxTotalA:
+                        rawPersisted.telemetry.maxTotalA ?? MAX_TOTAL_STRIP_AMPS,
+                      totalKwh: rawPersisted.telemetry.totalKwh ?? 0,
+                      ports: clampedPersistedPorts,
+                    },
                 ports: clampedPersistedPorts,
                 portLimits: normalizePortLimitsTuple(
                   clampedPersistedPorts.map((p) => p.maxA)
@@ -4494,11 +5221,6 @@ export const useDeviceStore = create<DeviceState>()(
               }
             : {}),
         };
-        const liveRepoStates = deviceRepository.getLastKnownChannelStates();
-        const hasLiveTruth =
-          currentState.hasLiveHardwareTruth ||
-          deviceRepository.hasReceivedLiveHardwareState() ||
-          Object.keys(liveRepoStates).length > 0;
 
         if (!hasLiveTruth || !Array.isArray(persisted.outlets)) {
           return {
@@ -4534,3 +5256,11 @@ export const useDeviceStore = create<DeviceState>()(
     }
   )
 );
+
+// Keep useDeviceStore.developerModeEnabled strictly synchronized with persisted usePreferencesStore.developerMode
+usePreferencesStore.subscribe((prefsState) => {
+  const nextDevEnabled = Boolean(prefsState.developerMode);
+  if (useDeviceStore.getState().developerModeEnabled !== nextDevEnabled) {
+    useDeviceStore.setState({ developerModeEnabled: nextDevEnabled });
+  }
+});

@@ -229,7 +229,10 @@ function RootNavigationShell() {
     }
     hasTriggeredBootConnectRef.current = true;
     try {
-      void useDeviceStore.getState().initializeConnection().catch(() => {});
+      void useDeviceStore
+        .getState()
+        .initializeConnection({ applySmartnestHardwareDefaults: true })
+        .catch(() => {});
     } catch {
       // Ignore connection probe errors
     }

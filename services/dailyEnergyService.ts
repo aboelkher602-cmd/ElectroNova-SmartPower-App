@@ -6,9 +6,9 @@ export const MAX_PORT_LIMIT_AMPS = 9.0;
 export const PORT_MIN_LIMIT_AMPS = MIN_PORT_LIMIT_AMPS;
 export const PORT_MAX_LIMIT_AMPS = MAX_PORT_LIMIT_AMPS;
 export const DEFAULT_PORT_LIMIT_AMPS = 9.0;
-export const MAX_TOTAL_STRIP_AMPS = 16.0;
-export const TOTAL_WARN_AMPS_THRESHOLD = 12.0;
-export const TOTAL_DANGER_AMPS_THRESHOLD = 14.5;
+export const MAX_TOTAL_STRIP_AMPS = 14.0;
+export const TOTAL_WARN_AMPS_THRESHOLD = 11.0;
+export const TOTAL_DANGER_AMPS_THRESHOLD = 13.0;
 export const DEFAULT_LINE_VOLTAGE = 220;
 
 const DAILY_ENERGY_STORAGE_PREFIX = 'electronova-daily-energy-v1';
@@ -263,7 +263,7 @@ export function computeStripTotals(
     reportedMaxTotalA?: number | null;
     reportedTotalOverload?: boolean | null;
     lastTrip?: string | null;
-    voltage?: number;
+    voltage?: number | null;
   }
 ): ComputedStripTotals {
   const safeV =
@@ -297,7 +297,10 @@ export function computeStripTotals(
     typeof options?.reportedMaxTotalA === 'number' &&
     Number.isFinite(options.reportedMaxTotalA) &&
     options.reportedMaxTotalA > 0
-      ? Math.round(options.reportedMaxTotalA * 10) / 10
+      ? Math.min(
+          MAX_TOTAL_STRIP_AMPS,
+          Math.round(options.reportedMaxTotalA * 10) / 10
+        )
       : MAX_TOTAL_STRIP_AMPS;
 
   const totalA =
@@ -325,9 +328,14 @@ export function computeStripTotals(
       ? Math.round(options.reportedTotalKwh * 1000) / 1000
       : Math.round(sumKwh * 1000) / 1000;
 
+  const normalizedTrip =
+    typeof options?.lastTrip === 'string'
+      ? options.lastTrip.trim().toUpperCase()
+      : '';
   const isOverloadTripLabel =
-    typeof options?.lastTrip === 'string' &&
-    options.lastTrip.trim().toUpperCase() === 'OVERLOAD_16A';
+    normalizedTrip === 'OVERLOAD_14A' ||
+    normalizedTrip === 'OVERLOAD_15A' ||
+    normalizedTrip === 'OVERLOAD_16A';
 
   const totalOverload =
     options?.reportedTotalOverload === true ||
@@ -347,10 +355,10 @@ export function computeStripTotals(
 }
 
 /**
- * Resolves the 16A master strip load zone:
- * - Safe Green (`#10B981`): `< 12.0A`
- * - Warning Amber (`#F59E0B`): `12.0A – 14.5A`
- * - Danger Red (`#EF4444`): `> 14.5A` or `totalOverload === true`
+ * Resolves the 14A master strip load zone:
+ * - Safe Green (`#10B981`): `< 11.0A`
+ * - Warning Amber (`#F59E0B`): `11.0A – 13.0A`
+ * - Danger Red (`#EF4444`): `> 13.0A` or `totalOverload === true`
  */
 export function resolveTotalStripLoadStatus(
   totalAmps: number | null | undefined,

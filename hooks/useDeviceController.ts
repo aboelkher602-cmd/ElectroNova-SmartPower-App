@@ -38,6 +38,8 @@ export function useDeviceController() {
   const connectionMode = useDeviceStore((s) => s.connectionMode);
   const mqttConnected = useDeviceStore((s) => s.mqttConnected);
   const espOnline = useDeviceStore((s) => s.espOnline);
+  const isHardwareOnline = useDeviceStore((s) => s.isHardwareOnline);
+  const lastSeenTimestamp = useDeviceStore((s) => s.lastSeenTimestamp);
   const hardwareOfflineReason = useDeviceStore((s) => s.hardwareOfflineReason);
   const hasLiveHardwareTruth = useDeviceStore((s) => s.hasLiveHardwareTruth);
   const telemetry = useDeviceStore((s) => s.telemetry);
@@ -50,6 +52,7 @@ export function useDeviceController() {
   const temperature = useDeviceStore((s) => s.temperature);
   const temperatureC = useDeviceStore((s) => s.temperatureC);
   const voltage = useDeviceStore((s) => s.voltage);
+  const totalCurrentAmps = useDeviceStore((s) => s.totalCurrentAmps);
   const totalAmps = useDeviceStore((s) => s.totalAmps);
   const totalWatts = useDeviceStore((s) => s.totalWatts);
   const totalKwh = useDeviceStore((s) => s.totalKwh);
@@ -66,6 +69,7 @@ export function useDeviceController() {
   );
   const unlockTrippedPort = useDeviceStore((s) => s.unlockTrippedPort);
   const unlockTotalOverload = useDeviceStore((s) => s.unlockTotalOverload);
+  const showNotice = useDeviceStore((s) => s.showNotice);
   const presentErrorNotice = useDeviceStore((s) => s.presentErrorNotice);
   const clearOutletError = useDeviceStore((s) => s.clearOutletError);
   const clearMasterError = useDeviceStore((s) => s.clearMasterError);
@@ -147,13 +151,22 @@ export function useDeviceController() {
   const visibleSocketCount = isDemoMode ? 4 : visibleOutlets.length;
   const hasActiveLiveStream =
     !isDemoMode &&
+    isHardwareOnline &&
+    connectivity !== 'offline' &&
     transportEnvironment === 'hardware' &&
     mqttConnected &&
     hardwareOfflineReason === null &&
     (espOnline ||
       hasLiveHardwareTruth ||
       (connectionLifecycle === 'connected' && telemetry.updatedAt !== null));
-  const effectiveConnectivity = hasActiveLiveStream ? 'online' : connectivity;
+  const effectiveConnectivity =
+    !isDemoMode && transportEnvironment === 'hardware' && !isHardwareOnline
+      ? connectivity === 'syncing'
+        ? 'syncing'
+        : 'offline'
+      : hasActiveLiveStream
+        ? 'online'
+        : connectivity;
 
   const needsOutletOffConfirmation = useCallback(
     (outlet: Outlet): boolean => {
@@ -223,6 +236,8 @@ export function useDeviceController() {
     connectivity: effectiveConnectivity,
     mqttConnected,
     espOnline,
+    isHardwareOnline,
+    lastSeenTimestamp,
     hardwareOfflineReason,
     lastSyncedAt,
     masterCommandStatus,
@@ -250,6 +265,7 @@ export function useDeviceController() {
     temperature,
     temperatureC,
     voltage,
+    totalCurrentAmps,
     totalAmps,
     totalWatts,
     totalKwh,
@@ -273,6 +289,7 @@ export function useDeviceController() {
     setAllPortCurrentLimits,
     unlockTrippedPort,
     unlockTotalOverload,
+    showNotice,
     presentErrorNotice,
     clearOutletError,
     clearMasterError,

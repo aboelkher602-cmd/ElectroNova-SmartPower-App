@@ -32,7 +32,7 @@ export interface StripStatusHeaderProps {
   lastSyncedAt?: string;
   isSyncing: boolean;
   temperatureC?: number | null;
-  voltage?: number;
+  voltage?: number | null;
   sensorsReady?: boolean;
   isThermalLocked?: boolean;
   isHwUnconfigured?: boolean;
@@ -91,6 +91,7 @@ export const StripStatusHeader = memo(function StripStatusHeader({
   const connectionLifecycle = useDeviceStore((s) => s.connectionLifecycle);
   const mqttConnected = useDeviceStore((s) => s.mqttConnected);
   const espOnline = useDeviceStore((s) => s.espOnline);
+  const isHardwareOnline = useDeviceStore((s) => s.isHardwareOnline);
   const hardwareOfflineReason = useDeviceStore((s) => s.hardwareOfflineReason);
   const hasLiveHardwareTruth = useDeviceStore((s) => s.hasLiveHardwareTruth);
   const telemetryUpdatedAt = useDeviceStore((s) => s.telemetry.updatedAt);
@@ -104,13 +105,22 @@ export const StripStatusHeader = memo(function StripStatusHeader({
   const isOnline = connectivity === 'online';
   const hasActiveLiveStream =
     !isDemoMode &&
+    isHardwareOnline &&
+    connectivity !== 'offline' &&
     mqttConnected &&
     hardwareOfflineReason === null &&
     (espOnline || hasLiveHardwareTruth || telemetryUpdatedAt !== null);
   const isHardwareConnected =
     !isDemoMode &&
+    isHardwareOnline &&
     (hasActiveLiveStream ||
       (connectionLifecycle === 'connected' && isOnline));
+  const isConnected = (isDemoMode && isOnline) || isHardwareConnected;
+  const canShowLiveTemp = isConnected && sensorsReady && temperatureC !== null;
+  const displayVoltage =
+    typeof voltage === 'number' && Number.isFinite(voltage) && voltage > 0
+      ? voltage
+      : 220;
   const isConnecting =
     !isDemoMode &&
     !isHardwareConnected &&
@@ -329,7 +339,7 @@ export const StripStatusHeader = memo(function StripStatusHeader({
           allowFontScaling={false}
           style={styles.tabularMeta}
         >
-          {temperatureC !== null
+          {canShowLiveTemp && temperatureC !== null
             ? `\u2066${temperatureC.toFixed(1)}°C\u2069`
             : '\u2066--°C\u2069'}
         </Typography>
@@ -349,7 +359,7 @@ export const StripStatusHeader = memo(function StripStatusHeader({
           allowFontScaling={false}
           style={styles.tabularMeta}
         >
-          {`\u2066${Math.round(voltage)}V\u2069`}
+          {`\u2066${Math.round(displayVoltage)}V\u2069`}
         </Typography>
 
         <Typography
@@ -367,7 +377,9 @@ export const StripStatusHeader = memo(function StripStatusHeader({
           numberOfLines={1}
           style={styles.inlineRoomOrSensorText}
         >
-          {!sensorsReady ? t('dashboard:header.sensorsPending') : roomLabel}
+          {isConnected && !sensorsReady
+            ? t('dashboard:header.sensorsPending')
+            : roomLabel}
         </Typography>
       </View>
     </View>

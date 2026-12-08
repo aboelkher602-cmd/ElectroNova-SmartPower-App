@@ -31,10 +31,14 @@ import { StatusBanner } from '../../components/ui/StatusBanner';
 import { Surface } from '../../components/ui/Surface';
 import { Typography } from '../../components/ui/Typography';
 import {
+  classifyActivityEventCategory,
   filterActivityEvents,
+  filterMeaningfulActivityEvents,
+  getActivityCategoryBadge,
   groupActivityByDate,
   localizeActivityDescription,
   localizeActivityTitle,
+  type ActivityCategoryFilter,
   type ActivityFilter,
 } from '../../features/activity/helpers';
 import { useHaptics } from '../../hooks/useHaptics';
@@ -76,8 +80,6 @@ interface ActivityEventCardProps {
   statusOnline: string;
   statusError: string;
   textTertiary: string;
-  hwLabel: string;
-  demoLabel: string;
   systemBusLabel: string;
 }
 
@@ -89,8 +91,6 @@ const ActivityEventCard = memo(function ActivityEventCard({
   statusOnline,
   statusError,
   textTertiary,
-  hwLabel,
-  demoLabel,
   systemBusLabel,
 }: ActivityEventCardProps) {
   const OutcomeIcon =
@@ -106,6 +106,8 @@ const ActivityEventCard = memo(function ActivityEventCard({
       : evt.outcome === 'failure'
         ? statusError
         : accent;
+
+  const categoryBadge = getActivityCategoryBadge(evt, language);
 
   return (
     <Surface
@@ -127,8 +129,8 @@ const ActivityEventCard = memo(function ActivityEventCard({
         </View>
 
         <Badge
-          label={evt.source === 'hardware' ? hwLabel : demoLabel}
-          tone={evt.source === 'hardware' ? 'online' : 'neutral'}
+          label={categoryBadge.label}
+          tone={categoryBadge.tone}
         />
       </View>
 
@@ -213,13 +215,15 @@ export default function ActivityScreen() {
   const rawTempC =
     temperatureC ?? telemetry.tempExt ?? telemetry.temp ?? telemetry.tempEsp;
   const displayVoltage = voltage ?? telemetry.voltage ?? 220;
+  const canShowLiveTemp = isOnline && sensorsReady;
 
-  const displayTempC: number | null =
-    rawTempC !== null
+  const displayTempC: number | null = canShowLiveTemp
+    ? rawTempC !== null
       ? rawTempC
-      : isOnline || isDemoMode
+      : isDemoMode
         ? Number((36.5 + activeCount * 1.4).toFixed(1))
-        : null;
+        : null
+    : null;
 
   const trippedPorts = useMemo(
     () => ports.filter((p) => p.tripped),
@@ -235,6 +239,8 @@ export default function ActivityScreen() {
   const [filter, setFilter] = useState<ActivityFilter>(
     isDemoMode ? 'demo' : 'hardware'
   );
+  const [categoryFilter, setCategoryFilter] =
+    useState<ActivityCategoryFilter>('all');
   const effectiveFilter: ActivityFilter = developerMode ? filter : 'hardware';
 
   const handleClearHardwareLogs = useCallback(() => {
@@ -256,18 +262,46 @@ export default function ActivityScreen() {
     );
   }, [clearLogsBySource, haptics, t]);
 
-  const demoCount = useMemo(
-    () => events.filter((e) => e.source === 'demo').length,
+  const meaningfulEvents = useMemo(
+    () => filterActivityEvents(events, 'all'),
     [events]
   );
+  const demoCount = useMemo(
+    () => meaningfulEvents.filter((e) => e.source === 'demo').length,
+    [meaningfulEvents]
+  );
   const hardwareCount = useMemo(
-    () => events.filter((e) => e.source === 'hardware').length,
-    [events]
+    () => meaningfulEvents.filter((e) => e.source === 'hardware').length,
+    [meaningfulEvents]
+  );
+
+  const sourceScopedEvents = useMemo(
+    () => filterActivityEvents(events, effectiveFilter),
+    [events, effectiveFilter]
+  );
+
+  const controlCount = useMemo(
+    () =>
+      sourceScopedEvents.filter(
+        (e) => classifyActivityEventCategory(e) === 'control'
+      ).length,
+    [sourceScopedEvents]
+  );
+  const protectionCount = useMemo(
+    () =>
+      sourceScopedEvents.filter(
+        (e) => classifyActivityEventCategory(e) === 'protection'
+      ).length,
+    [sourceScopedEvents]
   );
 
   const filtered = useMemo(
-    () => filterActivityEvents(events, effectiveFilter),
-    [events, effectiveFilter]
+    () =>
+      filterMeaningfulActivityEvents(events, {
+        sourceFilter: effectiveFilter,
+        categoryFilter,
+      }),
+    [events, effectiveFilter, categoryFilter]
   );
 
   const flatItems = useMemo<ActivityFlatItem[]>(() => {
@@ -301,8 +335,6 @@ export default function ActivityScreen() {
   const healthTone =
     hasAnyPortTripped || isThermalLocked ? 'error' : 'online';
 
-  const hwLabel = t('common:status.hardware');
-  const demoLabel = t('common:status.demo');
   const systemBusLabel = t('dashboard:activity.systemBus');
 
   const keyExtractor = useCallback((item: ActivityFlatItem) => item.key, []);
@@ -360,18 +392,14 @@ export default function ActivityScreen() {
           statusOnline={theme.colors.statusOnline}
           statusError={theme.colors.statusError}
           textTertiary={theme.colors.textTertiary}
-          hwLabel={hwLabel}
-          demoLabel={demoLabel}
           systemBusLabel={systemBusLabel}
         />
       );
     },
     [
-      demoLabel,
       effectiveFilter,
       handleClearHardwareLogs,
       hardwareCount,
-      hwLabel,
       language,
       rowDirection,
       systemBusLabel,
@@ -506,7 +534,7 @@ export default function ActivityScreen() {
             >
               {displayTempC !== null
                 ? `\u2066${displayTempC.toFixed(1)}°C · ${Math.round(displayVoltage)}V\u2069`
-                : `\u2066--.-°C · ${Math.round(displayVoltage)}V\u2069`}
+                : `\u2066--°C · ${Math.round(displayVoltage)}V\u2069`}
             </Typography>
           </View>
         </View>
@@ -614,7 +642,7 @@ export default function ActivityScreen() {
             {
               value: 'all',
               label: t('dashboard:activity.filterAll'),
-              badge: String(events.length),
+              badge: String(meaningfulEvents.length),
             },
             {
               value: 'hardware',
@@ -632,35 +660,133 @@ export default function ActivityScreen() {
           style={styles.filterBar}
         />
       ) : null}
+
+      {/* Compact User-Facing Category Filter Chips (All / Switching / Protection) */}
+      <View
+        style={[
+          styles.categoryChipRow,
+          { flexDirection: rowDirection },
+        ]}
+      >
+        {(
+          [
+            {
+              key: 'all' as const,
+              label: t('dashboard:activity.chipAll'),
+              count: sourceScopedEvents.length,
+            },
+            {
+              key: 'control' as const,
+              label: t('dashboard:activity.chipControl'),
+              count: controlCount,
+            },
+            {
+              key: 'protection' as const,
+              label: t('dashboard:activity.chipProtection'),
+              count: protectionCount,
+            },
+          ] as const
+        ).map((chip) => {
+          const isActive = categoryFilter === chip.key;
+          return (
+            <Pressable
+              key={chip.key}
+              onPress={() => {
+                haptics.triggerSelection();
+                setCategoryFilter(chip.key);
+              }}
+              unstable_pressDelay={0}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityState={{ selected: isActive }}
+              style={({ pressed }) => [
+                styles.categoryChip,
+                {
+                  flexDirection: rowDirection,
+                  backgroundColor: isActive
+                    ? theme.accentMuted
+                    : theme.colors.surface,
+                  borderColor: isActive
+                    ? theme.accentBorder
+                    : theme.colors.borderDefault,
+                  opacity: pressed ? 0.8 : 1,
+                },
+              ]}
+            >
+              <Typography
+                variant="caption"
+                color={
+                  isActive ? theme.accent : theme.colors.textSecondary
+                }
+                allowFontScaling={false}
+                style={styles.categoryChipLabel}
+              >
+                {chip.label}
+              </Typography>
+              {chip.count > 0 ? (
+                <Typography
+                  variant="mono"
+                  color={isActive ? theme.accent : theme.colors.textTertiary}
+                  allowFontScaling={false}
+                  style={styles.categoryChipCount}
+                >
+                  {String(chip.count)}
+                </Typography>
+              ) : null}
+            </Pressable>
+          );
+        })}
+      </View>
     </View>
   );
+
+  const emptyTitle =
+    categoryFilter === 'protection'
+      ? t('dashboard:activity.emptyProtectionTitle')
+      : categoryFilter === 'control'
+        ? t('dashboard:activity.emptyControlTitle')
+        : effectiveFilter === 'hardware'
+          ? t('dashboard:activity.emptyHardwareTitle')
+          : t('dashboard:activity.emptyAllTitle');
+  const emptyDescription =
+    categoryFilter === 'protection'
+      ? t('dashboard:activity.emptyProtectionDesc')
+      : categoryFilter === 'control'
+        ? t('dashboard:activity.emptyControlDesc')
+        : effectiveFilter === 'hardware'
+          ? t('dashboard:activity.emptyHardwareDesc')
+          : t('dashboard:activity.emptyAllDesc');
 
   const listEmpty = (
     <EmptyState
       icon={
-        <Activity
-          size={22}
-          color={theme.accent}
-          strokeWidth={1.75}
-        />
+        categoryFilter === 'protection' ? (
+          <ShieldCheck
+            size={22}
+            color={theme.colors.statusOnline}
+            strokeWidth={1.75}
+          />
+        ) : (
+          <Activity
+            size={22}
+            color={theme.accent}
+            strokeWidth={1.75}
+          />
+        )
       }
-      title={
-        effectiveFilter === 'hardware'
-          ? t('dashboard:activity.emptyHardwareTitle')
-          : t('dashboard:activity.emptyAllTitle')
-      }
-      description={
-        effectiveFilter === 'hardware'
-          ? t('dashboard:activity.emptyHardwareDesc')
-          : t('dashboard:activity.emptyAllDesc')
-      }
+      title={emptyTitle}
+      description={emptyDescription}
       actionLabel={
-        developerMode && effectiveFilter !== 'hardware'
+        categoryFilter === 'all' &&
+        developerMode &&
+        effectiveFilter !== 'hardware'
           ? t('dashboard:activity.restoreDemoLogBtn')
           : undefined
       }
       onAction={
-        developerMode && effectiveFilter !== 'hardware'
+        categoryFilter === 'all' &&
+        developerMode &&
+        effectiveFilter !== 'hardware'
           ? resetDemoEvents
           : undefined
       }
@@ -809,7 +935,35 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   filterBar: {
-    marginBottom: 12,
+    marginBottom: 10,
+  },
+  categoryChipRow: {
+    width: '100%',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 8,
+  },
+  categoryChip: {
+    minHeight: 32,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  categoryChipLabel: {
+    fontSize: 12.5,
+    lineHeight: 16,
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '600' as const }
+      : { fontFamily: 'IBMPlexSansArabic_600SemiBold' }),
+  },
+  categoryChipCount: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontVariant: ['tabular-nums'],
   },
   sectionHdr: {
     marginTop: 8,

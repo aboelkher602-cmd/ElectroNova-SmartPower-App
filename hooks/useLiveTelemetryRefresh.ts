@@ -33,17 +33,21 @@ export function useLiveTelemetryRefresh(enabled: boolean = true): void {
     if (
       !enabled ||
       isDemoMode ||
-      transportEnvironment !== 'hardware' ||
-      !mqttConnected
+      transportEnvironment !== 'hardware'
     ) {
       return;
     }
+
+    // Activate the strict 8-second foreground hardware-alive monitor (2.5s tick)
+    // whenever a live hardware screen is mounted in the foreground.
+    useDeviceStore.getState().startHardwareHeartbeatMonitor();
 
     const maybeSendFallbackStatusPing = () => {
       if (AppState.currentState && AppState.currentState !== 'active') {
         return;
       }
       const st = useDeviceStore.getState();
+      st.evaluateHardwareHeartbeatTimeout({ isForeground: true });
       if (
         st.isDemoMode ||
         st.transportEnvironment !== 'hardware' ||

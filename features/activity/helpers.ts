@@ -4,18 +4,156 @@ import { formatDateGroupLabel } from '../../utils/format';
 import { localizeDisplayText } from '../../utils/localizeDisplayText';
 
 export type ActivityFilter = 'all' | ActivityEventSource;
+export type ActivityCategory = 'control' | 'protection' | 'system';
+export type ActivityCategoryFilter = 'all' | 'control' | 'protection';
 
 export interface ActivitySection {
   title: string;
   data: ActivityEvent[];
 }
 
+export interface ActivityCategoryBadge {
+  category: ActivityCategory;
+  label: string;
+  tone: 'accent' | 'error' | 'online' | 'neutral';
+}
+
+const ROUTINE_SYNC_NOISE_EN_RE =
+  /All 4 outlets confirmed up to date|All four outlets verified/i;
+
+const PROTECTION_EVENT_EN_RE =
+  /65°C|14A|9A|OVERHEAT|OVERLOAD|OVERCURRENT|Thermal|Overload|Overcurrent|Trip|Unlock/i;
+
+/**
+ * Returns true for routine periodic STATUS / heartbeat poll confirmations
+ * that should never flood the user-facing activity timeline.
+ */
+export function isRoutineSyncNoiseEvent(event: ActivityEvent): boolean {
+  if (event.type === 'sync') return true;
+  const title = event.title ?? '';
+  const desc = event.description ?? '';
+  const arSyncDesc = translate(
+    'dashboard:activity.events.syncSuccessDesc',
+    undefined,
+    'ar'
+  );
+  const arSyncTitle = translate(
+    'dashboard:activity.events.syncSuccessTitle',
+    undefined,
+    'ar'
+  );
+  return (
+    ROUTINE_SYNC_NOISE_EN_RE.test(title) ||
+    ROUTINE_SYNC_NOISE_EN_RE.test(desc) ||
+    (arSyncDesc.length > 0 && desc.includes(arSyncDesc.replace(/\.$/, ''))) ||
+    (arSyncTitle.length > 0 && title === arSyncTitle && desc === arSyncDesc)
+  );
+}
+
+/**
+ * Classifies an activity event into a user-friendly category pill:
+ * - `protection`: thermal cutout, 14A overload, 9A port overcurrent trip, or protection unlock
+ * - `control`: outlet/master power switch, quick scene, routine, voice/touch toggle, or rename
+ * - `system`: connectivity online/offline changes and other system transitions
+ */
+export function classifyActivityEventCategory(
+  event: ActivityEvent
+): ActivityCategory {
+  if (
+    event.type === 'protection_trip' ||
+    event.type === 'protection_unlock'
+  ) {
+    return 'protection';
+  }
+  if (event.type === 'command_failed') {
+    const combined = `${event.title ?? ''} ${event.description ?? ''}`;
+    const arThermalTitle = translate(
+      'dashboard:liveTelemetry.thermalEmergencyTitle',
+      undefined,
+      'ar'
+    );
+    const arUnlockedTitle = translate(
+      'dashboard:totalCurrent.unlockedNoticeTitle',
+      undefined,
+      'ar'
+    );
+    if (
+      PROTECTION_EVENT_EN_RE.test(combined) ||
+      (arThermalTitle.length > 0 && combined.includes(arThermalTitle)) ||
+      (arUnlockedTitle.length > 0 && combined.includes(arUnlockedTitle))
+    ) {
+      return 'protection';
+    }
+  }
+  if (
+    event.type === 'outlet_on' ||
+    event.type === 'outlet_off' ||
+    event.type === 'master_on' ||
+    event.type === 'master_off' ||
+    event.type === 'customization' ||
+    event.type === 'command_failed'
+  ) {
+    return 'control';
+  }
+  return 'system';
+}
+
+/**
+ * Resolves the user-facing category pill for an activity card
+ * (localized Control / Protection / System labels from dashboard.json),
+ * replacing internal developer badges such as Live Hardware.
+ */
+export function getActivityCategoryBadge(
+  event: ActivityEvent,
+  lang?: AppLanguage
+): ActivityCategoryBadge {
+  const category = classifyActivityEventCategory(event);
+  if (category === 'protection') {
+    return {
+      category,
+      label: translate('dashboard:activity.badgeProtection', undefined, lang),
+      tone: event.type === 'protection_unlock' ? 'online' : 'error',
+    };
+  }
+  if (category === 'control') {
+    return {
+      category,
+      label: translate('dashboard:activity.badgeControl', undefined, lang),
+      tone: event.outcome === 'failure' ? 'error' : 'accent',
+    };
+  }
+  return {
+    category,
+    label: translate('dashboard:activity.badgeSystem', undefined, lang),
+    tone: event.outcome === 'failure' ? 'error' : 'neutral',
+  };
+}
+
 export function filterActivityEvents(
   events: ActivityEvent[],
   filter: ActivityFilter
 ): ActivityEvent[] {
-  if (filter === 'all') return events;
-  return events.filter((e) => e.source === filter);
+  const meaningful = events.filter((e) => !isRoutineSyncNoiseEvent(e));
+  if (filter === 'all') return meaningful;
+  return meaningful.filter((e) => e.source === filter);
+}
+
+export function filterMeaningfulActivityEvents(
+  events: ActivityEvent[],
+  options?: {
+    sourceFilter?: ActivityFilter;
+    categoryFilter?: ActivityCategoryFilter;
+  }
+): ActivityEvent[] {
+  const bySource = filterActivityEvents(
+    events,
+    options?.sourceFilter ?? 'all'
+  );
+  const categoryFilter = options?.categoryFilter ?? 'all';
+  if (categoryFilter === 'all') return bySource;
+  return bySource.filter(
+    (e) => classifyActivityEventCategory(e) === categoryFilter
+  );
 }
 
 export function groupActivityByDate(events: ActivityEvent[]): ActivitySection[] {

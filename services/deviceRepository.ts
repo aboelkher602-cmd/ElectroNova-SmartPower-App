@@ -1,4 +1,7 @@
-import { normalizeSmartnestOutletMap } from '../constants/smartnest';
+import {
+  isValidAppMqttClientId,
+  normalizeSmartnestOutletMap,
+} from '../constants/smartnest';
 import { translate } from '../i18n';
 import type {
   CommandResult,
@@ -209,6 +212,10 @@ export class DeviceRepository {
     this.connection.markEspHeartbeat(nowMs);
   }
 
+  markHardwareHeartbeatTimedOut(reason?: string): void {
+    this.connection.markHardwareHeartbeatTimedOut(reason);
+  }
+
   setEspOnline(online: boolean, reason?: string): void {
     this.connection.setEspOnline(online, reason);
   }
@@ -309,7 +316,16 @@ export class DeviceRepository {
     CommandResult<{ state: ConnectionLifecycleState }>
   > {
     const config = await this.credentials.getConnectionConfig();
-    const creds = await this.credentials.getCredentials();
+    const rawCreds = await this.credentials.getCredentials();
+    const sanitizedClientId =
+      rawCreds.clientId &&
+      isValidAppMqttClientId(rawCreds.clientId, config.smartnestOutletDeviceIds)
+        ? rawCreds.clientId.trim()
+        : undefined;
+    const creds: HardwareCredentials = {
+      ...rawCreds,
+      clientId: sanitizedClientId,
+    };
     return this.connection.connect(config, creds);
   }
 
@@ -403,10 +419,21 @@ export class DeviceRepository {
       };
     }
 
+    const ackPortEntry = Array.isArray(ack.data?.ports)
+      ? ack.data.ports.find((p, idx) => (p.i ?? idx) === channelNumber - 1)
+      : undefined;
+    const ackPortOn =
+      ackPortEntry?.tripped === true
+        ? false
+        : typeof ackPortEntry?.on === 'boolean'
+          ? ackPortEntry.on
+          : undefined;
     const confirmedState =
       ack.data?.isOn !== undefined
         ? ack.data.isOn
-        : ack.data?.channelStates?.[channelNumber] ?? targetState;
+        : ackPortOn !== undefined
+          ? ackPortOn
+          : ack.data?.channelStates?.[channelNumber] ?? targetState;
 
     this.lastKnownChannelStates[channelNumber] = confirmedState;
 
@@ -807,9 +834,25 @@ export class DeviceRepository {
           }
         }
       }
+      if (Array.isArray(msg.ports)) {
+        msg.ports.forEach((port, idx) => {
+          const portIdx = port.i ?? idx;
+          if (portIdx < 0 || portIdx > 3) return;
+          if (typeof port.on === 'boolean' || port.tripped === true) {
+            const ch = (portIdx + 1) as 1 | 2 | 3 | 4;
+            const resolvedOn = port.tripped === true ? false : Boolean(port.on);
+            this.lastKnownChannelStates[ch] = resolvedOn;
+            onlineOutletUpdates[channelToOutletId(ch)] = resolvedOn;
+          }
+        });
+      }
       if (Object.keys(onlineOutletUpdates).length > 0) {
         this.hasLiveHardwareTruth = true;
         this.lastHardwareSyncedAt = msg.timestamp;
+        const matchedOnlinePending = this.findMatchingPendingCommands(msg);
+        for (const matchedPending of matchedOnlinePending) {
+          matchedPending.resolve(msg);
+        }
       }
       for (const listener of this.lifecycleListeners) {
         listener('connected');
@@ -906,6 +949,18 @@ export class DeviceRepository {
           outletUpdates[channelToOutletId(ch)] = val;
         }
       }
+    }
+    if (Array.isArray(msg.ports)) {
+      msg.ports.forEach((port, idx) => {
+        const portIdx = port.i ?? idx;
+        if (portIdx < 0 || portIdx > 3) return;
+        if (typeof port.on === 'boolean' || port.tripped === true) {
+          const ch = (portIdx + 1) as 1 | 2 | 3 | 4;
+          const resolvedOn = port.tripped === true ? false : Boolean(port.on);
+          this.lastKnownChannelStates[ch] = resolvedOn;
+          outletUpdates[channelToOutletId(ch)] = resolvedOn;
+        }
+      });
     }
 
     const isAuthoritativeReport =
@@ -1065,6 +1120,24 @@ export class DeviceRepository {
       }
     }
 
+    // Merge per-channel booleans from both `msg.channelStates` and `msg.ports[0..3].on`
+    const effectiveChannelStates: Partial<Record<1 | 2 | 3 | 4, boolean>> = {
+      ...(msg.channelStates ?? {}),
+    };
+    if (Array.isArray(msg.ports)) {
+      msg.ports.forEach((port, idx) => {
+        const portIdx = port.i ?? idx;
+        if (portIdx < 0 || portIdx > 3) return;
+        if (typeof port.on === 'boolean' || port.tripped === true) {
+          const ch = (portIdx + 1) as 1 | 2 | 3 | 4;
+          effectiveChannelStates[ch] =
+            port.tripped === true ? false : Boolean(port.on);
+        }
+      });
+    }
+    const hasEffectiveChannelStates =
+      Object.keys(effectiveChannelStates).length > 0;
+
     // Allow topic-based or report/status (ports[i].on) confirmation to resolve pending toggles immediately
     for (const entry of this.pendingCommands.values()) {
       if (
@@ -1089,11 +1162,11 @@ export class DeviceRepository {
         (msg.type === 'full_state_snapshot' ||
           msg.type === 'command_ack' ||
           msg.type === 'device_online') &&
-        msg.channelStates?.[entry.channelNumber] !== undefined
+        effectiveChannelStates[entry.channelNumber] !== undefined
       ) {
         if (
           entry.targetState === undefined ||
-          msg.channelStates[entry.channelNumber] === entry.targetState
+          effectiveChannelStates[entry.channelNumber] === entry.targetState
         ) {
           addMatch(entry);
         }
@@ -1107,10 +1180,10 @@ export class DeviceRepository {
           (msg.type === 'command_ack' ||
             msg.type === 'full_state_snapshot' ||
             msg.type === 'device_online') &&
-          msg.channelStates
+          hasEffectiveChannelStates
         ) {
           const allMatch = entry.expectedChannels.every(
-            (ch) => msg.channelStates?.[ch] === entry.targetState
+            (ch) => effectiveChannelStates[ch] === entry.targetState
           );
           if (allMatch) {
             addMatch(entry);

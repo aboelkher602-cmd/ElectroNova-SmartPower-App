@@ -52,6 +52,7 @@ export interface OutletModuleProps {
   onBindSlot?: (outlet: Outlet) => void;
   onDismissError: (outletId: string) => void;
   onUnlockPort?: (portIndex: 0 | 1 | 2 | 3) => void;
+  onOfflineTap?: () => void;
 }
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
@@ -70,6 +71,7 @@ export const OutletModule = memo(function OutletModule({
   onBindSlot,
   onDismissError: _onDismissError,
   onUnlockPort,
+  onOfflineTap,
 }: OutletModuleProps) {
   const theme = useTheme();
   const haptics = useHaptics();
@@ -85,6 +87,10 @@ export const OutletModule = memo(function OutletModule({
   }, [outlet.id, actuatorScale]);
 
   const handleOpenTile = () => {
+    if (isOfflineConn && onOfflineTap) {
+      onOfflineTap();
+      return;
+    }
     const now = Date.now();
     if (now - lastOpenTapAtRef.current < 550) return;
     lastOpenTapAtRef.current = now;
@@ -93,8 +99,9 @@ export const OutletModule = memo(function OutletModule({
   };
 
   const isTripped = Boolean(portTelemetry?.tripped);
-  const isEnergized = outlet.isOn && !isTripped && !isSlotUnbound;
-  const actuatorDisabled = (locked || isTripped) && !isSlotUnbound;
+  const isOfflineConn = connectivity !== 'online';
+  const isEnergized = outlet.isOn && !isTripped && !isSlotUnbound && !isOfflineConn;
+  const actuatorDisabled = (locked || isTripped || isOfflineConn) && !isSlotUnbound;
   const configured = isOutletConfigured(outlet);
 
   const actuatorAnimStyle = useAnimatedStyle(() => ({
@@ -108,8 +115,10 @@ export const OutletModule = memo(function OutletModule({
   const hasPortSensorFault =
     sensorFault || (portTelemetry ? !portTelemetry.sensorOk : false);
   const canShowLivePortMetrics =
-    Boolean(portTelemetry) && sensorsReady && !hasPortSensorFault;
-  const isOffline = connectivity === 'offline' && !canShowLivePortMetrics;
+    connectivity === 'online' &&
+    Boolean(portTelemetry) &&
+    sensorsReady &&
+    !hasPortSensorFault;
   const portAmps = portTelemetry?.a ?? 0;
   const portMaxAmps = clampPortLimitAmps(
     portTelemetry?.maxA ?? DEFAULT_PORT_LIMIT_AMPS
@@ -220,20 +229,28 @@ export const OutletModule = memo(function OutletModule({
     );
   }
 
-  // Reactive theme.accentBorder / theme.accentGlow when ON; semantic red only when tripped
+  // Reactive theme.accentBorder / theme.accentGlow when ON; crisp muted surface when offline
   const borderColor = isTripped
     ? 'rgba(239, 68, 68, 0.55)'
-    : isEnergized
-      ? theme.accentBorder
-      : theme.colors.borderDefault;
+    : isOfflineConn
+      ? theme.isDark
+        ? 'rgba(255, 255, 255, 0.06)'
+        : theme.colors.borderDefault
+      : isEnergized
+        ? theme.accentBorder
+        : theme.colors.borderDefault;
 
   const borderTopColor = isTripped
     ? 'rgba(239, 68, 68, 0.65)'
-    : isEnergized
-      ? theme.accentBorder
-      : theme.isDark
-        ? 'rgba(255, 255, 255, 0.12)'
-        : theme.colors.borderDefault;
+    : isOfflineConn
+      ? theme.isDark
+        ? 'rgba(255, 255, 255, 0.06)'
+        : theme.colors.borderDefault
+      : isEnergized
+        ? theme.accentBorder
+        : theme.isDark
+          ? 'rgba(255, 255, 255, 0.12)'
+          : theme.colors.borderDefault;
 
   const glowStopColor = isTripped ? '#EF4444' : theme.accent;
 
@@ -247,16 +264,18 @@ export const OutletModule = memo(function OutletModule({
         styles.tileShell,
         {
           backgroundColor: theme.isDark
-            ? isEnergized
-              ? '#151923'
-              : '#121620'
+            ? isOfflineConn
+              ? '#11161F'
+              : isEnergized
+                ? '#151923'
+                : '#121620'
             : theme.colors.surface,
           borderColor,
           borderWidth: 1,
           borderTopWidth: 1,
           borderTopColor,
           borderRadius: theme.radii.lg,
-          opacity: pressed ? 0.9 : isOffline ? 0.88 : 1,
+          opacity: pressed ? 0.92 : 1,
         },
       ]}
     >
@@ -300,7 +319,15 @@ export const OutletModule = memo(function OutletModule({
             </View>
           ) : null}
 
-          <View style={!isEnergized && !isTripped ? styles.dimmed3DIcon : undefined}>
+          <View
+            style={
+              isOfflineConn
+                ? styles.offlineMutedControl
+                : !isEnergized && !isTripped
+                  ? styles.dimmed3DIcon
+                  : undefined
+            }
+          >
             <ApplianceIcon
               name={outlet.icon}
               size={62}
@@ -314,6 +341,10 @@ export const OutletModule = memo(function OutletModule({
         <AnimatedPressable
           onPress={(e) => {
             e.stopPropagation?.();
+            if (isOfflineConn) {
+              onOfflineTap?.();
+              return;
+            }
             if (isSlotUnbound) {
               void haptics.triggerSelection();
               if (onBindSlot) {
@@ -333,13 +364,13 @@ export const OutletModule = memo(function OutletModule({
               onToggle(outlet);
             }
           }}
-          disabled={actuatorDisabled && !isTripped}
+          disabled={actuatorDisabled && !isTripped && !isOfflineConn}
           unstable_pressDelay={0}
           hitSlop={8}
           accessibilityRole="switch"
           accessibilityLabel={shortName}
           accessibilityState={{
-            checked: outlet.isOn,
+            checked: isOfflineConn ? false : outlet.isOn,
             disabled: actuatorDisabled && !isTripped,
           }}
           onPressIn={() => {
@@ -373,8 +404,9 @@ export const OutletModule = memo(function OutletModule({
                 : isEnergized
                   ? theme.accentBorder
                   : theme.isDark
-                    ? 'rgba(255, 255, 255, 0.11)'
+                    ? 'rgba(255, 255, 255, 0.08)'
                     : theme.colors.borderDefault,
+              opacity: isOfflineConn ? 0.55 : 1,
             },
             actuatorAnimStyle,
           ]}
@@ -391,9 +423,13 @@ export const OutletModule = memo(function OutletModule({
               color={
                 isEnergized
                   ? theme.onAccent
-                  : theme.isDark
-                    ? '#CBD5E1'
-                    : theme.colors.textSecondary
+                  : isOfflineConn
+                    ? theme.isDark
+                      ? '#94A3B8'
+                      : theme.colors.textTertiary
+                    : theme.isDark
+                      ? '#CBD5E1'
+                      : theme.colors.textSecondary
               }
               strokeWidth={2.25}
             />
@@ -415,7 +451,7 @@ export const OutletModule = memo(function OutletModule({
           {outlet.settings.protectedFromMasterOff ? (
             <Shield
               size={12}
-              color={theme.accent}
+              color={isOfflineConn ? '#64748B' : theme.accent}
               strokeWidth={1.8}
             />
           ) : null}
@@ -425,9 +461,11 @@ export const OutletModule = memo(function OutletModule({
               {
                 backgroundColor: isTripped
                   ? theme.colors.statusError
-                  : isEnergized
-                    ? theme.accent
-                    : '#64748B',
+                  : isOfflineConn
+                    ? '#64748B'
+                    : isEnergized
+                      ? theme.accent
+                      : '#64748B',
               },
             ]}
           />
@@ -436,33 +474,43 @@ export const OutletModule = memo(function OutletModule({
             color={
               isTripped
                 ? theme.colors.statusError
-                : isEnergized
-                  ? theme.accent
-                  : theme.isDark
+                : isOfflineConn
+                  ? theme.isDark
                     ? '#94A3B8'
                     : theme.colors.textTertiary
+                  : isEnergized
+                    ? theme.accent
+                    : theme.isDark
+                      ? '#94A3B8'
+                      : theme.colors.textTertiary
             }
             allowFontScaling={false}
             style={styles.portStateText}
           >
             {isTripped
               ? t('dashboard:outletCard.trippedShort')
-              : isSlotUnbound
-                ? t('common:errors.smartnestSlotUnboundBadge')
-                : outlet.isOn
-                  ? t('common:status.active')
-                  : t('common:status.standby')}
+              : isOfflineConn
+                ? t('dashboard:header.disconnectedShort')
+                : isSlotUnbound
+                  ? t('common:errors.smartnestSlotUnboundBadge')
+                  : outlet.isOn
+                    ? t('common:status.active')
+                    : t('common:status.standby')}
           </Typography>
         </View>
 
         <Typography
           variant="headline"
           color={
-            isEnergized
-              ? theme.colors.textPrimary
-              : theme.isDark
-                ? '#E2E8F0'
+            isOfflineConn
+              ? theme.isDark
+                ? '#94A3B8'
                 : theme.colors.textSecondary
+              : isEnergized
+                ? theme.colors.textPrimary
+                : theme.isDark
+                  ? '#E2E8F0'
+                  : theme.colors.textSecondary
           }
           numberOfLines={1}
           align={isRTL ? 'right' : 'left'}
@@ -614,7 +662,8 @@ export const OutletModule = memo(function OutletModule({
     prev.onConfigure === next.onConfigure &&
     prev.onBindSlot === next.onBindSlot &&
     prev.onDismissError === next.onDismissError &&
-    prev.onUnlockPort === next.onUnlockPort
+    prev.onUnlockPort === next.onUnlockPort &&
+    prev.onOfflineTap === next.onOfflineTap
   );
 });
 
@@ -682,6 +731,9 @@ const styles = StyleSheet.create({
   },
   dimmed3DIcon: {
     opacity: 0.45,
+  },
+  offlineMutedControl: {
+    opacity: 0.55,
   },
   powerBtnCap: {
     width: 44,

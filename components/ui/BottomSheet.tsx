@@ -1,6 +1,8 @@
 import { X } from 'lucide-react-native';
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  Dimensions,
+  Keyboard,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -19,6 +21,8 @@ export interface BottomSheetProps {
   onClose: () => void;
   title: string;
   subtitle?: string;
+  scrollViewRef?: React.RefObject<React.ComponentRef<typeof ScrollView> | null>;
+  onScrollOffsetChange?: (offsetY: number) => void;
   children: React.ReactNode;
 }
 
@@ -27,11 +31,53 @@ export function BottomSheet({
   onClose,
   title,
   subtitle,
+  scrollViewRef,
+  onScrollOffsetChange,
   children,
 }: BottomSheetProps) {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const { t, rowDirection } = useTranslation();
+
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+
+  useEffect(() => {
+    if (!visible) {
+      return;
+    }
+
+    const showEvent =
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent =
+      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+
+    const showSub = Keyboard.addListener(showEvent, (evt) => {
+      const nextHeight = Math.max(0, evt?.endCoordinates?.height ?? 0);
+      setKeyboardHeight(nextHeight);
+    });
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
+
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+      setKeyboardHeight(0);
+    };
+  }, [visible]);
+
+  const effectiveKeyboardHeight = visible ? keyboardHeight : 0;
+  const isKeyboardOpen = effectiveKeyboardHeight > 0;
+  // Inside <Modal statusBarTranslucent> on Android, Dialog windows do not auto-resize
+  // with MainActivity's adjustResize; applying bottom clearance lifts the sheet cleanly
+  // above the software keyboard on both Android and iOS without double-offsetting.
+  const androidModalKeyboardLift =
+    Platform.OS === 'android' && isKeyboardOpen
+      ? Math.min(
+          effectiveKeyboardHeight,
+          Dimensions.get('window').height * 0.55
+        )
+      : 0;
 
   return (
     <Modal
@@ -43,24 +89,39 @@ export function BottomSheet({
     >
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        style={styles.root}
+        keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 20}
+        style={[
+          styles.root,
+          androidModalKeyboardLift > 0
+            ? { paddingBottom: androidModalKeyboardLift }
+            : null,
+        ]}
       >
         <Pressable
           style={[
             styles.backdrop,
             { backgroundColor: theme.colors.overlayBackdrop },
           ]}
-          onPress={onClose}
+          onPress={() => {
+            if (isKeyboardOpen) {
+              Keyboard.dismiss();
+            } else {
+              onClose();
+            }
+          }}
           accessibilityLabel={t('common:actions.dismiss')}
         />
 
         <View
           style={[
             styles.sheet,
+            isKeyboardOpen ? styles.sheetKeyboardOpen : null,
             {
               backgroundColor: theme.colors.surface,
               borderColor: theme.colors.borderDefault,
-              paddingBottom: Math.max(insets.bottom, 20) + 8,
+              paddingBottom: isKeyboardOpen
+                ? 8
+                : Math.max(insets.bottom, 20) + 8,
             },
             theme.shadows.sheet,
           ]}
@@ -113,14 +174,27 @@ export function BottomSheet({
             </Pressable>
           </View>
 
-          <ScrollView
-            bounces={false}
-            keyboardShouldPersistTaps="handled"
-            showsVerticalScrollIndicator={false}
-            contentContainerStyle={styles.body}
-          >
-            {children}
-          </ScrollView>
+          <View style={styles.scrollViewport} collapsable={false}>
+            <ScrollView
+              ref={scrollViewRef}
+              bounces={false}
+              keyboardShouldPersistTaps="handled"
+              automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}
+              showsVerticalScrollIndicator={false}
+              scrollEventThrottle={16}
+              onScroll={
+                onScrollOffsetChange
+                  ? (ev) => onScrollOffsetChange(ev.nativeEvent.contentOffset.y)
+                  : undefined
+              }
+              contentContainerStyle={[
+                styles.body,
+                isKeyboardOpen ? styles.bodyKeyboardOpen : null,
+              ]}
+            >
+              {children}
+            </ScrollView>
+          </View>
         </View>
       </KeyboardAvoidingView>
     </Modal>
@@ -146,9 +220,16 @@ const styles = StyleSheet.create({
     borderLeftWidth: 1,
     borderRightWidth: 1,
     maxHeight: '86%',
+    flexShrink: 1,
     width: '100%',
     maxWidth: 640,
     alignSelf: 'center',
+  },
+  sheetKeyboardOpen: {
+    maxHeight: '92%',
+  },
+  scrollViewport: {
+    flexShrink: 1,
   },
   handleRow: {
     alignItems: 'center',
@@ -186,6 +267,9 @@ const styles = StyleSheet.create({
   body: {
     paddingHorizontal: 20,
     paddingTop: 16,
-    paddingBottom: 8,
+    paddingBottom: 16,
+  },
+  bodyKeyboardOpen: {
+    paddingBottom: 110,
   },
 });

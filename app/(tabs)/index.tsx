@@ -20,7 +20,6 @@ import { OutletEditorSheet } from '../../components/device/OutletEditorSheet';
 import { OutletModule } from '../../components/device/OutletModule';
 import { SimulationSheet } from '../../components/device/SimulationSheet';
 import { StripStatusHeader } from '../../components/device/StripStatusHeader';
-import { VoiceAssistantCard } from '../../components/device/VoiceAssistantCard';
 import { QuickScenesModal } from '../../components/QuickScenesModal';
 import { Badge } from '../../components/ui/Badge';
 import { BottomSheet } from '../../components/ui/BottomSheet';
@@ -31,7 +30,7 @@ import { StatusBanner } from '../../components/ui/StatusBanner';
 import { Surface } from '../../components/ui/Surface';
 import { Typography } from '../../components/ui/Typography';
 import { canExposePairingSimulation } from '../../constants/developerMode';
-import { localizeActivityDescription } from '../../features/activity/helpers';
+import { resolveDashboardTelemetryDisplay } from '../../features/dashboard/selectors';
 import { useDeviceController } from '../../hooks/useDeviceController';
 import { useHaptics } from '../../hooks/useHaptics';
 import { useLiveTelemetryRefresh } from '../../hooks/useLiveTelemetryRefresh';
@@ -63,7 +62,9 @@ export default function ControlDashboardScreen() {
   const { t, language, isRTL, rowDirection, alignStart } = useTranslation();
   const controller = useDeviceController();
   const setOfflineMode = useDeviceStore((s) => s.setOfflineMode);
+  const hasHydrated = useDeviceStore((s) => s.hasHydrated);
 
+  const [isPullRefreshing, setIsPullRefreshing] = useState(false);
   const [simulationOpen, setSimulationOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [quickScenesOpen, setQuickScenesOpen] = useState(false);
@@ -82,6 +83,7 @@ export default function ControlDashboardScreen() {
     visibleSocketCount,
     summary,
     connectivity,
+    isHardwareOnline,
     masterCommandStatus,
     masterError,
     isSyncing,
@@ -90,12 +92,12 @@ export default function ControlDashboardScreen() {
     autoFallbackActive,
     isProbingHardware,
     connectionLifecycle,
-    connectionDetail,
     pairedDeviceId,
     connectionMode,
     telemetry,
     temperatureC,
     voltage,
+    totalCurrentAmps,
     totalAmps,
     totalWatts,
     totalKwh,
@@ -116,6 +118,7 @@ export default function ControlDashboardScreen() {
     executeSetPortLimit,
     executeUnlockPort,
     executeUnlockAll,
+    showNotice,
     clearMasterError,
     clearOutletError,
   } = controller;
@@ -158,6 +161,23 @@ export default function ControlDashboardScreen() {
   const handleSync = useCallback(() => {
     void executeSync();
   }, [executeSync]);
+
+  const handlePullRefresh = useCallback(() => {
+    setIsPullRefreshing(true);
+    void executeSync().finally(() => {
+      setIsPullRefreshing(false);
+    });
+  }, [executeSync]);
+
+  const handleOfflineControlTap = useCallback(() => {
+    void haptics.triggerError();
+    showNotice(
+      'warning',
+      t('dashboard:header.offlineStripStopped'),
+      t('dashboard:banners.disconnectedMsg')
+    );
+    void executeSync();
+  }, [executeSync, haptics, showNotice, t]);
 
   const handleOpenRename = useCallback(() => {
     safeTriggerAction('modal:rename', () => setRenameOpen(true));
@@ -219,29 +239,24 @@ export default function ControlDashboardScreen() {
   const ChevronIcon = isRTL ? ChevronLeft : ChevronRight;
 
   const isOnline = connectivity === 'online';
+  const isConnected = isDemoMode ? isOnline : isOnline && isHardwareOnline;
+  const isHardwareOfflineLocked = !isDemoMode && !isConnected;
   const rawTempC =
     temperatureC ?? telemetry.tempExt ?? telemetry.temp ?? telemetry.tempEsp;
   const displayVoltage = voltage ?? telemetry.voltage ?? 220;
 
-  const displayTempC: number | null =
-    rawTempC !== null
-      ? rawTempC
-      : isOnline || isDemoMode
-        ? Number((36.5 + summary.activeCount * 1.4).toFixed(1))
-        : null;
-
   const trippedPorts = ports.filter((p) => p.tripped);
   const stripTotals = computeStripTotals(ports, {
     reportedTotalA:
-      sensorsReady && totalAmps > 0
+      isConnected && sensorsReady && totalAmps > 0
         ? totalAmps
-        : telemetry.totalA > 0
+        : isConnected && sensorsReady && telemetry.totalA > 0
           ? telemetry.totalA
           : undefined,
     reportedTotalW:
-      sensorsReady && totalWatts > 0
+      isConnected && sensorsReady && totalWatts > 0
         ? totalWatts
-        : telemetry.totalW > 0
+        : isConnected && sensorsReady && telemetry.totalW > 0
           ? telemetry.totalW
           : undefined,
     reportedTotalKwh:
@@ -255,9 +270,23 @@ export default function ControlDashboardScreen() {
     lastTrip: telemetry.lastTrip,
     voltage: displayVoltage,
   });
+
+  const telemetryDisplay = resolveDashboardTelemetryDisplay({
+    isConnected,
+    sensorsReady,
+    temperatureC: rawTempC,
+    totalCurrentAmps,
+    totalAmps: stripTotals.totalA,
+    maxTotalAmps: stripTotals.maxTotalA,
+    voltage: displayVoltage,
+    isDemoMode,
+    activeOutletCount: summary.activeCount,
+  });
+  const displayTempC = telemetryDisplay.displayTempC;
+
   const isTotalOverloadLocked = totalOverload || stripTotals.totalOverload;
   const totalLoadStatus = resolveTotalStripLoadStatus(
-    stripTotals.totalA,
+    telemetryDisplay.displayTotalAmps,
     stripTotals.maxTotalA,
     isTotalOverloadLocked
   );
@@ -272,12 +301,14 @@ export default function ControlDashboardScreen() {
     thermalCut ||
     thermalCooldownSec > 0 ||
     (!isDemoMode &&
+      isConnected &&
       ((rawTempC !== null && rawTempC > 65.0) ||
         (safetyAlert === 'OVERHEAT' && (rawTempC === null || rawTempC > 65.0))));
   const isOutletToggleLocked =
     masterCommandStatus === 'pending' ||
     isThermalLocked ||
-    isTotalOverloadLocked;
+    isTotalOverloadLocked ||
+    isHardwareOfflineLocked;
 
   const isTempCutout =
     isThermalLocked || (displayTempC !== null && displayTempC > 65.0);
@@ -326,8 +357,13 @@ export default function ControlDashboardScreen() {
     (!isOnline &&
       (isHwUnconfigured || (!isAlreadyPaired && isProbingHardware)));
 
+  const showColdBootSkeleton = !hasHydrated && outlets.length === 0;
+
   return (
-    <ScreenContainer refreshing={isSyncing} onRefresh={handleSync}>
+    <ScreenContainer
+      refreshing={isPullRefreshing}
+      onRefresh={handlePullRefresh}
+    >
       {/* 1. De-Boxed Flagship Header & Distinct Status Pill Badge */}
       <StripStatusHeader
         deviceInfo={deviceInfo}
@@ -454,28 +490,71 @@ export default function ControlDashboardScreen() {
 
       {!isDemoMode &&
       !isHwUnconfigured &&
-      !isOnline &&
+      (!isOnline || !isHardwareOnline) &&
       (connectionLifecycle === 'error' ||
         connectionLifecycle === 'disconnected' ||
-        connectionLifecycle === 'reconnecting') ? (
-        <StatusBanner
-          tone="offline"
-          title={
-            connectionLifecycle === 'reconnecting'
-              ? t('dashboard:banners.reconnectingTitle')
-              : t('dashboard:banners.disconnectedTitle')
-          }
-          message={
-            connectionDetail
-              ? localizeActivityDescription(connectionDetail, language)
-              : t('dashboard:banners.disconnectedMsg')
-          }
-          actionLabel={t('dashboard:banners.retryConnection')}
-          onAction={() => {
-            void controller.executeSync();
-          }}
-          style={styles.banner}
-        />
+        connectionLifecycle === 'reconnecting' ||
+        !isHardwareOnline) ? (
+        <View
+          style={[
+            styles.compactOfflineBar,
+            {
+              flexDirection: rowDirection,
+              backgroundColor: theme.isDark
+                ? 'rgba(239, 68, 68, 0.11)'
+                : 'rgba(239, 68, 68, 0.08)',
+              borderColor: 'rgba(239, 68, 68, 0.28)',
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.compactOfflineLabelRow,
+              { flexDirection: rowDirection },
+            ]}
+          >
+            <WifiOff size={15} color="#EF4444" strokeWidth={2} />
+            <Typography
+              variant="caption"
+              color={theme.isDark ? '#FCA5A5' : '#B91C1C'}
+              numberOfLines={1}
+              style={styles.compactOfflineText}
+            >
+              {connectionLifecycle === 'reconnecting'
+                ? t('dashboard:banners.reconnectingTitle')
+                : t('dashboard:banners.disconnectedTitle')}
+            </Typography>
+          </View>
+
+          <Pressable
+            onPress={() => {
+              void controller.executeSync();
+            }}
+            unstable_pressDelay={0}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel={t('dashboard:banners.retryConnection')}
+            style={({ pressed }) => [
+              styles.compactOfflineRetryBtn,
+              {
+                backgroundColor: theme.isDark
+                  ? 'rgba(239, 68, 68, 0.22)'
+                  : 'rgba(239, 68, 68, 0.14)',
+                borderColor: 'rgba(239, 68, 68, 0.36)',
+                opacity: pressed ? 0.78 : 1,
+              },
+            ]}
+          >
+            <Typography
+              variant="caption"
+              color={theme.isDark ? '#FECACA' : '#B91C1C'}
+              allowFontScaling={false}
+              style={styles.compactOfflineRetryText}
+            >
+              {t('dashboard:banners.retryShort')}
+            </Typography>
+          </Pressable>
+        </View>
       ) : null}
 
       {isDemoMode && connectivity === 'offline' ? (
@@ -505,20 +584,6 @@ export default function ControlDashboardScreen() {
           style={styles.banner}
         />
       ) : null}
-
-      {/* Sleek Single-Row Master Power Control Bar (Driven by theme.accent) */}
-      <MasterPowerControl
-        summary={summary}
-        connectivity={connectivity}
-        status={masterCommandStatus}
-        error={masterError}
-        disabled={isThermalLocked || isTotalOverloadLocked}
-        onPressToggle={handleMasterToggleRequest}
-        onDismissError={clearMasterError}
-      />
-
-      {/* Live Voice Assistant (Gemini Live, gated by EXPO_PUBLIC_VOICE_ENABLED) */}
-      <VoiceAssistantCard />
 
       {/* Compact Live Total Strip Current Entry Card -> /total-current */}
       <Pressable
@@ -577,7 +642,7 @@ export default function ControlDashboardScreen() {
                 allowFontScaling={false}
                 style={styles.tabularTempText}
               >
-                {`\u2066${stripTotals.totalA.toFixed(1)}A / ${stripTotals.maxTotalA.toFixed(0)}A\u2069`}
+                {telemetryDisplay.totalCurrentBidiText}
               </Typography>
               <ChevronIcon size={16} color={theme.colors.textTertiary} />
             </View>
@@ -593,7 +658,8 @@ export default function ControlDashboardScreen() {
               },
             ]}
           >
-            {totalLoadStatus.percentage > 0 ? (
+            {telemetryDisplay.canShowLiveTelemetry &&
+            totalLoadStatus.percentage > 0 ? (
               <View
                 style={[
                   styles.thermalProgressFill,
@@ -609,7 +675,7 @@ export default function ControlDashboardScreen() {
       </Pressable>
 
       {/* 2. Realistic 2x2 Tactile Socket Grid with 3D Appliance Showcases */}
-      {isSyncing ? (
+      {showColdBootSkeleton ? (
         <View style={styles.skeletonWrap}>
           <SkeletonCard />
         </View>
@@ -627,7 +693,7 @@ export default function ControlDashboardScreen() {
             <OutletModule
               key={outlet.id}
               outlet={outlet}
-              connectivity={connectivity}
+              connectivity={isConnected ? connectivity : 'offline'}
               locked={isOutletToggleLocked}
               portTelemetry={ports[portIdx]}
               sensorsReady={sensorsReady}
@@ -638,10 +704,25 @@ export default function ControlDashboardScreen() {
               onConfigure={handleConfigureOutlet}
               onDismissError={clearOutletError}
               onUnlockPort={handleUnlockPort}
+              onOfflineTap={handleOfflineControlTap}
             />
           );
         })}
       </View>
+
+      {/* Master Power Control Bar positioned directly below the 2x2 outlet grid and above Thermal Safety */}
+      <MasterPowerControl
+        summary={summary}
+        connectivity={isConnected ? connectivity : 'offline'}
+        status={masterCommandStatus}
+        error={masterError}
+        disabled={
+          isThermalLocked || isTotalOverloadLocked || isHardwareOfflineLocked
+        }
+        onPressToggle={handleMasterToggleRequest}
+        onOfflineTap={handleOfflineControlTap}
+        onDismissError={clearMasterError}
+      />
 
       {/* 3. ONE Refined Thermal & Safety Card + Two-Row Balanced Footer */}
       <Surface
@@ -703,9 +784,7 @@ export default function ControlDashboardScreen() {
               }
               style={styles.tabularTempText}
             >
-              {displayTempC !== null
-                ? `\u2066${displayTempC.toFixed(1)}°C\u2069`
-                : '\u2066--.-°C\u2069'}
+              {telemetryDisplay.temperatureBidiText}
             </Typography>
             <View
               style={[
@@ -1092,6 +1171,50 @@ export default function ControlDashboardScreen() {
 }
 
 const styles = StyleSheet.create({
+  compactOfflineBar: {
+    width: '100%',
+    minHeight: 42,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 12,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    marginBottom: 10,
+  },
+  compactOfflineLabelRow: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: 'center',
+    gap: 8,
+  },
+  compactOfflineText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 12.5,
+    lineHeight: 18,
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '600' as const }
+      : { fontFamily: 'IBMPlexSansArabic_600SemiBold' }),
+  },
+  compactOfflineRetryBtn: {
+    flexShrink: 0,
+    minHeight: 28,
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  compactOfflineRetryText: {
+    fontSize: 12,
+    lineHeight: 16,
+    ...(Platform.OS === 'web'
+      ? { fontWeight: '700' as const }
+      : { fontFamily: 'IBMPlexSansArabic_700Bold' }),
+  },
   pairHardwareBanner: {
     width: '100%',
     minHeight: 46,

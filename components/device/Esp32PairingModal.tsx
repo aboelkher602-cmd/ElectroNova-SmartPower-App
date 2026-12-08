@@ -1,3 +1,4 @@
+import { useRouter } from 'expo-router';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -19,20 +20,38 @@ import {
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Dimensions,
+  Keyboard,
+  Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   TextInput,
   View,
 } from 'react-native';
 import { canExposePairingSimulation } from '../../constants/developerMode';
+import {
+  getOrCreateSmartnestMqttClientId,
+  getPrimarySmartnestDeviceId,
+  resolveDynamicSmartnestOutletMap,
+  SMARTNEST_DEFAULT_ENDPOINT,
+} from '../../constants/smartnest';
 import { useHaptics } from '../../hooks/useHaptics';
 import { useTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
 import {
+  buildSmartnestConnectionConfig,
+  credentialStorage,
+  resolveSmartnestCredentialsWithDefaults,
+} from '../../services/credentialStorage';
+import { deviceConnectionService } from '../../services/deviceConnectionService';
+import {
   claimDevice,
+  normalizeClaimedDeviceRow,
   type ClaimedDevice,
 } from '../../services/deviceRegistryService';
 import {
+  bindToSoftApWifi,
   buildEsp32ProvisionPayload,
   createSimulatedEsp32Info,
   discoverEsp32SoftAp,
@@ -41,8 +60,10 @@ import {
   normalizeSmartnestDeviceIdsTuple,
   provisionEsp32SoftAp,
   provisionEsp32Wifi,
+  resolveEffectiveSmartnestProvisionBundle,
   resolveStoredSmartnestProvisionBundle,
   scanEsp32WifiNetworks,
+  unbindNetwork,
   validateEsp32DiscoveryInfo,
   type Esp32ProvisionRequestBody,
   type Esp32ScannedWifiNetwork,
@@ -53,7 +74,9 @@ import {
   ANDROID_INTERNET_PANEL_ACTION,
   AUTO_RECONNECT_PROGRESS_MESSAGE_AR,
   autoReconnectToHomeWifiAfterProvision,
+  checkPhoneInternetReachability,
   openAndroidInternetConnectivityPanel,
+  subscribeToPhoneNetworkMonitor,
 } from '../../services/wifiReconnectService';
 import { useAuthStore } from '../../store/authStore';
 import { useDeviceStore } from '../../store/useDeviceStore';
@@ -63,6 +86,7 @@ import {
   presentError,
   type DeveloperDiagnosticInfo,
 } from '../../utils/errorPresenter';
+import { safeNavigate } from '../../utils/safeNavigate';
 import { Badge } from '../ui/Badge';
 import { BottomSheet } from '../ui/BottomSheet';
 import { Button } from '../ui/Button';
@@ -77,6 +101,7 @@ export {
   ANDROID_INTERNET_PANEL_ACTION,
   AUTO_RECONNECT_PROGRESS_MESSAGE_AR,
   autoReconnectToHomeWifiAfterProvision,
+  bindToSoftApWifi,
   buildEsp32ProvisionPayload,
   createSimulatedEsp32Info,
   discoverEsp32SoftAp,
@@ -86,8 +111,10 @@ export {
   openAndroidInternetConnectivityPanel,
   provisionEsp32SoftAp,
   provisionEsp32Wifi,
+  resolveEffectiveSmartnestProvisionBundle,
   resolveStoredSmartnestProvisionBundle,
   scanEsp32WifiNetworks,
+  unbindNetwork,
   validateEsp32DiscoveryInfo,
   type Esp32ProvisionRequestBody,
   type Esp32ScannedWifiNetwork,
@@ -108,17 +135,21 @@ export function Esp32PairingModal({
   onClose,
   onPairedSuccess,
 }: Esp32PairingModalProps) {
+  const router = useRouter();
   const theme = useTheme();
   const haptics = useHaptics();
   const { t, isRTL, rowDirection, alignStart, textAlign } = useTranslation();
 
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const authUserId = useAuthStore((s) => s.user?.id);
   const isSigningIn = useAuthStore((s) => s.isLoading);
   const signInWithGoogle = useAuthStore((s) => s.signInWithGoogle);
 
   const pairSmartnestDevice = useDeviceStore((s) => s.pairSmartnestDevice);
   const showNotice = useDeviceStore((s) => s.showNotice);
   const isDemoMode = useDeviceStore((s) => s.isDemoMode);
+  const espOnline = useDeviceStore((s) => s.espOnline);
+  const mqttConnected = useDeviceStore((s) => s.mqttConnected);
   const transportEnvironment = useDeviceStore((s) => s.transportEnvironment);
   const developerMode = usePreferencesStore((s) => s.developerMode);
 
@@ -165,33 +196,197 @@ export function Esp32PairingModal({
     useState(false);
   const [espVerifiedAfterProvision, setEspVerifiedAfterProvision] =
     useState(false);
+  const [provisionDone, setProvisionDone] = useState(false);
   const passwordInputRef =
     useRef<React.ComponentRef<typeof TextInput> | null>(null);
+  const sheetScrollRef =
+    useRef<React.ComponentRef<typeof ScrollView> | null>(null);
+  const sheetScrollOffsetRef = useRef(0);
+  const ssidFieldWrapRef = useRef<React.ComponentRef<typeof View> | null>(null);
+  const passwordFieldWrapRef =
+    useRef<React.ComponentRef<typeof View> | null>(null);
+  const stripNameFieldWrapRef =
+    useRef<React.ComponentRef<typeof View> | null>(null);
+  const activeFocusedWrapRef = useRef<
+    React.RefObject<React.ComponentRef<typeof View> | null> | null
+  >(null);
+
+  const scrollFieldAboveKeyboard = useCallback(
+    (
+      fieldRef: React.RefObject<React.ComponentRef<typeof View> | null>,
+      kbHeightHint = 300
+    ) => {
+      const node = fieldRef.current;
+      if (!node || typeof node.measureInWindow !== 'function') {
+        return;
+      }
+      node.measureInWindow(
+        (_x: number, fieldY: number, _w: number, fieldHeight: number) => {
+          if (!Number.isFinite(fieldY) || fieldHeight <= 0) return;
+          const winHeight = Dimensions.get('window').height;
+          const safeBottomY = winHeight - Math.max(kbHeightHint, 260) - 44;
+          const fieldBottomY = fieldY + fieldHeight;
+          if (fieldBottomY > safeBottomY) {
+            const delta = fieldBottomY - safeBottomY + 28;
+            sheetScrollRef.current?.scrollTo({
+              y: Math.max(0, sheetScrollOffsetRef.current + delta),
+              animated: true,
+            });
+          }
+        }
+      );
+    },
+    []
+  );
+
+  const handleStep3InputFocus = useCallback(
+    (fieldRef: React.RefObject<React.ComponentRef<typeof View> | null>) => {
+      activeFocusedWrapRef.current = fieldRef;
+      setTimeout(() => {
+        scrollFieldAboveKeyboard(fieldRef, 300);
+      }, 120);
+      setTimeout(() => {
+        scrollFieldAboveKeyboard(fieldRef, 320);
+      }, 300);
+    },
+    [scrollFieldAboveKeyboard]
+  );
+
+  useEffect(() => {
+    if (!visible) {
+      activeFocusedWrapRef.current = null;
+      return;
+    }
+    const showEvent =
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const sub = Keyboard.addListener(showEvent, (evt) => {
+      const kbHeight = evt?.endCoordinates?.height ?? 300;
+      const focusedRef = activeFocusedWrapRef.current;
+      if (focusedRef) {
+        setTimeout(() => {
+          scrollFieldAboveKeyboard(focusedRef, kbHeight);
+        }, 60);
+      }
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [visible, scrollFieldAboveKeyboard]);
 
   // Step 4 Claim & Go Live state
   const [isClaiming, setIsClaiming] = useState(false);
+  const completingStep4Ref = useRef(false);
+  const pendingUnconfirmedDropRef = useRef(false);
+  const loggedModalOpenRef = useRef(false);
+
+  const bundleTupleToOutletMap = useCallback(
+    (bundle?: Esp32SmartnestProvisionBundle | null) =>
+      resolveDynamicSmartnestOutletMap({
+        userInput: bundle?.deviceIds,
+        runtimeState: useDeviceStore.getState().smartnestOutletDeviceIds,
+        allowInitialDefaultFallback:
+          !credentialStorage.wasCredentialsExplicitlyCleared(),
+      }),
+    []
+  );
+
+  const stageSmartnestConfigForProvisioning = useCallback(
+    async (
+      bundle: Esp32SmartnestProvisionBundle | null,
+      hardwareDeviceId?: string
+    ) => {
+      const existingConfig = await credentialStorage.getConnectionConfig();
+      const existingCreds = await credentialStorage.getCredentials();
+      const hasPersistedCreds = await credentialStorage.hasPersistedCredentials();
+      const allowFallbackDefaults =
+        !credentialStorage.wasCredentialsExplicitlyCleared();
+
+      const resolvedOutletMap = resolveDynamicSmartnestOutletMap({
+        persistedStorage: existingConfig.smartnestOutletDeviceIds,
+        runtimeState: useDeviceStore.getState().smartnestOutletDeviceIds,
+        discoveredDeviceIds: bundle?.deviceIds,
+        allowInitialDefaultFallback: allowFallbackDefaults,
+      });
+
+      const stagedConfig = buildSmartnestConnectionConfig({
+        deviceId:
+          getPrimarySmartnestDeviceId(resolvedOutletMap) ??
+          hardwareDeviceId ??
+          existingConfig.deviceId,
+        smartnestOutletDeviceIds: resolvedOutletMap,
+        endpointUrlOverride:
+          existingConfig.protocol === 'smartnest' &&
+          existingConfig.endpointUrl.trim()
+            ? existingConfig.endpointUrl.trim()
+            : SMARTNEST_DEFAULT_ENDPOINT,
+        useDefaultOutletIdsWhenEmpty: allowFallbackDefaults,
+      });
+
+      await credentialStorage.saveConnectionConfig(stagedConfig);
+
+      const effectiveCreds = resolveSmartnestCredentialsWithDefaults(
+        existingCreds.username && existingCreds.passwordOrToken
+          ? existingCreds
+          : bundle
+            ? {
+                username: bundle.username,
+                passwordOrToken: bundle.apiKey,
+              }
+            : undefined,
+        { allowFallbackDefaults: true }
+      );
+
+      if (effectiveCreds.username && effectiveCreds.passwordOrToken) {
+        await credentialStorage.saveCredentials(effectiveCreds, {
+          rememberOnDevice: hasPersistedCreds || true,
+        });
+      }
+
+      return { stagedConfig, effectiveCreds, resolvedOutletMap };
+    },
+    []
+  );
 
   const refreshSmartnestLinkStatus = useCallback(async () => {
-    const bundle = await resolveStoredSmartnestProvisionBundle(
-      discoveredInfo?.deviceId
+    const bundle = await resolveEffectiveSmartnestProvisionBundle(
+      discoveredInfo?.deviceId,
+      discoveredInfo?.smartnestDeviceIds,
+      useDeviceStore.getState().smartnestOutletDeviceIds
     );
     setSmartnestBundle(bundle);
-  }, [discoveredInfo?.deviceId]);
+  }, [discoveredInfo?.deviceId, discoveredInfo?.smartnestDeviceIds]);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible) {
+      loggedModalOpenRef.current = false;
+      return;
+    }
+    if (!loggedModalOpenRef.current) {
+      loggedModalOpenRef.current = true;
+      deviceConnectionService.logDiagnostic(
+        'CONN',
+        `[PAIRING STEP 1/4] Opened ESP32 provisioning wizard (clientId=${getOrCreateSmartnestMqttClientId()})`
+      );
+    }
     let cancelled = false;
-    void resolveStoredSmartnestProvisionBundle(discoveredInfo?.deviceId).then(
-      (bundle) => {
-        if (!cancelled) {
-          setSmartnestBundle(bundle);
-        }
+    void resolveEffectiveSmartnestProvisionBundle(
+      discoveredInfo?.deviceId,
+      discoveredInfo?.smartnestDeviceIds,
+      useDeviceStore.getState().smartnestOutletDeviceIds
+    ).then((bundle) => {
+      if (!cancelled) {
+        setSmartnestBundle(bundle);
       }
-    );
+    });
     return () => {
       cancelled = true;
     };
-  }, [visible, step, discoveredInfo?.deviceId]);
+  }, [
+    visible,
+    step,
+    discoveredInfo?.deviceId,
+    discoveredInfo?.smartnestDeviceIds,
+  ]);
 
   const handleSmartnestConnected = useCallback(
     (result: SmartnestCapturePersistResult) => {
@@ -231,6 +426,8 @@ export function Esp32PairingModal({
     setRequiresWifiPanelFallback(false);
     setEspVerifiedAfterProvision(false);
     setIsClaiming(false);
+    completingStep4Ref.current = false;
+    pendingUnconfirmedDropRef.current = false;
   };
 
   const handleClose = () => {
@@ -266,26 +463,37 @@ export function Esp32PairingModal({
     setDiscoveredInfo(null);
 
     try {
-      const res = await discoverEsp32SoftAp();
+      const res = await discoverEsp32SoftAp({
+        inspectPhoneNetwork: checkPhoneInternetReachability,
+      });
       if (res.info) {
         setDiscoveredInfo(res.info);
       }
       if (!res.ok) {
         haptics.triggerError();
         setBlockedByClaimGuard(res.blockedByClaimGuard);
+        const failCode = res.blockedByClaimGuard
+          ? 'ALREADY_CLAIMED_ON_HARDWARE'
+          : res.possibleMobileDataRouting
+            ? 'SOFTAP_MOBILE_DATA_ROUTING'
+            : 'SOFTAP_UNREACHABLE';
+        deviceConnectionService.logDiagnostic(
+          'DROP',
+          `[PAIRING STEP 2/4] ESP32 discovery failed (${failCode}): ${res.errorMessage ?? 'GET http://192.168.4.1/info unreachable'}`
+        );
         const presented = presentError({
           subsystem: 'Provisioning',
           userMessage:
             res.errorMessage ??
             t(
-              allowPairingSimulation
-                ? 'settings:pairing.errors.softApUnreachableDev'
-                : 'settings:pairing.errors.softApUnreachable'
+              res.possibleMobileDataRouting
+                ? 'settings:pairing.errors.softApMobileDataHint'
+                : allowPairingSimulation
+                  ? 'settings:pairing.errors.softApUnreachableDev'
+                  : 'settings:pairing.errors.softApUnreachable'
             ),
           rawError: res.errorMessage ?? 'GET http://192.168.4.1/info unreachable',
-          code: res.blockedByClaimGuard
-            ? 'ALREADY_CLAIMED_ON_HARDWARE'
-            : 'SOFTAP_UNREACHABLE',
+          code: failCode,
           topic: 'http://192.168.4.1/info',
           developerMode,
         });
@@ -293,6 +501,10 @@ export function Esp32PairingModal({
         setStepDiagnostic(presented.diagnostic);
         return;
       }
+      deviceConnectionService.logDiagnostic(
+        'CONN',
+        `[PAIRING STEP 2/4] Discovered ESP32 deviceId=${res.info?.deviceId ?? 'unknown'} fw=${res.info?.firmwareVersion ?? 'unknown'} mac=${res.info?.mac ?? 'unknown'}`
+      );
       haptics.triggerSuccess();
     } finally {
       setIsScanning(false);
@@ -354,15 +566,42 @@ export function Esp32PairingModal({
     );
 
     try {
+      // Always freshly resolve dynamic Smartnest credentials + 4 outlet Device IDs
+      // (user input / SecureStore / active runtime store / ESP32 /info) BEFORE POST /provision
+      // so the ESP32 receives complete credentials before switching channels & rebooting.
+      const freshlyResolvedBundle =
+        await resolveEffectiveSmartnestProvisionBundle(
+          activeDiscoveredInfo?.deviceId,
+          activeDiscoveredInfo?.smartnestDeviceIds,
+          useDeviceStore.getState().smartnestOutletDeviceIds
+        );
+      const effectiveBundle = freshlyResolvedBundle ?? smartnestBundle;
+      if (effectiveBundle) {
+        setSmartnestBundle(effectiveBundle);
+      }
+      const activeClientId = getOrCreateSmartnestMqttClientId();
+
+      deviceConnectionService.logDiagnostic(
+        'CONN',
+        `[PAIRING STEP 3/4] Sending POST http://192.168.4.1/provision (ssid="${trimmedSsid}", hasSmartnest=${Boolean(effectiveBundle?.username && effectiveBundle?.apiKey)}, outlets=${effectiveBundle ? effectiveBundle.deviceIds.filter((id) => id.trim().length > 0).length : 0}, clientId=${activeClientId})`
+      );
+
       const res = await provisionEsp32Wifi({
         ssid: trimmedSsid,
         password: wifiPassword,
+        smartnest: effectiveBundle,
         fallbackDeviceId: activeDiscoveredInfo?.deviceId,
         isSimulated: isSim,
+        wasSoftApVerifiedInSession: Boolean(activeDiscoveredInfo),
+        verifyTransitionOnDrop: true,
       });
 
       if (!res.ok) {
         haptics.triggerError();
+        deviceConnectionService.logDiagnostic(
+          'DROP',
+          `[PAIRING STEP 3/4] POST /provision rejected (${res.errorCode ?? 'PROVISION_FAILED'}): ${res.errorMessage ?? 'failed'}`
+        );
         const presented = presentError({
           subsystem: res.errorCode === 'WIFI_AUTH_FAILED' ? 'WiFi' : 'Provisioning',
           userMessage:
@@ -378,9 +617,26 @@ export function Esp32PairingModal({
         return;
       }
 
-      // Requirement 5: Immediately after /provision returns 200 OK, unbind SoftAP,
-      // programmatically reconnect to home Wi-Fi, poll NetInfo + internet up to 15s,
-      // and reconnect MQTT to Smartnest.
+      if (res.connectionDroppedDuringTransition) {
+        deviceConnectionService.logDiagnostic(
+          'CONN',
+          `[PAIRING STEP 3/4] SoftAP HTTP connection dropped during ESP32 Wi-Fi switch/reboot (handlePostProvision) — verifying online state on Smartnest`
+        );
+      } else {
+        deviceConnectionService.logDiagnostic(
+          'CONN',
+          `[PAIRING STEP 3/4] POST /provision acknowledged (200 OK) — switching phone back to home Wi-Fi`
+        );
+      }
+
+      const { resolvedOutletMap } = await stageSmartnestConfigForProvisioning(
+        effectiveBundle,
+        activeDiscoveredInfo?.deviceId
+      );
+
+      // Requirement 5: Immediately after /provision succeeds (or transitions into STA reboot),
+      // unbind SoftAP, programmatically reconnect to home Wi-Fi, poll NetInfo + internet,
+      // and connect MQTT to Smartnest.
       setIsProvisioning(false);
       setIsAutoReconnectingWifi(true);
       setAutoReconnectMessage(AUTO_RECONNECT_PROGRESS_MESSAGE_AR);
@@ -398,9 +654,11 @@ export function Esp32PairingModal({
       });
 
       setIsAutoReconnectingWifi(false);
-      setEspVerifiedAfterProvision(reconnectOutcome.espVerifiedOnline);
 
       if (reconnectOutcome.requiresManualPanelFallback) {
+        pendingUnconfirmedDropRef.current = Boolean(
+          res.connectionDroppedDuringTransition
+        );
         setRequiresWifiPanelFallback(true);
         const presented = presentError({
           subsystem: 'WiFi',
@@ -417,6 +675,54 @@ export function Esp32PairingModal({
         return;
       }
 
+      const liveEspOnline =
+        reconnectOutcome.espVerifiedOnline ||
+        useDeviceStore.getState().espOnline;
+
+      // If /provision dropped without HTTP 200 AND neither MQTT connected nor ESP32 came online,
+      // surface a genuine PROVISION_FAILED error. If internet + MQTT connected cleanly, proceed
+      // to Step 4 where the live ESP32 online watcher auto-completes as soon as DHCP + MQTT settle.
+      if (
+        res.connectionDroppedDuringTransition &&
+        !liveEspOnline &&
+        !reconnectOutcome.mqttConnected
+      ) {
+        haptics.triggerError();
+        deviceConnectionService.logDiagnostic(
+          'DROP',
+          `[PAIRING STEP 3/4] Unconfirmed /provision drop did not appear online on Smartnest — surfacing PROVISION_FAILED`
+        );
+        const presented = presentError({
+          subsystem: 'Provisioning',
+          userMessage: t('settings:pairing.errors.softApUnreachable'),
+          rawError:
+            'POST /provision dropped and neither MQTT nor ESP32 came online on Smartnest within verification window',
+          code: 'PROVISION_FAILED',
+          topic: 'http://192.168.4.1/provision',
+          payload: JSON.stringify({ ssid: trimmedSsid }),
+          developerMode,
+        });
+        setStepError(presented.userMessage);
+        setStepDiagnostic(presented.diagnostic);
+        return;
+      }
+
+      pendingUnconfirmedDropRef.current = false;
+      setEspVerifiedAfterProvision(liveEspOnline);
+
+      if (activeDiscoveredInfo && !isSim && !reconnectOutcome.mqttConnected) {
+        void pairSmartnestDevice({
+          deviceId: activeDiscoveredInfo.deviceId,
+          name: customStripName.trim() || undefined,
+          firmwareVersion: activeDiscoveredInfo.firmwareVersion,
+          smartnestOutletDeviceIds: resolvedOutletMap,
+        }).catch(() => {});
+      }
+
+      deviceConnectionService.logDiagnostic(
+        'CONN',
+        `[PAIRING STEP 3->4] Advancing to Step 4/4 (internetRestored=${reconnectOutcome.internetRestored}, mqttConnected=${reconnectOutcome.mqttConnected}, espVerifiedOnline=${liveEspOnline}, clientId=${activeClientId})`
+      );
       haptics.triggerSuccess();
       setStep(4);
     } finally {
@@ -430,69 +736,288 @@ export function Esp32PairingModal({
     await openAndroidInternetConnectivityPanel(wifiSsid.trim());
   };
 
-  const handleClaimAndGoLive = async () => {
+  const handleClaimAndGoLive = useCallback(
+    async (options?: { autoTriggered?: boolean }) => {
+      if (
+        !activeDiscoveredInfo ||
+        blockedByClaimGuard ||
+        activeDiscoveredInfo.isClaimed ||
+        completingStep4Ref.current
+      ) {
+        return;
+      }
+
+      completingStep4Ref.current = true;
+      if (!options?.autoTriggered) {
+        haptics.triggerSelection();
+      }
+      setIsClaiming(true);
+      setStepError(null);
+      setStepDiagnostic(null);
+
+      try {
+        const effectiveBundle =
+          smartnestBundle ??
+          (await resolveEffectiveSmartnestProvisionBundle(
+            activeDiscoveredInfo.deviceId,
+            activeDiscoveredInfo.smartnestDeviceIds,
+            useDeviceStore.getState().smartnestOutletDeviceIds
+          ));
+        const { resolvedOutletMap } = await stageSmartnestConfigForProvisioning(
+          effectiveBundle,
+          activeDiscoveredInfo.deviceId
+        );
+
+        let finalClaimedDevice: ClaimedDevice | null = null;
+        let claimStatus: 'claimed' | 'already_owned' | 'local_only' =
+          'local_only';
+
+        if (isAuthenticated) {
+          const claimRes = await claimDevice({
+            deviceId: activeDiscoveredInfo.deviceId,
+            name: customStripName.trim() || undefined,
+            firmwareVersion: activeDiscoveredInfo.firmwareVersion,
+          });
+
+          if (!claimRes.ok || !claimRes.device) {
+            if (claimRes.status === 'already_claimed_by_other') {
+              haptics.triggerError();
+              setBlockedByClaimGuard(true);
+              deviceConnectionService.logDiagnostic(
+                'DROP',
+                `[PAIRING STEP 4/4] Blocked by cloud anti-duplicate claim guard for deviceId=${activeDiscoveredInfo.deviceId}`
+              );
+              const presented = presentError({
+                subsystem: 'Supabase',
+                userMessage:
+                  claimRes.errorMessage ??
+                  t('settings:pairing.errors.claimFailed'),
+                rawError:
+                  claimRes.errorMessage ??
+                  `Supabase claim failed (${claimRes.errorCode})`,
+                code: claimRes.errorCode ?? claimRes.status,
+                payload: activeDiscoveredInfo.deviceId,
+                developerMode,
+              });
+              setStepError(presented.userMessage);
+              setStepDiagnostic(presented.diagnostic);
+              return;
+            }
+
+            if (!options?.autoTriggered) {
+              haptics.triggerError();
+              const presented = presentError({
+                subsystem: 'Supabase',
+                userMessage:
+                  claimRes.errorMessage ??
+                  t('settings:pairing.errors.claimFailed'),
+                rawError:
+                  claimRes.errorMessage ??
+                  `Supabase claim failed (${claimRes.errorCode})`,
+                code: claimRes.errorCode ?? claimRes.status,
+                payload: activeDiscoveredInfo.deviceId,
+                developerMode,
+              });
+              setStepError(presented.userMessage);
+              setStepDiagnostic(presented.diagnostic);
+              return;
+            }
+          } else {
+            finalClaimedDevice = claimRes.device;
+            claimStatus =
+              claimRes.status === 'already_owned' ? 'already_owned' : 'claimed';
+          }
+        }
+
+        if (!finalClaimedDevice) {
+          finalClaimedDevice = normalizeClaimedDeviceRow({
+            device_id: activeDiscoveredInfo.deviceId,
+            owner_user_id: authUserId?.trim() || 'guest',
+            name: customStripName.trim() || t('common:defaults.deviceName'),
+            firmware_version: activeDiscoveredInfo.firmwareVersion,
+            claimed_at: new Date().toISOString(),
+          });
+        }
+
+        await pairSmartnestDevice({
+          deviceId: finalClaimedDevice.deviceId,
+          name: customStripName.trim() || finalClaimedDevice.name,
+          firmwareVersion: finalClaimedDevice.firmwareVersion,
+          smartnestOutletDeviceIds: resolvedOutletMap,
+        });
+
+        const primaryId =
+          getPrimarySmartnestDeviceId(resolvedOutletMap) ??
+          finalClaimedDevice.deviceId;
+        deviceConnectionService.logDiagnostic(
+          'CONN',
+          `[PAIRING STEP 4/4 COMPLETE] Provisioning finished (${options?.autoTriggered ? 'auto-verified online' : 'manual confirm'}) — primaryDeviceId=${primaryId} fw=${finalClaimedDevice.firmwareVersion} clientId=${getOrCreateSmartnestMqttClientId()}, transitioning to active strip view`
+        );
+
+        haptics.triggerSuccess();
+        showNotice(
+          'success',
+          t('settings:pairing.step4.successTitle'),
+          claimStatus === 'already_owned'
+            ? t('settings:pairing.step4.alreadyOwnedNotice')
+            : t('common:notices.hwConnectedMsg', {
+                deviceId: primaryId,
+              })
+        );
+
+        onPairedSuccess?.(finalClaimedDevice);
+        resetWizardState();
+        onClose();
+        safeNavigate(router, '/(tabs)');
+      } finally {
+        completingStep4Ref.current = false;
+        setIsClaiming(false);
+      }
+    },
+    [
+      activeDiscoveredInfo,
+      authUserId,
+      blockedByClaimGuard,
+      customStripName,
+      developerMode,
+      haptics,
+      isAuthenticated,
+      onClose,
+      onPairedSuccess,
+      pairSmartnestDevice,
+      router,
+      showNotice,
+      smartnestBundle,
+      stageSmartnestConfigForProvisioning,
+      t,
+    ]
+  );
+
+  // If Android OS blocked silent Wi-Fi switching on Step 3 (`requiresWifiPanelFallback`),
+  // watch phone network state and advance to Step 4 automatically once home internet returns.
+  useEffect(() => {
+    if (!visible || step !== 3 || !requiresWifiPanelFallback) {
+      return;
+    }
+    let cancelled = false;
+    const unsub = subscribeToPhoneNetworkMonitor((netState) => {
+      if (cancelled || !netState.isConnected || !netState.isInternetReachable) {
+        return;
+      }
+      void (async () => {
+        const effectiveBundle =
+          smartnestBundle ??
+          (await resolveEffectiveSmartnestProvisionBundle(
+            activeDiscoveredInfo?.deviceId,
+            activeDiscoveredInfo?.smartnestDeviceIds,
+            useDeviceStore.getState().smartnestOutletDeviceIds
+          ));
+        const { resolvedOutletMap } = await stageSmartnestConfigForProvisioning(
+          effectiveBundle,
+          activeDiscoveredInfo?.deviceId
+        );
+        if (cancelled) return;
+        if (activeDiscoveredInfo) {
+          await pairSmartnestDevice({
+            deviceId: activeDiscoveredInfo.deviceId,
+            name: customStripName.trim() || undefined,
+            firmwareVersion: activeDiscoveredInfo.firmwareVersion,
+            smartnestOutletDeviceIds: resolvedOutletMap,
+          }).catch(() => {});
+        }
+        if (cancelled) return;
+
+        // If /provision was an unconfirmed SoftAP drop, wait briefly to ensure ESP32 actually comes online
+        if (pendingUnconfirmedDropRef.current) {
+          const waitStart = Date.now();
+          while (!cancelled && Date.now() - waitStart < 8000) {
+            if (useDeviceStore.getState().espOnline) break;
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          if (cancelled) return;
+          if (!useDeviceStore.getState().espOnline) {
+            pendingUnconfirmedDropRef.current = false;
+            setRequiresWifiPanelFallback(false);
+            setStepError(t('settings:pairing.errors.provisionFailed'));
+            deviceConnectionService.logDiagnostic(
+              'DROP',
+              `[PAIRING STEP 3/4] Phone reconnected via panel, but unconfirmed /provision drop never came online on Smartnest`
+            );
+            return;
+          }
+        }
+
+        pendingUnconfirmedDropRef.current = false;
+        setRequiresWifiPanelFallback(false);
+        setStepError(null);
+        setStepDiagnostic(null);
+        setEspVerifiedAfterProvision(useDeviceStore.getState().espOnline);
+        deviceConnectionService.logDiagnostic(
+          'CONN',
+          `[PAIRING STEP 3->4] Phone internet restored via Wi-Fi panel — advancing to Step 4/4`
+        );
+        setStep(4);
+      })();
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [
+    activeDiscoveredInfo,
+    customStripName,
+    pairSmartnestDevice,
+    requiresWifiPanelFallback,
+    smartnestBundle,
+    stageSmartnestConfigForProvisioning,
+    step,
+    t,
+    visible,
+  ]);
+
+  // Step 4 Auto-Completion: as soon as the ESP32 is verified online on Smartnest
+  // (`espVerifiedAfterProvision` or live `espOnline` via `online: true` / `report/status` / `powerState`,
+  // or simulated pairing), finish Step 4 smoothly and transition into the active strip view!
+  useEffect(() => {
+    const isSimulatedSession = Boolean(
+      allowPairingSimulation && activeDiscoveredInfo?.isSimulated
+    );
+    const isLiveReadyOnSmartnest =
+      espVerifiedAfterProvision ||
+      (mqttConnected && espOnline) ||
+      espOnline ||
+      isSimulatedSession;
+
     if (
+      !visible ||
+      step !== 4 ||
       !activeDiscoveredInfo ||
       blockedByClaimGuard ||
-      activeDiscoveredInfo.isClaimed
+      activeDiscoveredInfo.isClaimed ||
+      !isLiveReadyOnSmartnest ||
+      completingStep4Ref.current
     ) {
       return;
     }
 
-    haptics.triggerSelection();
-    setIsClaiming(true);
-    setStepError(null);
-    setStepDiagnostic(null);
+    const timer = setTimeout(() => {
+      void handleClaimAndGoLive({ autoTriggered: true });
+    }, 550);
 
-    try {
-      const claimRes = await claimDevice({
-        deviceId: activeDiscoveredInfo.deviceId,
-        name: customStripName.trim() || undefined,
-        firmwareVersion: activeDiscoveredInfo.firmwareVersion,
-      });
-
-      if (!claimRes.ok || !claimRes.device) {
-        haptics.triggerError();
-        if (claimRes.status === 'already_claimed_by_other') {
-          setBlockedByClaimGuard(true);
-        }
-        const presented = presentError({
-          subsystem: 'Supabase',
-          userMessage:
-            claimRes.errorMessage ?? t('settings:pairing.errors.claimFailed'),
-          rawError: claimRes.errorMessage ?? `Supabase claim failed (${claimRes.errorCode})`,
-          code: claimRes.errorCode ?? claimRes.status,
-          payload: activeDiscoveredInfo.deviceId,
-          developerMode,
-        });
-        setStepError(presented.userMessage);
-        setStepDiagnostic(presented.diagnostic);
-        return;
-      }
-
-      await pairSmartnestDevice({
-        deviceId: claimRes.device.deviceId,
-        name: customStripName.trim() || claimRes.device.name,
-        firmwareVersion: claimRes.device.firmwareVersion,
-      });
-
-      haptics.triggerSuccess();
-      showNotice(
-        'success',
-        t('settings:pairing.step4.successTitle'),
-        claimRes.status === 'already_owned'
-          ? t('settings:pairing.step4.alreadyOwnedNotice')
-          : t('common:notices.hwConnectedMsg', {
-              deviceId: claimRes.device.deviceId,
-            })
-      );
-
-      onPairedSuccess?.(claimRes.device);
-      handleClose();
-    } finally {
-      setIsClaiming(false);
-    }
-  };
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [
+    activeDiscoveredInfo,
+    allowPairingSimulation,
+    blockedByClaimGuard,
+    espOnline,
+    espVerifiedAfterProvision,
+    handleClaimAndGoLive,
+    mqttConnected,
+    step,
+    visible,
+  ]);
 
   const getSignalTier = (rssi: number) => {
     if (rssi >= -60) {
@@ -647,6 +1172,10 @@ export function Esp32PairingModal({
         onClose={handleClose}
         title={t('settings:pairing.modalTitle')}
         subtitle={t('settings:pairing.modalSubtitle')}
+        scrollViewRef={sheetScrollRef}
+        onScrollOffsetChange={(y) => {
+          sheetScrollOffsetRef.current = y;
+        }}
       >
         <View style={styles.container}>
           {/* Step Progress Strip */}
@@ -760,8 +1289,31 @@ export function Esp32PairingModal({
                     {t('settings:pairing.step1.checklist2')}
                   </Typography>
                 </View>
+                <View
+                  style={[styles.checkItem, { flexDirection: rowDirection }]}
+                >
+                  <AlertTriangle size={15} color={theme.colors.statusWarning} />
+                  <Typography
+                    variant="small"
+                    tone="secondary"
+                    style={styles.flex1}
+                  >
+                    {t('settings:pairing.step1.mobileDataTip')}
+                  </Typography>
+                </View>
               </View>
             </Surface>
+
+            <Button
+              label={t('settings:pairing.step1.openWifiBtn')}
+              variant="secondary"
+              fullWidth
+              icon={<Wifi size={16} color={theme.colors.accent} />}
+              onPress={() => {
+                haptics.triggerSelection();
+                void openAndroidInternetConnectivityPanel();
+              }}
+            />
 
             <Button
               label={t('settings:pairing.step1.nextBtn')}
@@ -771,6 +1323,10 @@ export function Esp32PairingModal({
               onPress={() => {
                 haptics.triggerSelection();
                 setStepError(null);
+                deviceConnectionService.logDiagnostic(
+                  'CONN',
+                  `[PAIRING STEP 1->2] User connected to ElectroNova hotspot — entering Strip Discovery`
+                );
                 setStep(2);
               }}
             />
@@ -1015,6 +1571,10 @@ export function Esp32PairingModal({
                   if (!canProceedFromStep2) return;
                   haptics.triggerSelection();
                   setStepError(null);
+                  deviceConnectionService.logDiagnostic(
+                    'CONN',
+                    `[PAIRING STEP 2->3] Proceeding to 2.4GHz Wi-Fi & Smartnest provisioning (deviceId=${activeDiscoveredInfo?.deviceId ?? 'unknown'})`
+                  );
                   setStep(3);
                   void handleScanWifiNetworks();
                 }}
@@ -1058,6 +1618,26 @@ export function Esp32PairingModal({
               >
                 {t('settings:pairing.step3.desc')}
               </Typography>
+
+              <View
+                style={[
+                  styles.mobileDataHelperBox,
+                  {
+                    flexDirection: rowDirection,
+                    backgroundColor: theme.colors.statusWarningMuted,
+                    borderColor: theme.colors.statusWarning,
+                  },
+                ]}
+              >
+                <AlertTriangle size={16} color={theme.colors.statusWarning} />
+                <Typography
+                  variant="caption"
+                  tone="primary"
+                  style={styles.flex1}
+                >
+                  {t('settings:pairing.step3.mobileDataNote')}
+                </Typography>
+              </View>
 
               {/* Scanned 2.4GHz Networks Section */}
               <View style={styles.networkScanSection}>
@@ -1240,12 +1820,22 @@ export function Esp32PairingModal({
 
               {/* Manual SSID Input (shown when toggled or when no scanned networks found) */}
               {manualSsidMode || scannedNetworks.length === 0 ? (
-                <View style={styles.field}>
+                <View
+                  ref={ssidFieldWrapRef}
+                  collapsable={false}
+                  style={styles.field}
+                >
                   <Typography variant="overline" tone="secondary">
                     {t('settings:pairing.step3.ssidLabel')}
                   </Typography>
                   <TextInput
                     value={wifiSsid}
+                    onFocus={() => handleStep3InputFocus(ssidFieldWrapRef)}
+                    onBlur={() => {
+                      if (activeFocusedWrapRef.current === ssidFieldWrapRef) {
+                        activeFocusedWrapRef.current = null;
+                      }
+                    }}
                     onChangeText={(val) => {
                       setWifiSsid(val);
                       if (stepError) setStepError(null);
@@ -1269,7 +1859,11 @@ export function Esp32PairingModal({
               ) : null}
 
               {/* Wi-Fi Password Field */}
-              <View style={styles.field}>
+              <View
+                ref={passwordFieldWrapRef}
+                collapsable={false}
+                style={styles.field}
+              >
                 <Typography variant="overline" tone="secondary">
                   {t('settings:pairing.step3.passwordLabel')}
                 </Typography>
@@ -1289,6 +1883,14 @@ export function Esp32PairingModal({
                   <TextInput
                     ref={passwordInputRef}
                     value={wifiPassword}
+                    onFocus={() => handleStep3InputFocus(passwordFieldWrapRef)}
+                    onBlur={() => {
+                      if (
+                        activeFocusedWrapRef.current === passwordFieldWrapRef
+                      ) {
+                        activeFocusedWrapRef.current = null;
+                      }
+                    }}
                     onChangeText={(val) => {
                       setWifiPassword(val);
                       if (stepError) setStepError(null);
@@ -1334,12 +1936,24 @@ export function Esp32PairingModal({
                 </View>
               </View>
 
-              <View style={styles.field}>
+              <View
+                ref={stripNameFieldWrapRef}
+                collapsable={false}
+                style={styles.field}
+              >
                 <Typography variant="overline" tone="secondary">
                   {t('settings:pairing.step3.stripNameLabel')}
                 </Typography>
                 <TextInput
                   value={customStripName}
+                  onFocus={() => handleStep3InputFocus(stripNameFieldWrapRef)}
+                  onBlur={() => {
+                    if (
+                      activeFocusedWrapRef.current === stripNameFieldWrapRef
+                    ) {
+                      activeFocusedWrapRef.current = null;
+                    }
+                  }}
                   onChangeText={setCustomStripName}
                   placeholder={t('settings:pairing.step3.stripNamePlaceholder')}
                   placeholderTextColor={theme.colors.textTertiary}
@@ -1520,6 +2134,19 @@ export function Esp32PairingModal({
                     setRequiresWifiPanelFallback(false);
                     setStepError(null);
                     setStepDiagnostic(null);
+                    deviceConnectionService.logDiagnostic(
+                      'CONN',
+                      `[PAIRING STEP 3->4] Manual advance from Wi-Fi panel fallback to Step 4/4`
+                    );
+                    if (activeDiscoveredInfo) {
+                      void pairSmartnestDevice({
+                        deviceId: activeDiscoveredInfo.deviceId,
+                        name: customStripName.trim() || undefined,
+                        firmwareVersion: activeDiscoveredInfo.firmwareVersion,
+                        smartnestOutletDeviceIds:
+                          bundleTupleToOutletMap(smartnestBundle),
+                      }).catch(() => {});
+                    }
                     setStep(4);
                   }}
                 />
@@ -1818,6 +2445,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 9,
     borderRadius: 12,
+    borderWidth: 1,
+  },
+  mobileDataHelperBox: {
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
     borderWidth: 1,
   },
   stepHeaderRow: {

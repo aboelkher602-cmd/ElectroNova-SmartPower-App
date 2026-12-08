@@ -69,6 +69,26 @@ class MqttTcpModule(private val reactContext: ReactApplicationContext) :
     }
   }
 
+  private fun isValidAppMqttClientId(candidate: String): Boolean {
+    val clean = candidate.trim()
+    if (clean.isEmpty()) return false
+    if (!Regex("^[A-Za-z0-9_-]+$").matches(clean)) return false
+    if (clean.startsWith("EN-ESP32-", ignoreCase = true) ||
+        clean.startsWith("sp-strip-", ignoreCase = true)) {
+      return false
+    }
+    // Permit any valid 24-hex registered Smartnest Device ID (required by smartnest.cz:1883)
+    if (Regex("^[0-9a-fA-F]{24}$").matches(clean)) {
+      return true
+    }
+    return clean.length <= 23
+  }
+
+  private fun generateFallbackClientId(): String {
+    val suffix = UUID.randomUUID().toString().replace("-", "").lowercase().take(10)
+    return "electronova-$suffix"
+  }
+
   private fun normalizeBrokerUri(rawUrl: String): String {
     val trimmed = rawUrl.trim()
     return when {
@@ -130,10 +150,10 @@ class MqttTcpModule(private val reactContext: ReactApplicationContext) :
       } else {
         ""
       }
-      val clientId = if (requestedClientId.isNotEmpty()) {
+      val clientId = if (isValidAppMqttClientId(requestedClientId)) {
         requestedClientId
       } else {
-        "electronova_android_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        generateFallbackClientId()
       }
 
       val username = if (options.hasKey("username") && !options.isNull("username")) {
@@ -268,7 +288,7 @@ class MqttTcpModule(private val reactContext: ReactApplicationContext) :
           putString("clientId", clientId)
           putString(
             "errorMessage",
-            "${mqttEx.message ?: "MQTT connect failed"} ($rcDesc, clientId=$clientId, username=${username ?: "(none)"}, transport=native-tcp)"
+            "${mqttEx.message ?: "MQTT connect failed"} ($rcDesc, clientId=$clientId, username=${username ?: "(none)"}, host=$brokerUri, transport=native-tcp)"
           )
         }
         promise.resolve(res)
@@ -386,6 +406,101 @@ class MqttTcpModule(private val reactContext: ReactApplicationContext) :
       }
       closeClientInternal(client, sendDisconnect = true)
       promise.resolve(true)
+    }
+  }
+
+  @ReactMethod
+  fun bindToSoftApWifi(promise: Promise) {
+    executor.execute {
+      try {
+        val cm = reactContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm == null) {
+          promise.resolve(false)
+          return@execute
+        }
+
+        val wm = reactContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        @Suppress("DEPRECATION")
+        val legacyWifiSsid = wm?.connectionInfo?.ssid?.replace("\"", "")?.trim() ?: ""
+
+        var softApSsidMatch: Network? = null
+        var wifiWithoutInternet: Network? = null
+        var wifiUnvalidated: Network? = null
+        var anyWifiNetwork: Network? = null
+
+        @Suppress("DEPRECATION")
+        val networks: Array<Network> = cm.allNetworks ?: emptyArray()
+        for (net in networks) {
+          val caps = cm.getNetworkCapabilities(net) ?: continue
+          if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            continue
+          }
+          if (anyWifiNetwork == null) {
+            anyWifiNetwork = net
+          }
+
+          var netSsid = ""
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val wifiInfo = caps.transportInfo as? android.net.wifi.WifiInfo
+            val raw = wifiInfo?.ssid?.replace("\"", "")?.trim() ?: ""
+            if (raw.isNotEmpty() && raw != "<unknown ssid>") {
+              netSsid = raw
+            }
+          }
+          if (netSsid.isEmpty() && legacyWifiSsid.isNotEmpty() && legacyWifiSsid != "<unknown ssid>") {
+            netSsid = legacyWifiSsid
+          }
+
+          if (netSsid.startsWith("ElectroNova-", ignoreCase = true)) {
+            softApSsidMatch = net
+            break
+          }
+          if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && wifiWithoutInternet == null) {
+            wifiWithoutInternet = net
+          }
+          if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+              !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+              wifiUnvalidated == null
+          ) {
+            wifiUnvalidated = net
+          }
+        }
+
+        val targetNetwork = softApSsidMatch ?: wifiWithoutInternet ?: wifiUnvalidated ?: anyWifiNetwork
+        if (targetNetwork == null) {
+          promise.resolve(false)
+          return@execute
+        }
+
+        val bound = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          cm.bindProcessToNetwork(targetNetwork)
+        } else {
+          @Suppress("DEPRECATION")
+          ConnectivityManager.setProcessDefaultNetwork(targetNetwork)
+        }
+        promise.resolve(bound)
+      } catch (_: Throwable) {
+        promise.resolve(false)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun unbindNetwork(promise: Promise) {
+    executor.execute {
+      try {
+        val cm = reactContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val unbound = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          cm?.bindProcessToNetwork(null) ?: true
+        } else {
+          @Suppress("DEPRECATION")
+          ConnectivityManager.setProcessDefaultNetwork(null)
+        }
+        promise.resolve(unbound)
+      } catch (_: Throwable) {
+        promise.resolve(false)
+      }
     }
   }
 

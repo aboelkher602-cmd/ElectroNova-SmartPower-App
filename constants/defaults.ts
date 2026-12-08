@@ -170,10 +170,10 @@ export function createInitialDemoActivityEvents(): ActivityEvent[] {
     {
       id: 'demo-evt-1',
       source: 'demo',
-      type: 'sync',
+      type: 'connection_changed',
       outcome: 'success',
-      title: translate('dashboard:activity.events.syncSuccessTitle'),
-      description: translate('dashboard:activity.events.syncSuccessDesc'),
+      title: translate('dashboard:activity.events.simOnlineTitle'),
+      description: translate('dashboard:activity.events.simOnlineDesc'),
       timestamp: new Date(now - 1000 * 60 * 3).toISOString(),
     },
     {

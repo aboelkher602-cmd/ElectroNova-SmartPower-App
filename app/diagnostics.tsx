@@ -20,14 +20,22 @@ import { SkeletonCard } from '../components/ui/SkeletonCard';
 import { StatusBanner } from '../components/ui/StatusBanner';
 import { Surface } from '../components/ui/Surface';
 import { Typography } from '../components/ui/Typography';
+import {
+  formatMqttHostPort,
+  getOrCreateSmartnestMqttClientId,
+  smartnestOutletMapToArray,
+} from '../constants/smartnest';
 import { useDeviceController } from '../hooks/useDeviceController';
-import { getVoiceLog } from '../features/voice/voiceLog';
 import { useHaptics } from '../hooks/useHaptics';
 import { useTheme } from '../hooks/useTheme';
 import { useTranslation } from '../i18n';
-import { deviceConnectionService } from '../services/deviceConnectionService';
+import {
+  deviceConnectionService,
+  formatMqttConnectAttemptSummary,
+} from '../services/deviceConnectionService';
 import { isNativeMqttTcpAvailable } from '../services/nativeMqttTcpTransport';
-import { formatRelativeTime, formatTimeStamp } from '../utils/format';
+import { copyTextToClipboard } from '../utils/errorPresenter';
+import { formatRelativeTime } from '../utils/format';
 
 export default function DiagnosticsScreen() {
   const router = useRouter();
@@ -40,6 +48,7 @@ export default function DiagnosticsScreen() {
   const [lastCheckResult, setLastCheckResult] = useState<
     'idle' | 'passed' | 'offline'
   >('idle');
+  const [copiedLogs, setCopiedLogs] = useState(false);
 
   const BackIcon = isRTL ? ArrowRight : ArrowLeft;
 
@@ -61,6 +70,28 @@ export default function DiagnosticsScreen() {
   ).length;
   const activeTransportKind = deviceConnectionService.getActiveTransportKind();
   const resolvedEndpoint = deviceConnectionService.getResolvedEndpointUrl();
+  const lastConnectAttempt = deviceConnectionService.getLastConnectAttempt();
+  const activeMqttClientId =
+    lastConnectAttempt?.clientId ||
+    deviceConnectionService.getActiveClientId() ||
+    getOrCreateSmartnestMqttClientId();
+  const activeMqttHostPort =
+    lastConnectAttempt?.hostPort ||
+    formatMqttHostPort(
+      resolvedEndpoint ||
+        deviceConnectionService.getActiveConfig()?.endpointUrl
+    );
+  const activeMqttUsername = lastConnectAttempt?.username || '—';
+  const activeDeviceIdsTuple =
+    lastConnectAttempt?.deviceIds ||
+    smartnestOutletMapToArray(controller.smartnestOutletDeviceIds);
+  const activeDeviceIdsLabel = activeDeviceIdsTuple
+    .map((id, idx) => `${idx + 1}:${id || '—'}`)
+    .join('\n');
+  const diagnosticLogs = deviceConnectionService
+    .getDiagnosticLogs()
+    .slice(-25)
+    .reverse();
   const transportChannelLabel =
     activeTransportKind === 'native-tcp' ||
     (activeTransportKind === 'none' && isNativeMqttTcpAvailable())
@@ -229,6 +260,34 @@ export default function DiagnosticsScreen() {
         </View>
         <View style={[styles.row, { flexDirection: rowDirection }]}>
           <Typography variant="small" tone="secondary">
+            {t('settings:diagnostics.mqttClientId')}
+          </Typography>
+          <Typography variant="mono" tone="accent">
+            {activeMqttClientId}
+          </Typography>
+        </View>
+        <View style={[styles.row, { flexDirection: rowDirection }]}>
+          <Typography variant="small" tone="secondary">
+            {t('settings:diagnostics.mqttUsername')}
+          </Typography>
+          <Typography variant="mono">{activeMqttUsername}</Typography>
+        </View>
+        <View style={[styles.row, { flexDirection: rowDirection }]}>
+          <Typography variant="small" tone="secondary">
+            {t('settings:diagnostics.mqttHostPort')}
+          </Typography>
+          <Typography variant="mono">{activeMqttHostPort}</Typography>
+        </View>
+        <View style={[styles.row, { flexDirection: rowDirection, alignItems: 'flex-start' }]}>
+          <Typography variant="small" tone="secondary">
+            {t('settings:diagnostics.mqttDeviceIds')}
+          </Typography>
+          <Typography variant="mono" style={{ textAlign: isRTL ? 'left' : 'right' }}>
+            {activeDeviceIdsLabel}
+          </Typography>
+        </View>
+        <View style={[styles.row, { flexDirection: rowDirection }]}>
+          <Typography variant="small" tone="secondary">
             {t('settings:settings.serialNumber')}
           </Typography>
           <Typography variant="mono">
@@ -275,66 +334,93 @@ export default function DiagnosticsScreen() {
         </View>
       </Surface>
 
-      {(typeof __DEV__ !== 'undefined' && __DEV__) ||
-      controller.developerMode ? (
-        <>
-          <SectionHeader title={t('voice:title')} />
-          <Surface
-            variant="recessed"
-            padding="md"
-            radius="lg"
-            style={styles.card}
-          >
-            {(() => {
-              const entries = getVoiceLog().slice().reverse();
-              if (entries.length === 0) {
-                return (
-                  <Typography variant="small" tone="secondary">
-                    {t('voice:logEmpty')}
-                  </Typography>
-                );
-              }
-              return entries.map((entry, idx) => {
-                const timeStr = formatTimeStamp(
-                  new Date(entry.t).toISOString()
-                );
-                const payloadStr =
-                  entry.data === undefined
-                    ? ''
-                    : typeof entry.data === 'string'
-                      ? entry.data
-                      : JSON.stringify(entry.data);
-                return (
-                  <View
-                    key={`${entry.t}-${idx}`}
-                    style={styles.voiceLogEntry}
-                  >
-                    <View
-                      style={[styles.row, { flexDirection: rowDirection }]}
-                    >
-                      <Typography variant="mono" tone="accent">
-                        {entry.kind}
-                      </Typography>
-                      <Typography variant="mono" tone="tertiary">
-                        {timeStr}
-                      </Typography>
-                    </View>
-                    {payloadStr ? (
-                      <Typography
-                        variant="mono"
-                        tone="secondary"
-                        selectable
-                      >
-                        {payloadStr}
-                      </Typography>
-                    ) : null}
+      <SectionHeader
+        title={t('settings:diagnostics.mqttLogSectionTitle')}
+        subtitle={t('settings:diagnostics.mqttLogSectionSub')}
+      />
+
+      <Surface variant="recessed" padding="md" radius="lg" style={styles.card}>
+        {diagnosticLogs.length > 0 ? (
+          <>
+            <View style={[styles.row, { flexDirection: rowDirection }]}>
+              <Typography variant="mono" tone="accent">
+                {`DEV · MQTT (${diagnosticLogs.length})`}
+              </Typography>
+              <Pressable
+                onPress={() => {
+                  const attemptHeader = lastConnectAttempt
+                    ? `LAST_ATTEMPT: ${formatMqttConnectAttemptSummary(lastConnectAttempt)}\n`
+                    : '';
+                  const formatted =
+                    attemptHeader +
+                    diagnosticLogs
+                      .map(
+                        (entry) =>
+                          `[${entry.timestamp}] [${entry.kind}] ${entry.message}`
+                      )
+                      .join('\n');
+                  void copyTextToClipboard(formatted).then(() => {
+                    setCopiedLogs(true);
+                    setTimeout(() => setCopiedLogs(false), 2000);
+                  });
+                }}
+                accessibilityRole="button"
+                style={[
+                  styles.copyLogBtn,
+                  {
+                    borderColor: theme.colors.accent,
+                    backgroundColor: theme.colors.accentMuted,
+                  },
+                ]}
+              >
+                <Typography variant="caption" tone="accent">
+                  {t(
+                    copiedLogs
+                      ? 'common:actions.copiedDiag'
+                      : 'common:actions.copyDiag'
+                  )}
+                </Typography>
+              </Pressable>
+            </View>
+
+            <View style={styles.logList}>
+              {diagnosticLogs.map((entry, idx) => (
+                <View
+                  key={`${entry.timestamp}-${idx}`}
+                  style={[
+                    styles.logItem,
+                    {
+                      borderColor: theme.colors.borderSubtle,
+                      backgroundColor: theme.colors.surface,
+                    },
+                  ]}
+                >
+                  <View style={[styles.row, { flexDirection: rowDirection }]}>
+                    <Badge
+                      label={entry.kind}
+                      tone={entry.kind === 'DROP' ? 'error' : 'online'}
+                    />
+                    <Typography variant="mono" tone="tertiary">
+                      {entry.timestamp.slice(11, 19)}
+                    </Typography>
                   </View>
-                );
-              });
-            })()}
-          </Surface>
-        </>
-      ) : null}
+                  <Typography
+                    variant="mono"
+                    tone="secondary"
+                    style={styles.logText}
+                  >
+                    {entry.message}
+                  </Typography>
+                </View>
+              ))}
+            </View>
+          </>
+        ) : (
+          <Typography variant="small" tone="secondary">
+            {t('settings:diagnostics.mqttLogEmpty')}
+          </Typography>
+        )}
+      </Surface>
     </ScreenContainer>
   );
 }
@@ -382,7 +468,24 @@ const styles = StyleSheet.create({
   divider: {
     height: 1,
   },
-  voiceLogEntry: {
-    gap: 4,
+  copyLogBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  logList: {
+    gap: 8,
+  },
+  logItem: {
+    padding: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    gap: 6,
+  },
+  logText: {
+    fontSize: 11,
+    lineHeight: 16,
+    writingDirection: 'ltr',
   },
 });

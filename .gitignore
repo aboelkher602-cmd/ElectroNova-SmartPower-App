@@ -25,7 +25,6 @@ android/app/build/
 android/build/
 android/.gradle/
 android/app/.cxx/
-modules/*/android/build/
 local.properties
 **/local.properties
 ios/build/

@@ -4,14 +4,23 @@ import {
   DEFAULT_DEVICE_INFO,
 } from '../constants/defaults';
 import {
+  advanceDeveloperUnlockTaps,
   canExposePairingSimulation,
+  DEVELOPER_MODE_TAP_WINDOW_MS,
   DEVELOPER_MODE_UNLOCK_TAPS,
   isDeveloperModeEnabled,
   isProductionEnvironment,
   setAppEnvironmentOverride,
+  shouldShowAdvancedDeveloperSettings,
+  shouldShowDeveloperHubInSettings,
   shouldShowDeveloperSettingsSection,
 } from '../constants/developerMode';
 import {
+  classifyActivityEventCategory,
+  filterActivityEvents,
+  filterMeaningfulActivityEvents,
+  getActivityCategoryBadge,
+  isRoutineSyncNoiseEvent,
   localizeActivityDescription,
   localizeActivityTitle,
 } from '../features/activity/helpers';
@@ -24,13 +33,9 @@ import {
 import arCommon from '../locales/ar/common.json';
 import arDashboard from '../locales/ar/dashboard.json';
 import arSettings from '../locales/ar/settings.json';
-import arVoice from '../locales/ar/voice.json';
 import enCommon from '../locales/en/common.json';
 import enDashboard from '../locales/en/dashboard.json';
 import enSettings from '../locales/en/settings.json';
-import enVoice from '../locales/en/voice.json';
-import { createStripAdapter } from '../features/voice/stripAdapter';
-import { runVoiceAssistantTests } from './voiceAssistant.test';
 import {
   buildSmartnestConnectionConfig,
   credentialStorage,
@@ -52,6 +57,7 @@ import {
   encodeMqttPublishPacket,
   normalizeInboundHardwarePayload,
   SMARTNEST_IDLE_REPORT_PING_THROTTLE_MS,
+  SMARTNEST_RATE_LIMIT_COOLDOWN_MS,
   type WebSocketLike,
 } from '../services/deviceConnectionService';
 import {
@@ -70,8 +76,11 @@ import {
 import {
   createSimulatedEsp32Info,
   discoverEsp32SoftAp,
+  ESP32_CHANNEL_SWITCH_RECOVERY_DELAY_MS,
+  ESP32_PROVISION_TIMEOUT_MS,
   provisionEsp32SoftAp,
   provisionEsp32Wifi,
+  resolveEffectiveSmartnestProvisionBundle,
   scanEsp32WifiNetworks,
   validateEsp32DiscoveryInfo,
 } from '../services/esp32ProvisioningService';
@@ -99,26 +108,41 @@ import {
   ESP32_HEARTBEAT_WATCHDOG_MS,
   ESP32_POST_PROBE_GRACE_MS,
   ESP32_TELEMETRY_WATCHDOG_GRACE_MS,
+  generateUniqueSmartnestClientId,
   getAppSmartnestClientId,
   getPrimarySmartnestDeviceId,
+  hydrateOrCreateSmartnestClientId,
+  inspectSmartnestOutletMap,
   isElectroNovaStripSerial,
   isSmartnestAuthenticatedUrl,
   isSmartnestCaptureComplete,
   isTcpMqttEndpoint,
+  isValidAppMqttClientId,
   isValidSmartnestApiKey,
   isValidSmartnestUsername,
   mapCapturedSmartnestDevicesToOutlets,
   maskSmartnestSecret,
+  MAX_MQTT_CLIENT_ID_LENGTH,
   mergeSmartnestPartialCapture,
   normalizeSmartnestOutletMap,
   parseSmartnestInboundMessage,
   parseSmartnestWebViewMessage,
   persistCapturedSmartnestCredentials,
+  resetSmartnestClientIdCacheForTests,
+  resolveDynamicSmartnestOutletMap,
   resolvePrimarySmartnestDeviceId,
   resolveSmartnestClientId,
+  resolveSmartnestCredentialsWithDefaults,
+  resolveSmartnestOutletMapWithDefaults,
   resolveSmartnestWssFallbackEndpoint,
+  SMARTNEST_APP_CLIENT_ID,
+  SMARTNEST_APP_DEFAULT_CLIENT_ID,
   SMARTNEST_CLEAN_USER_AGENT,
+  SMARTNEST_CLIENT_ID_PREFIX,
+  SMARTNEST_DEFAULT_API_KEY,
   SMARTNEST_DEFAULT_ENDPOINT,
+  SMARTNEST_DEFAULT_USERNAME,
+  SMARTNEST_ESP32_DEFAULT_OUTLET_IDS,
   SMARTNEST_LOGIN_ENTRY_URL,
   SMARTNEST_MIN_PUBLISH_SPACING_MS,
   SMARTNEST_REPORT_STATE_SPACING_MS,
@@ -174,6 +198,7 @@ import {
 import {
   deriveDashboardSummary,
   getVisibleOutletsForHome,
+  resolveDashboardTelemetryDisplay,
 } from '../features/dashboard/selectors';
 import {
   evaluateDueAutomationTriggers,
@@ -187,6 +212,8 @@ import {
   formatOvercurrentTripWarning,
   formatTotalOverloadWarning,
   getThermalCutoutWarning,
+  HARDWARE_HEARTBEAT_CHECK_INTERVAL_MS,
+  HARDWARE_HEARTBEAT_TIMEOUT_MS,
   OPTIMISTIC_IN_FLIGHT_GUARD_MS,
   useDeviceStore,
 } from '../store/useDeviceStore';
@@ -589,13 +616,23 @@ async function runAllTests(): Promise<void> {
       },
       snOutletMap
     );
+    const masterRelayDirectives = masterDirectives.filter(
+      (d) => d.topic === 'sn_dev_01/directive/status'
+    );
+    const masterPowerStateDirectives = masterDirectives.filter((d) =>
+      d.topic.endsWith('/directive/powerState')
+    );
     assert(
-      masterDirectives.length === 3 &&
-      masterDirectives.every((d) => d.topic === 'sn_dev_01/directive/status') &&
-      masterDirectives[0].payload === 'RELAY:0:OFF' &&
-      masterDirectives[1].payload === 'RELAY:1:OFF' &&
-      masterDirectives[2].payload === 'RELAY:2:OFF',
-      'Smartnest Master Power dispatches deterministic RELAY:<i>:OFF to <primaryId>/directive/status across non-protected channels'
+      masterRelayDirectives.length === 3 &&
+        masterRelayDirectives[0].payload === 'RELAY:0:OFF' &&
+        masterRelayDirectives[1].payload === 'RELAY:1:OFF' &&
+        masterRelayDirectives[2].payload === 'RELAY:2:OFF' &&
+        masterPowerStateDirectives.length === 3 &&
+        masterPowerStateDirectives[0].topic === 'sn_dev_01/directive/powerState' &&
+        masterPowerStateDirectives[1].topic === 'sn_dev_02/directive/powerState' &&
+        masterPowerStateDirectives[2].topic === 'sn_dev_03/directive/powerState' &&
+        masterPowerStateDirectives.every((d) => d.payload === 'OFF'),
+      'Smartnest Master Power dispatches deterministic RELAY:<i>:OFF to <primaryId>/directive/status AND OFF to each bound <slotId>/directive/powerState'
     );
     const parsedReport = parseSmartnestInboundMessage(
       'sn_dev_02/report/powerState',
@@ -609,17 +646,31 @@ async function runAllTests(): Promise<void> {
       parsedReport.isOn === true,
       'Smartnest inbound <id>/report/powerState maps back to channel 2 ON'
     );
+    const resolvedDedicatedClientId = getAppSmartnestClientId([
+      'sn_dev_01',
+      '',
+      'sn_dev_03',
+      'sn_dev_04',
+    ]);
     assert(
       getPrimarySmartnestDeviceId(['', ' sn_dev_02 ', 'sn_dev_03', null]) ===
         'sn_dev_02' &&
         getPrimarySmartnestDeviceId(['', null, undefined, '  ']) === null &&
-        getAppSmartnestClientId(['sn_dev_01', '', 'sn_dev_03', 'sn_dev_04']) ===
-          'sn_dev_04' &&
-        getAppSmartnestClientId(['sn_dev_01', '', '', '']) === 'sn_dev_01' &&
-        resolveSmartnestClientId(snOutletMap) === 'sn_dev_04' &&
+        resolvedDedicatedClientId === '6b149bd9e52f7e8a70f698aa' &&
+        SMARTNEST_APP_DEFAULT_CLIENT_ID === '6b149bd9e52f7e8a70f698aa' &&
+        SMARTNEST_APP_CLIENT_ID === '6b149bd9e52f7e8a70f698aa' &&
+        isValidAppMqttClientId(resolvedDedicatedClientId, snOutletMap) &&
+        !isValidAppMqttClientId('sn_dev_01', snOutletMap) &&
+        !isValidAppMqttClientId('sn_dev_02', snOutletMap) &&
+        !isValidAppMqttClientId('sn_dev_03', snOutletMap) &&
+        !isValidAppMqttClientId('sn_dev_04', snOutletMap) &&
+        getAppSmartnestClientId(['sn_dev_01', '', '', '']) ===
+          SMARTNEST_APP_DEFAULT_CLIENT_ID &&
+        resolveSmartnestClientId(snOutletMap) ===
+          SMARTNEST_APP_DEFAULT_CLIENT_ID &&
         resolveSmartnestClientId({ '1': 'sn_dev_01', '2': 'sn_dev_02' }) ===
-          'sn_dev_02',
-      'Smartnest primary anchor resolves to first valid Device ID while app clientId resolves to last valid Device ID (falling back to primary when 1 ID exists)'
+          SMARTNEST_APP_DEFAULT_CLIENT_ID,
+      'Smartnest primary anchor resolves to first valid Device ID while app clientId resolves to dedicated 5th Device ID ("6b149bd9e52f7e8a70f698aa") and forbids all 4 outlet deviceIds[0..3]'
     );
 
     let snSocket: MockBrokerSocket | null = null;
@@ -636,8 +687,8 @@ async function runAllTests(): Promise<void> {
     const snConnectFrame = snSocket!.sentFrames[0] as Uint8Array;
     const snConnectAscii = new TextDecoder().decode(snConnectFrame);
     assert(
-      snConnectAscii.includes('sn_dev_04'),
-      'Smartnest MQTT CONNECT packet uses last active Device ID (sn_dev_04) as non-colliding app clientId'
+      snConnectAscii.includes(resolvedDedicatedClientId!),
+      'Smartnest MQTT CONNECT packet uses dedicated 5th Device ID as clientId'
     );
     snSocket!.receiveServerData(new Uint8Array([0x20, 0x02, 0x00, 0x00]));
     const snConnectRes = await snConnectPromise;
@@ -3533,6 +3584,7 @@ async function runAllTests(): Promise<void> {
         new Response(
           JSON.stringify([
             { ssid: 'Mesh_2.4G', rssi: -74, secure: true },
+            { ssid: 'ElectroNova-A1B2', rssi: -35, secure: false }, // Strip own setup hotspot filtered out
             { ssid: 'Cafe_Guest', rssi: -62, secure: false },
             { ssid: 'Mesh_2.4G', rssi: -48, secure: true }, // Duplicate SSID with stronger signal
             { ssid: '', rssi: -30, secure: true }, // Blank SSID ignored
@@ -3549,7 +3601,60 @@ async function runAllTests(): Promise<void> {
       httpWifiScan.networks[1].ssid === 'Cafe_Guest' &&
       httpWifiScan.networks[1].rssi === -62 &&
       httpWifiScan.networks[1].secure === false,
-      'scanEsp32WifiNetworks deduplicates by SSID keeping strongest RSSI and sorts descending'
+      'scanEsp32WifiNetworks deduplicates by SSID keeping strongest RSSI, filters ElectroNova-* SoftAPs, and sorts descending'
+    );
+
+    const softApMobileDataFail = await discoverEsp32SoftAp({
+      fetchImpl: (async () => {
+        throw new Error('Network request failed');
+      }) as unknown as typeof fetch,
+      inspectPhoneNetwork: async () => ({
+        isConnected: true,
+        isInternetReachable: true,
+        connectionType: 'cellular',
+      }),
+    });
+    assert(
+      softApMobileDataFail.ok === false &&
+      softApMobileDataFail.possibleMobileDataRouting === true &&
+      typeof softApMobileDataFail.errorMessage === 'string' &&
+      softApMobileDataFail.errorMessage.length > 0,
+      'discoverEsp32SoftAp flags possibleMobileDataRouting when SoftAP fails while phone still has cellular/internet reachability'
+    );
+
+    await credentialStorage.saveCredentials(
+      { username: 'runtime_sn_user', passwordOrToken: 'runtime_sn_api_key' },
+      { rememberOnDevice: true }
+    );
+    await credentialStorage.saveConnectionConfig({
+      ...getDefaultHardwareConnectionConfig(),
+      protocol: 'smartnest',
+      smartnestOutletDeviceIds: { '1': '', '2': '', '3': '', '4': '' },
+    });
+    const runtimeOutletIds = {
+      '1': '111122223333444455556661',
+      '2': '111122223333444455556662',
+      '3': '111122223333444455556663',
+      '4': '111122223333444455556664',
+    };
+    const runtimeBundle = await resolveEffectiveSmartnestProvisionBundle(
+      'EN-ESP32-TEST-99',
+      undefined,
+      runtimeOutletIds
+    );
+    assert(
+      runtimeBundle !== null &&
+      runtimeBundle.username === 'runtime_sn_user' &&
+      runtimeBundle.apiKey === 'runtime_sn_api_key' &&
+      runtimeBundle.deviceIds[0] === runtimeOutletIds['1'] &&
+      runtimeBundle.deviceIds[1] === runtimeOutletIds['2'] &&
+      runtimeBundle.deviceIds[2] === runtimeOutletIds['3'] &&
+      runtimeBundle.deviceIds[3] === runtimeOutletIds['4'],
+      'resolveEffectiveSmartnestProvisionBundle resolves runtime Smartnest outlet IDs dynamically without overwriting with hardcoded defaults'
+    );
+    await credentialStorage.clearCredentials();
+    await credentialStorage.saveConnectionConfig(
+      getDefaultHardwareConnectionConfig()
     );
 
     usePreferencesStore.getState().setLanguage('ar');
@@ -3565,7 +3670,7 @@ async function runAllTests(): Promise<void> {
       authFail400.ok === false &&
       authFail400.errorCode === 'WIFI_AUTH_FAILED' &&
       authFail400.errorMessage ===
-      'كلمة مرور الواي فاي غير صحيحة أو الشبكة غير متاحة. تأكد من الباسورد وحاول مرة أخرى.',
+      'الراوتر رفض الاتصال — تأكد من صحة اسم الشبكة وكلمة المرور وقرب المشترك من الراوتر',
       'provisionEsp32Wifi detects HTTP 400 / wifi_auth_failed and returns WIFI_AUTH_FAILED with Arabic message'
     );
 
@@ -3582,10 +3687,92 @@ async function runAllTests(): Promise<void> {
       authFailBody.ok === false &&
       authFailBody.errorCode === 'WIFI_AUTH_FAILED' &&
       authFailBody.errorMessage ===
-      'Incorrect Wi-Fi password or network unavailable. Please check the password and try again.',
+      'Router rejected the connection — verify the network name, password, and strip distance from the router.',
       'provisionEsp32Wifi detects { error: "wifi_auth_failed" } payload and returns WIFI_AUTH_FAILED with English message'
     );
     usePreferencesStore.getState().setLanguage('ar');
+
+    // 12b-iii. v3.3.3-esp32-4mqtt SoftAP handlePostProvision / shouldReboot Drop Recovery & Smartnest Default Bundle
+    const defaultProvisionBundle = await resolveEffectiveSmartnestProvisionBundle(
+      'EN-ESP32-S4-4MQTT'
+    );
+      assert(
+        ESP32_PROVISION_TIMEOUT_MS === 12000 &&
+          SMARTNEST_DEFAULT_USERNAME === 'nour' &&
+          SMARTNEST_DEFAULT_API_KEY === 'd2fb7367541eff4e6c9366bf37e7a95b' &&
+          SMARTNEST_ESP32_DEFAULT_OUTLET_IDS['1'] === '6aff5889e52f7e8a70f6984f' &&
+          SMARTNEST_ESP32_DEFAULT_OUTLET_IDS['2'] === '6aff58e1e52f7e8a70f69851' &&
+          SMARTNEST_ESP32_DEFAULT_OUTLET_IDS['3'] === '6aff58f3e52f7e8a70f69852' &&
+          SMARTNEST_ESP32_DEFAULT_OUTLET_IDS['4'] === '6b0b3634e52f7e8a70f6988a' &&
+          // Explicitly cleared credentials earlier -> returns null until fresh session/reset
+          defaultProvisionBundle === null,
+        'resolveEffectiveSmartnestProvisionBundle respects explicit credential purge while preserving v3.3.3-esp32-4mqtt default constants'
+      );
+      credentialStorage.resetInMemoryCache();
+      const freshInstallBundle = await resolveEffectiveSmartnestProvisionBundle(
+        'EN-ESP32-S4-4MQTT'
+      );
+      const overriddenCreds = resolveSmartnestCredentialsWithDefaults({
+        username: 'custom_user',
+        passwordOrToken: '11112222333344445555666677778888',
+      });
+      const overriddenOutlets = resolveSmartnestOutletMapWithDefaults({
+        '1': '64ff00000000000000000011',
+      });
+      assert(
+        freshInstallBundle !== null &&
+          freshInstallBundle.username === 'nour' &&
+          freshInstallBundle.apiKey === 'd2fb7367541eff4e6c9366bf37e7a95b' &&
+          freshInstallBundle.deviceIds[0] === '6aff5889e52f7e8a70f6984f' &&
+          freshInstallBundle.deviceIds[1] === '6aff58e1e52f7e8a70f69851' &&
+          freshInstallBundle.deviceIds[2] === '6aff58f3e52f7e8a70f69852' &&
+          freshInstallBundle.deviceIds[3] === '6b0b3634e52f7e8a70f6988a' &&
+          overriddenCreds.username === 'custom_user' &&
+          overriddenCreds.passwordOrToken === '11112222333344445555666677778888' &&
+          overriddenOutlets['1'] === '64ff00000000000000000011' &&
+          overriddenOutlets['2'] === '',
+        'Default Smartnest credentials (nour) and 4 ESP32 outlet IDs work on fresh install and yield cleanly to user overrides'
+      );
+    await credentialStorage.clearCredentials();
+
+    // Simulate ESP32 dropping 192.168.4.1/provision socket as handlePostProvision switches Wi-Fi & sets shouldReboot=true
+    const rebootDropOutcome = await provisionEsp32Wifi({
+      ssid: 'MyHome_2.4G',
+      password: 'correct_password',
+      smartnest: freshInstallBundle,
+      wasSoftApVerifiedInSession: true,
+      verifyTransitionOnDrop: true,
+      fetchImpl: (async () => {
+        throw new TypeError('Network request failed: socket reset during ESP32 reboot');
+      }) as unknown as typeof fetch,
+    });
+    // Simulate genuine failure where /provision fails AND 192.168.4.1/info is STILL sitting idle in SoftAP
+    const idleSoftApFailureOutcome = await provisionEsp32Wifi({
+      ssid: 'MyHome_2.4G',
+      password: 'correct_password',
+      wasSoftApVerifiedInSession: true,
+      verifyTransitionOnDrop: true,
+      fetchImpl: (async (url: unknown) => {
+        if (String(url).endsWith('/info')) {
+          return new Response(
+            JSON.stringify({
+              deviceId: 'EN-ESP32-S4-4MQTT',
+              firmwareVersion: 'v3.3.3-esp32-4mqtt',
+              isClaimed: false,
+            }),
+            { status: 200 }
+          );
+        }
+        throw new TypeError('Connection refused on /provision');
+      }) as unknown as typeof fetch,
+    });
+    assert(
+      rebootDropOutcome.ok === true &&
+        rebootDropOutcome.connectionDroppedDuringTransition === true &&
+        idleSoftApFailureOutcome.ok === false &&
+        idleSoftApFailureOutcome.errorCode === 'PROVISION_FAILED',
+      'provisionEsp32Wifi distinguishes ESP32 handlePostProvision Wi-Fi switch/reboot socket drop from genuine SoftAP failure'
+    );
 
     // 12c. Supabase Device Registry & Anti-Duplicate-Claim (23505) Verification
     interface MockDeviceRecord {
@@ -4265,12 +4452,24 @@ async function runAllTests(): Promise<void> {
     let disconnectCount = 0;
     let pingCount = 0;
     let nextReturnCode = 0;
+    let rejectNonRegisteredClientId = false;
     let nativeConnected = false;
     let nextPublishResult = true;
 
     const mockNativeModule: NativeMqttTcpModuleSpec = {
       async connect(opts) {
         connectCalls.push({ ...opts });
+        if (
+          rejectNonRegisteredClientId &&
+          String(opts.clientId ?? '') !== SMARTNEST_APP_DEFAULT_CLIENT_ID &&
+          !/^[0-9a-f]{24}$/i.test(String(opts.clientId ?? ''))
+        ) {
+          return {
+            ok: false,
+            returnCode: 5,
+            errorMessage: 'CONNACK rc=5 (Not Authorized — clientId not registered)',
+          };
+        }
         if (nextReturnCode !== 0) {
           return {
             ok: false,
@@ -4351,6 +4550,8 @@ async function runAllTests(): Promise<void> {
       });
 
       const res1 = await tcpConn.connect(tcpCfg, tcpCreds);
+      const expectedDedicatedTcpClientId = getAppSmartnestClientId(outletMap)!;
+      const esp32AllFourOutlets = Object.values(outletMap);
       assert(
         res1.ok &&
           wsFallbackUsed === false &&
@@ -4361,13 +4562,16 @@ async function runAllTests(): Promise<void> {
           connectCalls[0].brokerUrl === 'tcp://smartnest.cz:1883' &&
           connectCalls[0].username === 'nour' &&
           connectCalls[0].password === '0123456789abcdef0123456789abcdef' &&
-          connectCalls[0].clientId === '64f900000000000000000004' &&
+          connectCalls[0].clientId === expectedDedicatedTcpClientId &&
+          expectedDedicatedTcpClientId === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
+          !esp32AllFourOutlets.includes(expectedDedicatedTcpClientId) &&
+          !expectedDedicatedTcpClientId.startsWith(SMARTNEST_CLIENT_ID_PREFIX) &&
           connectCalls[0].cleanSession === true &&
           connectCalls[0].keepAliveSec === 60 &&
           subscribeCalls.length === 1 &&
           subscribeCalls[0].qos === 1 &&
           subscribeCalls[0].topics.length === 8,
-        'Native TCP connects directly to tcp://smartnest.cz:1883 with last-slot app clientId, cleanSession, 60s keep-alive, and QoS 1 wildcard topics without touching WebSocket'
+        'Native TCP connects directly to tcp://smartnest.cz:1883 with dedicated 5th Device ID (SMARTNEST_APP_DEFAULT_CLIENT_ID), separate from all 4 outlet deviceIds[0..3], with cleanSession, 60s keep-alive, and QoS 1 wildcard topics'
       );
 
       // Re-invoking connect() reuses the persistent native TCP session without reconnecting
@@ -4397,17 +4601,26 @@ async function runAllTests(): Promise<void> {
         targetState: true,
       });
       await new Promise((r) => setTimeout(r, 540));
-      const latestPub = publishCalls[publishCalls.length - 1];
+      const relayPub = publishCalls.find(
+        (p) =>
+          p.topic === '64f900000000000000000001/directive/status' &&
+          p.payload === 'RELAY:1:ON'
+      );
+      const powerStatePub = publishCalls.find(
+        (p) =>
+          p.topic === '64f900000000000000000002/directive/powerState' &&
+          p.payload === 'ON'
+      );
       assert(
         pubRes.ok &&
-          latestPub !== undefined &&
-          latestPub.topic ===
-            '64f900000000000000000001/directive/status' &&
-          latestPub.payload === 'RELAY:1:ON' &&
-          latestPub.qos === 1 &&
-          latestPub.retained === false &&
+          relayPub !== undefined &&
+          relayPub.qos === 1 &&
+          relayPub.retained === false &&
+          powerStatePub !== undefined &&
+          powerStatePub.qos === 1 &&
+          powerStatePub.retained === false &&
           !inboundEvents.some((e) => e.type === 'command_ack'),
-        'Native TCP publishes deterministic RELAY:1:ON to <primaryId>/directive/status (QoS 1) after 500ms rate-limit spacing without emitting a fake optimistic command_ack'
+        'Native TCP publishes deterministic RELAY:1:ON to <primaryId>/directive/status AND ON to <slot2Id>/directive/powerState (QoS 1) without emitting a fake optimistic command_ack'
       );
 
       // Receive inbound <deviceId>/report/powerState & verify virtual channel online="false" is ignored
@@ -4462,33 +4675,72 @@ async function runAllTests(): Promise<void> {
         'AppState background/active transitions preserve active native TCP session'
       );
 
-      // Verify CONNACK rc=5 (Not authorized) halts auto-reconnect immediately (zero tight loop)
-      tcpConn.disconnect('Prepare rc=5 test');
+      // Verify real-world smartnest.cz:1883 strict registered-24-hex clientId enforcement:
+      // because the app connects directly with dedicated slot-4 Device ID (deviceIds[3]),
+      // smartnest.cz authorizes on the very first attempt (rc=0) with zero rc=5 error and zero ESP32 channel collision.
+      tcpConn.disconnect('Prepare smartnest.cz strict 24-hex registered clientId test');
       assert(disconnectCount >= 1, 'Explicit disconnect closes native TCP client');
+      const callsBeforeStrictRegistered = connectCalls.length;
+      rejectNonRegisteredClientId = true;
+      const strictRegRes = await tcpConn.connect(tcpCfg, tcpCreds);
+      const strictRegAttempt = tcpConn.getLastConnectAttempt();
+      const esp32ChannelSet = new Set([
+        outletMap['1'],
+        outletMap['2'],
+        outletMap['3'],
+      ]);
+      assert(
+        strictRegRes.ok &&
+          tcpConn.getLifecycleState() === 'connected' &&
+          connectCalls.length === callsBeforeStrictRegistered + 1 &&
+          connectCalls[callsBeforeStrictRegistered]?.clientId ===
+            expectedDedicatedTcpClientId &&
+          !esp32ChannelSet.has(
+            String(connectCalls[callsBeforeStrictRegistered]?.clientId ?? '')
+          ) &&
+          strictRegAttempt?.clientId === expectedDedicatedTcpClientId &&
+          strictRegAttempt?.hostPort === 'smartnest.cz:1883' &&
+          strictRegAttempt?.returnCode === 0,
+        'Native TCP connects authorized (rc=0) on first attempt against strict 24-hex Smartnest broker using dedicated 4th Device ID (deviceIds[3]) without touching ESP32 channels deviceIds[0..2]'
+      );
+      rejectNonRegisteredClientId = false;
+
+      // Verify terminal CONNACK rc=5 (e.g. bad API key) halts auto-reconnect immediately with full diagnostics
+      tcpConn.disconnect('Prepare rc=5 terminal auth failure test');
+      const callsBeforeTerminalRc5 = connectCalls.length;
       nextReturnCode = 5;
       const rc5Res = await tcpConn.connect(tcpCfg, {
         username: 'nour',
         passwordOrToken: 'ffffffffffffffffffffffffffffffff',
       });
       await new Promise((r) => setTimeout(r, 75));
+      const rc5Attempt = tcpConn.getLastConnectAttempt();
       assert(
         !rc5Res.ok &&
           rc5Res.errorCode === 'AUTH_FAILED' &&
-          (rc5Res.errorMessage ?? '').includes('64f900000000000000000004') &&
+          (rc5Res.errorMessage ?? '').includes(expectedDedicatedTcpClientId) &&
           (rc5Res.errorMessage ?? '').includes('API Key') &&
+          rc5Attempt?.clientId === expectedDedicatedTcpClientId &&
+          !esp32ChannelSet.has(String(rc5Attempt?.clientId ?? '')) &&
+          rc5Attempt?.username === 'nour' &&
+          rc5Attempt?.hostPort === 'smartnest.cz:1883' &&
+          rc5Attempt?.returnCode === 5 &&
+          rc5Attempt?.deviceIds[0] === '64f900000000000000000001' &&
           tcpConn
             .getDiagnosticLogs()
             .some(
               (l) =>
                 l.message.includes('code=5 Not Authorized') &&
-                l.message.includes('clientId="64f900000000000000000004"') &&
+                l.message.includes(`clientId="${expectedDedicatedTcpClientId}"`) &&
                 l.message.includes('username="nour"') &&
+                l.message.includes('host="smartnest.cz:1883"') &&
+                l.message.includes('deviceIds=[64f900000000000000000001,') &&
                 l.message.includes('transport="native-tcp')
             ) &&
           tcpConn.isAuthRejected() === true &&
           tcpConn.getLifecycleState() === 'error' &&
-          connectCalls.length === 3,
-        'Native TCP CONNACK rc=5 sets AUTH_FAILED (citing credentials, rejected clientId & code=5 Not Authorized diagnostic) and halts auto-reconnect with zero retry loop'
+          connectCalls.length === callsBeforeTerminalRc5 + 1,
+        'Native TCP terminal CONNACK rc=5 sets AUTH_FAILED (citing dedicated slot-4 clientId, credentials, host:port, deviceIds & code=5 Not Authorized diagnostic) and halts auto-reconnect with zero ESP32 channel collision'
       );
 
       // 14d. Automatic WebSocket Fallback (`wss://smartnest.cz/mqtt`) when Native TCP module is unavailable (Web / Expo Go)
@@ -5224,7 +5476,7 @@ async function runAllTests(): Promise<void> {
       );
       assert(
         ESP32_TELEMETRY_WATCHDOG_GRACE_MS === 120_000 &&
-          ESP32_POST_PROBE_GRACE_MS === 20_000 &&
+          ESP32_POST_PROBE_GRACE_MS === 25_000 &&
           aliveAt56s === true &&
           deviceConnectionService.isEspOnline() === true &&
           useDeviceStore.getState().connectivity === 'online',
@@ -5272,17 +5524,19 @@ async function runAllTests(): Promise<void> {
           },
           true
         );
+      const s14iClientId = getAppSmartnestClientId(outletMap)!;
       assert(
         initialFourSlotRes.ok &&
-          connectCalls[0]?.clientId === '64f900000000000000000004' &&
+          connectCalls[0]?.clientId === s14iClientId &&
+          s14iClientId === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
           connectCalls[0]?.username === 'nour' &&
           connectCalls[0]?.password === '0123456789abcdef0123456789abcdef' &&
           publishCalls[0]?.topic === '64f900000000000000000001/directive/status',
-        'Suite 14i: Initial 4-slot session trims credentials, connects using last slot (0004) as non-colliding appClientId, and anchors status on slot 0 (0001)'
+        'Suite 14i: Initial 4-slot session trims credentials, connects using dedicated 5th Device ID (SMARTNEST_APP_DEFAULT_CLIENT_ID), and anchors status on slot 0 (0001)'
       );
 
-      // Verify Requirement 3: With 3 valid IDs [id0, "", id2, id3], primaryDeviceId === id0 while appClientId === id3 (exact ID, no suffix);
-      // with 1 valid ID [id0, "", "", ""], appClientId === id0.
+      // Verify dedicated 5th Device ID contract: always uses SMARTNEST_APP_DEFAULT_CLIENT_ID ("6b149bd9e52f7e8a70f698aa"),
+      // strictly forbids ALL 4 outlet Device IDs (deviceIds[0..3]) and unregistered 24-hex IDs, and keeps generated non-Smartnest IDs safe ASCII <= 23 bytes.
       const threeIds = [
         '6aff5889e52f7e8a70f6984f',
         '',
@@ -5290,14 +5544,23 @@ async function runAllTests(): Promise<void> {
         '64f900000000000000000004',
       ];
       const oneId = ['6aff5889e52f7e8a70f6984f', '', '', ''];
+      const freshGenClientId = generateUniqueSmartnestClientId();
       assert(
         getPrimarySmartnestDeviceId(threeIds) === '6aff5889e52f7e8a70f6984f' &&
-          getAppSmartnestClientId(threeIds) === '64f900000000000000000004' &&
-          !getAppSmartnestClientId(threeIds)!.includes('-app') &&
-          !getAppSmartnestClientId(threeIds)!.includes('-mobile') &&
+          getAppSmartnestClientId(threeIds) === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
           getPrimarySmartnestDeviceId(oneId) === '6aff5889e52f7e8a70f6984f' &&
-          getAppSmartnestClientId(oneId) === '6aff5889e52f7e8a70f6984f',
-        'Suite 14i: 3 valid IDs [id0, "", id2, id3] resolve primaryDeviceId=id0 and appClientId=id3 (exact ID), while 1 valid ID [id0, "", "", ""] resolves appClientId=id0'
+          getAppSmartnestClientId(oneId) === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
+          freshGenClientId.startsWith('electronova-') &&
+          freshGenClientId.length <= MAX_MQTT_CLIENT_ID_LENGTH &&
+          !/\s/.test(freshGenClientId) &&
+          isValidAppMqttClientId(freshGenClientId, threeIds) &&
+          isValidAppMqttClientId(SMARTNEST_APP_DEFAULT_CLIENT_ID, threeIds) &&
+          !isValidAppMqttClientId('6b0b3634e52f7e8a70f6988a') &&
+          !isValidAppMqttClientId('64f900000000000000000004', threeIds) &&
+          !isValidAppMqttClientId('deadbeefdeadbeefdeadbeef', threeIds) &&
+          !isValidAppMqttClientId('6aff5889e52f7e8a70f6984f', threeIds) &&
+          !isValidAppMqttClientId('64f900000000000000000003', threeIds),
+        'Suite 14i: Smartnest app clientId resolves to dedicated 5th Device ID (SMARTNEST_APP_DEFAULT_CLIENT_ID) and strictly rejects all 4 outlet deviceIds[0..3] and unregistered 24-hex IDs'
       );
 
       // Verify directive builder contracts for RELAY:<index>:<ON|OFF> and SET_DEVICES:<ids.join(",")>
@@ -5358,9 +5621,9 @@ async function runAllTests(): Promise<void> {
             partialTwoSlotMap['2'],
             partialTwoSlotMap['3'],
             partialTwoSlotMap['4'],
-          ]) === '64f900000000000000000003' &&
+          ]) === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
           connectCalls.length === 2 &&
-          connectCalls[1].clientId === '64f900000000000000000003' &&
+          connectCalls[1].clientId === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
           subscribeCalls.length === 2 &&
           subscribeCalls[1].topics.length === 4 &&
           !subscribeCalls[1].topics.some(
@@ -5371,7 +5634,7 @@ async function runAllTests(): Promise<void> {
           postUpdateState.pairedDeviceId === '64f900000000000000000002' &&
           postUpdateState.deviceInfo.id === '64f900000000000000000002' &&
           savedPartialCfg.deviceId === '64f900000000000000000002',
-        'Suite 14i: Saving slots while connected publishes SET_DEVICES before reconnecting, promotes slot 1 as primary anchor & slot 2 as appClientId, subscribes only to non-empty IDs, and updates strip metadata'
+        'Suite 14i: Saving slots while connected publishes SET_DEVICES before reconnecting, promotes slot 1 as primary anchor, falls back to dedicated default slot-4 appClientId when slot 4 is cleared, subscribes only to non-empty IDs, and updates strip metadata'
       );
 
       // Deliver live report/status on promoted primary anchor (slot 1 -> 64f9...0002) reconciling all 4 physical relays
@@ -5661,48 +5924,141 @@ async function runAllTests(): Promise<void> {
         'Suite 14k: mqtt.publish() returning false rolls back optimistic toggle cleanly'
       );
 
-      // Suite 14l: Online-Aware appClientId Selection & Live Telemetry ESP32_OFFLINE Recovery / Pre-Offline STATUS Probe
+      // Suite 14l: Persisted Dynamic appClientId Across Restarts, Stale 24-Hex clientId Rejection & Live Telemetry ESP32_OFFLINE Recovery
       const slotIdsFour = [
         '64f900000000000000000001',
         '',
         '64f900000000000000000003',
         '64f900000000000000000004',
       ];
+      // Verify persistence across simulated cold restart via hydrateOrCreateSmartnestClientId
+      const preRestartClientId = await hydrateOrCreateSmartnestClientId(
+        persistentStorage
+      );
+      resetSmartnestClientIdCacheForTests(null);
+      const postRestartClientId = await hydrateOrCreateSmartnestClientId(
+        persistentStorage
+      );
       assert(
         getPrimarySmartnestDeviceId(slotIdsFour) === '64f900000000000000000001' &&
+          preRestartClientId === postRestartClientId &&
+          postRestartClientId.startsWith('electronova-') &&
           getAppSmartnestClientId(slotIdsFour, [
             '64f900000000000000000001',
             '64f900000000000000000003',
-          ]) === '64f900000000000000000003' &&
-          getAppSmartnestClientId(slotIdsFour, {
-            '64f900000000000000000001': true,
-            '64f900000000000000000004': false,
-          }) === '64f900000000000000000003' &&
-          getAppSmartnestClientId(
-            ['64f900000000000000000001', '64f900000000000000000002'],
-            ['64f900000000000000000001']
-          ) === '64f900000000000000000001',
-        'Suite 14l: getAppSmartnestClientId prefers an online slot (distinct from primaryDeviceId when available) when another slot is offline, with zero suffixes'
+          ]) === SMARTNEST_APP_DEFAULT_CLIENT_ID,
+        'Suite 14l: hydrateOrCreateSmartnestClientId persists non-Smartnest install ID while getAppSmartnestClientId resolves to dedicated 5th Smartnest app Device ID distinct from all 4 ESP32 outlet deviceIds[0..3]'
       );
 
-      // Report secondary slot 0004 offline and slot 0003 online, then reconnect -> connects with clientId=0003 while anchoring status on 0001
-      for (const listener of nativeListeners) {
-        listener({
-          type: 'message',
-          topic: '64f900000000000000000004/report/online',
-          payload: 'false',
-          qos: 1,
-          retained: false,
-        });
-        listener({
-          type: 'message',
-          topic: '64f900000000000000000003/report/online',
-          payload: 'true',
-          qos: 1,
-          retained: false,
-        });
-      }
-      deviceConnectionService.disconnect('Reconnect to verify online-preferred appClientId');
+      // Verify dynamic outlet Device ID resolution precedence & malformed/duplicate filtering
+      const inspectedMixed = inspectSmartnestOutletMap({
+        '1': 'EN-ESP32-S4-8A4F',         // hardware serial -> rejected as malformed
+        '2': '6b0b3634e52f7e8a70f6988a', // valid active registered Smartnest ID
+        '3': '6b0b3634e52f7e8a70f6988a', // shifted duplicate of slot 2 -> rejected
+        '4': 'bad id/with spaces',       // malformed -> rejected
+      });
+      const dynUserWins = resolveDynamicSmartnestOutletMap({
+        userInput: { '1': '64fb00000000000000000001' },
+        persistedStorage: { '1': '64fc00000000000000000001' },
+        runtimeState: { '1': '64fd00000000000000000001' },
+        allowInitialDefaultFallback: true,
+      });
+      const dynRuntimeWinsOverDefault = resolveDynamicSmartnestOutletMap({
+        persistedStorage: { '1': '', '2': '', '3': '', '4': '' },
+        runtimeState: { '2': '64fd00000000000000000002' },
+        allowInitialDefaultFallback: true,
+      });
+      const dynEmptyWithoutFallback = resolveDynamicSmartnestOutletMap({
+        userInput: { '1': 'EN-ESP32-S4-8A4F' },
+        persistedStorage: { '1': '', '2': '', '3': '', '4': '' },
+        runtimeState: { '1': '', '2': '', '3': '', '4': '' },
+        allowInitialDefaultFallback: false,
+      });
+      const dynEmptyWithInitialFallback = resolveDynamicSmartnestOutletMap({
+        persistedStorage: { '1': '', '2': '', '3': '', '4': '' },
+        runtimeState: { '1': '', '2': '', '3': '', '4': '' },
+        allowInitialDefaultFallback: true,
+      });
+      assert(
+        inspectedMixed.hasIssues &&
+          inspectedMixed.malformedSlots.includes('1') &&
+          inspectedMixed.duplicateSlots.includes('3') &&
+          inspectedMixed.malformedSlots.includes('4') &&
+          inspectedMixed.normalized['1'] === '' &&
+          inspectedMixed.normalized['2'] === '6b0b3634e52f7e8a70f6988a' &&
+          inspectedMixed.normalized['3'] === '' &&
+          inspectedMixed.normalized['4'] === '' &&
+          dynUserWins['1'] === '64fb00000000000000000001' &&
+          dynUserWins['2'] === '' &&
+          dynRuntimeWinsOverDefault['2'] === '64fd00000000000000000002' &&
+          dynRuntimeWinsOverDefault['1'] === '' &&
+          dynEmptyWithoutFallback['1'] === '' &&
+          dynEmptyWithInitialFallback['1'] === '6aff5889e52f7e8a70f6984f' &&
+          dynEmptyWithInitialFallback['2'] === '6aff58e1e52f7e8a70f69851' &&
+          dynEmptyWithInitialFallback['3'] === '6aff58f3e52f7e8a70f69852' &&
+          dynEmptyWithInitialFallback['4'] === '6b0b3634e52f7e8a70f6988a',
+        'Suite 14l: Dynamic outlet resolution prioritizes user/persisted/runtime IDs over initial fallback, accepts 6b0b3634e52f7e8a70f6988a as Outlet 4, and cleanly filters strip serials, malformed, and shifted duplicate entries'
+      );
+
+      // Verify ALL 4 ESP32 outlet Device IDs (deviceIds[0..3]), unregistered 24-hex IDs,
+      // and strip serials are STRICTLY FORBIDDEN as MQTT clientId, while the dedicated 5th
+      // Smartnest app Device ID (SMARTNEST_APP_DEFAULT_CLIENT_ID = "6b149bd9e52f7e8a70f698aa") is accepted.
+      assert(
+        !isValidAppMqttClientId('6aff5889e52f7e8a70f6984f', SMARTNEST_ESP32_DEFAULT_OUTLET_IDS) &&
+          !isValidAppMqttClientId('6aff58e1e52f7e8a70f69851', SMARTNEST_ESP32_DEFAULT_OUTLET_IDS) &&
+          !isValidAppMqttClientId('6aff58f3e52f7e8a70f69852', SMARTNEST_ESP32_DEFAULT_OUTLET_IDS) &&
+          !isValidAppMqttClientId('6b0b3634e52f7e8a70f6988a', SMARTNEST_ESP32_DEFAULT_OUTLET_IDS) &&
+          isValidAppMqttClientId(SMARTNEST_APP_DEFAULT_CLIENT_ID, SMARTNEST_ESP32_DEFAULT_OUTLET_IDS) &&
+          !isValidAppMqttClientId('deadbeefdeadbeefdeadbeef', SMARTNEST_ESP32_DEFAULT_OUTLET_IDS) &&
+          !isValidAppMqttClientId('EN-ESP32-S4-8A4F', SMARTNEST_ESP32_DEFAULT_OUTLET_IDS),
+        'Suite 14l: All 4 ESP32 outlet deviceIds[0..3], unregistered 24-hex IDs, and strip serials are strictly forbidden as MQTT clientId while dedicated 5th app Device ID is accepted'
+      );
+
+      // Verify passing an ESP32 outlet (deviceIds[0] or deviceIds[3]) OR an unregistered electronova-* string
+      // in credentials.clientId for Smartnest is discarded in favor of dedicated 5th app clientId
+      deviceConnectionService.disconnect('Reconnect to verify ESP32 outlet clientId rejection');
+      connectCalls.length = 0;
+      const espCh0RejectedRes = await useDeviceStore.getState().connectHardware(
+        {
+          ...tcpCfg,
+          smartnestOutletDeviceIds: { ...SMARTNEST_ESP32_DEFAULT_OUTLET_IDS },
+        },
+        {
+          ...tcpCreds,
+          clientId: '6b0b3634e52f7e8a70f6988a',
+        },
+        true
+      );
+      deviceConnectionService.disconnect('Reconnect to verify unregistered electronova-* rejection on Smartnest');
+      const unregDynamicRejectedRes = await useDeviceStore.getState().connectHardware(
+        {
+          ...tcpCfg,
+          smartnestOutletDeviceIds: { ...SMARTNEST_ESP32_DEFAULT_OUTLET_IDS },
+        },
+        {
+          ...tcpCreds,
+          clientId: postRestartClientId,
+        },
+        true
+      );
+      assert(
+        espCh0RejectedRes.ok &&
+          unregDynamicRejectedRes.ok &&
+          connectCalls[0]?.clientId === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
+          connectCalls[1]?.clientId === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
+          useDeviceStore.getState().smartnestOutletDeviceIds['1'] ===
+            '6aff5889e52f7e8a70f6984f' &&
+          useDeviceStore.getState().smartnestOutletDeviceIds['2'] ===
+            '6aff58e1e52f7e8a70f69851' &&
+          useDeviceStore.getState().smartnestOutletDeviceIds['3'] ===
+            '6aff58f3e52f7e8a70f69852' &&
+          useDeviceStore.getState().smartnestOutletDeviceIds['4'] ===
+            '6b0b3634e52f7e8a70f6988a',
+        'Suite 14l: Passing any outlet Device ID or unregistered electronova-* on Smartnest resolves to dedicated 5th app clientId while keeping all 4 outlet Device IDs intact'
+      );
+
+      // Verify an unregistered 24-hex clientId in credentials is discarded in favor of dedicated 5th app clientId and logged
+      deviceConnectionService.disconnect('Reconnect to verify unregistered 24-hex clientId discard');
       connectCalls.length = 0;
       publishCalls.length = 0;
       const onlineClientConnRes = await useDeviceStore.getState().connectHardware(
@@ -5715,14 +6071,26 @@ async function runAllTests(): Promise<void> {
             '4': '64f900000000000000000004',
           },
         },
-        tcpCreds,
+        {
+          ...tcpCreds,
+          clientId: 'deadbeefdeadbeefdeadbeef',
+        },
         true
       );
       assert(
         onlineClientConnRes.ok &&
-          connectCalls[0]?.clientId === '64f900000000000000000003' &&
-          publishCalls[0]?.topic === '64f900000000000000000001/directive/status',
-        'Suite 14l: Reconnect selects online secondary slot (0003) as MQTT clientId when slot 0004 is offline while keeping primaryDeviceId (0001) for status topics'
+          connectCalls[0]?.clientId === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
+          publishCalls[0]?.topic === '64f900000000000000000001/directive/status' &&
+          useDeviceStore.getState().smartnestOutletDeviceIds['1'] ===
+            '64f900000000000000000001' &&
+          useDeviceStore.getState().smartnestOutletDeviceIds['4'] ===
+            '64f900000000000000000004' &&
+          deviceConnectionService
+            .getDiagnosticLogs()
+            .some((l) =>
+              l.message.includes(`clientId=${SMARTNEST_APP_DEFAULT_CLIENT_ID}`)
+            ),
+        'Suite 14l: Unregistered 24-hex clientId is discarded in favor of dedicated 5th app clientId, logged in diagnostics, and never overwrites outlet Device IDs'
       );
 
       // Simulate prior ESP32_OFFLINE state + active offline notice, then deliver live report/status -> clears ESP32_OFFLINE & notice immediately
@@ -5847,13 +6215,19 @@ async function runAllTests(): Promise<void> {
             },
             outletMap
           );
+          const boundSlotId = layout.ids[i].trim();
+          const expectedCount = boundSlotId ? 2 : 1;
           assert(
-            directives.length === 1 &&
+            directives.length === expectedCount &&
               directives[0].topic === `${primaryDeviceId}/directive/status` &&
               directives[0].payload === `RELAY:${i}:${target ? 'ON' : 'OFF'}` &&
               directives[0].channelNumber === i + 1 &&
-              channelToRelayIndex(channel!) === i,
-            `Suite 15 [${layout.label}]: tapping ${outletId} ALWAYS dispatches RELAY:${i}:${target ? 'ON' : 'OFF'} to ${primaryDeviceId}/directive/status`
+              channelToRelayIndex(channel!) === i &&
+              (!boundSlotId ||
+                (directives[1].topic === `${boundSlotId}/directive/powerState` &&
+                  directives[1].payload === (target ? 'ON' : 'OFF') &&
+                  directives[1].channelNumber === i + 1)),
+            `Suite 15 [${layout.label}]: tapping ${outletId} ALWAYS dispatches RELAY:${i}:${target ? 'ON' : 'OFF'} to ${primaryDeviceId}/directive/status${boundSlotId ? ` plus ${boundSlotId}/directive/powerState` : ''}`
           );
         }
       }
@@ -5868,12 +6242,26 @@ async function runAllTests(): Promise<void> {
         },
         outletMap
       );
+      const masterSubsetRelays = masterSubset.filter(
+        (d) => d.topic === `${primaryDeviceId}/directive/status`
+      );
       assert(
-        masterSubset.length === 2 &&
-          masterSubset.every((d) => d.topic === `${primaryDeviceId}/directive/status`) &&
-          masterSubset[0].payload === 'RELAY:1:ON' &&
-          masterSubset[1].payload === 'RELAY:3:ON',
-        `Suite 15 [${layout.label}]: Master Power over [CH2, CH4] dispatches RELAY:1 & RELAY:3 (no index shifting)`
+        masterSubsetRelays.length === 2 &&
+          masterSubsetRelays[0].payload === 'RELAY:1:ON' &&
+          masterSubsetRelays[1].payload === 'RELAY:3:ON' &&
+          (!layout.ids[1].trim() ||
+            masterSubset.some(
+              (d) =>
+                d.topic === `${layout.ids[1].trim()}/directive/powerState` &&
+                d.payload === 'ON'
+            )) &&
+          (!layout.ids[3].trim() ||
+            masterSubset.some(
+              (d) =>
+                d.topic === `${layout.ids[3].trim()}/directive/powerState` &&
+                d.payload === 'ON'
+            )),
+        `Suite 15 [${layout.label}]: Master Power over [CH2, CH4] dispatches RELAY:1 & RELAY:3 plus bound slot powerState mirrors (no index shifting)`
       );
     }
 
@@ -5925,24 +6313,24 @@ async function runAllTests(): Promise<void> {
       'Suite 15: report/powerState updates ONLY the exact slot matching deviceIds[i] in a fixed 4-slot tuple (unbound IDs ignored)'
     );
 
-    // appClientId is collision-free from primaryDeviceId with 2+ valid IDs and decoupled from relays
+    // appClientId uses dedicated 5th Smartnest Device ID, completely separate from all 4 outlet Device IDs ID0..ID3
     const multi: [string, string, string, string] = [ID0, '', ID2, ID3];
     const appClientId = getAppSmartnestClientId(multi);
     const primaryMulti = getPrimarySmartnestDeviceId(multi);
     assert(
-      appClientId !== null &&
+      appClientId === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
         primaryMulti === ID0 &&
-        appClientId !== primaryMulti &&
-        multi.includes(appClientId) &&
-        appClientId.length === 24 &&
-        !/-app|-mobile/.test(appClientId),
-      'Suite 15: appClientId is an exact, unsuffixed Device ID distinct from primaryDeviceId when 2+ IDs exist'
+        !multi.includes(appClientId) &&
+        !/\s/.test(appClientId),
+      'Suite 15: appClientId resolves to dedicated 5th Smartnest Device ID distinct from all 4 outlet deviceIds[0..3]'
     );
     assert(
-      getAppSmartnestClientId(multi, { [ID3]: false, [ID2]: true }) === ID2 &&
-        getAppSmartnestClientId(['', ID1, '', '']) === ID1 &&
+      getAppSmartnestClientId(multi, { [ID3]: false, [ID2]: true }) ===
+        appClientId &&
+        getAppSmartnestClientId(['', ID1, '', '']) ===
+          SMARTNEST_APP_DEFAULT_CLIENT_ID &&
         getPrimarySmartnestDeviceId(['', ID1, '', '']) === ID1,
-      'Suite 15: appClientId prefers an online secondary ID and falls back to primaryDeviceId only with a single ID'
+      'Suite 15: appClientId stays bound to dedicated 5th Device ID regardless of which outlet slots are populated'
     );
     const relayWithClientA = buildSmartnestDirectivesForCommand(
       { commandId: 's15_cA', targetType: 'outlet', channelNumber: 3, targetState: true },
@@ -6028,9 +6416,9 @@ async function runAllTests(): Promise<void> {
         );
       assert(
         s15ConnectRes.ok &&
-          s15ConnectedClientId === ID3 &&
-          (ID3 as string) !== ID0,
-        'Suite 15 E2E: Store connects with collision-free appClientId (ID3) while anchoring topics on primaryDeviceId (ID0)'
+          s15ConnectedClientId === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
+          s15ConnectedClientId === appClientId,
+        'Suite 15 E2E: Store connects with dedicated 5th Smartnest Device ID while anchoring topics on primaryDeviceId (ID0) and avoiding all 4 outlet deviceIds[0..3]'
       );
 
       // Mark ESP32 online via live report/status (all 4 relays initially OFF) and reverse UI display order
@@ -6126,8 +6514,101 @@ async function runAllTests(): Promise<void> {
           s15Publishes.some(
             (p) => p.topic === `${ID0}/directive/status` && p.payload === 'RELAY:2:ON'
           ) &&
-          !s15Publishes.some((p) => p.topic.endsWith('/directive/powerState')),
-        'Suite 15 E2E: Toggling outlet-3 publishes ONLY RELAY:2:ON on <primaryId>/directive/status (never /directive/powerState)'
+          s15Publishes.some(
+            (p) => p.topic === `${ID2}/directive/powerState` && p.payload === 'ON'
+          ),
+        'Suite 15 E2E: Toggling outlet-3 publishes RELAY:2:ON on <primaryId>/directive/status AND ON on <slot3Id>/directive/powerState'
+      );
+
+      // Port 4 (outlet-4 / index 3) dual-publish + instant zero-lag report/status sync
+      s15Publishes.length = 0;
+      const toggleCh4Promise = useDeviceStore
+        .getState()
+        .toggleOutlet('outlet-4', true);
+      await new Promise((r) => setTimeout(r, 15));
+      assert(
+        s15Publishes.length >= 2 &&
+          s15Publishes[0].topic === `${ID0}/directive/status` &&
+          s15Publishes[0].payload === 'RELAY:3:ON' &&
+          s15Publishes[1].topic === `${ID3}/directive/powerState` &&
+          s15Publishes[1].payload === 'ON',
+        'Suite 15 E2E: Port 4 (index 3) immediately publishes RELAY:3:ON on <primaryId>/directive/status followed directly by ON on <slot4Id>/directive/powerState with zero lag'
+      );
+
+      // Incoming report/status immediately syncs all 4 outlet `on` states and clears outlet-4 pending lock
+      for (const listener of s15Listeners) {
+        listener({
+          type: 'message',
+          topic: `${ID0}/report/status`,
+          payload: JSON.stringify({
+            online: true,
+            firmwareVersion: 'v3.3.3-esp32-4mqtt',
+            temp: 34.0,
+            ports: [
+              { i: 0, on: true, a: 0.2, w: 44 },
+              { i: 1, on: false, a: 0, w: 0 },
+              { i: 2, on: true, a: 0.7, w: 154 },
+              { i: 3, on: true, a: 0.5, w: 110 },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+      const postPort4State = useDeviceStore.getState();
+      const toggleCh4Res = await toggleCh4Promise;
+      assert(
+        toggleCh4Res.ok &&
+          !postPort4State.pendingOutletIds.includes('outlet-4') &&
+          postPort4State.outlets.find((o) => o.id === 'outlet-1')?.isOn === true &&
+          postPort4State.outlets.find((o) => o.id === 'outlet-2')?.isOn === false &&
+          postPort4State.outlets.find((o) => o.id === 'outlet-3')?.isOn === true &&
+          postPort4State.outlets.find((o) => o.id === 'outlet-4')?.isOn === true &&
+          postPort4State.outlets.find((o) => o.id === 'outlet-4')?.commandStatus === 'idle',
+        'Suite 15 E2E: Incoming report/status immediately syncs all 4 outlet states (including port 4) and clears pending state with zero lag'
+      );
+
+      // Regression: Unsolicited report/status with {"i":3,"on":true,"a":0.90,"w":198} (without any
+      // separate 6b0b3634e52f7e8a70f6988a/report/powerState message) must simultaneously update
+      // Outlet 4's isOn = true AND currentAmps = 0.9 / powerWatts = 198 when outlet-4 starts OFF
+      useDeviceStore.setState((curr) => ({
+        pendingOutletIds: [],
+        outlets: curr.outlets.map((o) =>
+          o.id === 'outlet-4'
+            ? { ...o, isOn: false, commandStatus: 'idle', lastError: null }
+            : o
+        ),
+      }));
+      for (const listener of s15Listeners) {
+        listener({
+          type: 'message',
+          topic: `${ID0}/report/status`,
+          payload: JSON.stringify({
+            online: true,
+            firmwareVersion: 'v3.3.3-esp32-4mqtt',
+            sensorsReady: true,
+            temp: 34.5,
+            voltage: 220,
+            ports: [
+              { i: 0, on: false, a: 0, w: 0 },
+              { i: 1, on: false, a: 0, w: 0 },
+              { i: 2, on: false, a: 0, w: 0 },
+              { i: 3, on: true, a: 0.9, w: 198 },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+      const syncedPort4State = useDeviceStore.getState();
+      assert(
+        syncedPort4State.outlets.find((o) => o.id === 'outlet-4')?.isOn === true &&
+          syncedPort4State.ports[3]?.on === true &&
+          syncedPort4State.ports[3]?.a === 0.9 &&
+          syncedPort4State.ports[3]?.currentAmps === 0.9 &&
+          syncedPort4State.ports[3]?.w === 198 &&
+          syncedPort4State.ports[3]?.powerWatts === 198,
+        'Suite 15 Regression: report/status with {"i":3,"on":true,"a":0.90,"w":198} sets Outlet 4 isOn=true AND currentAmps=0.9 / powerWatts=198 simultaneously without waiting for report/powerState'
       );
       deviceConnectionService.disconnect('Suite 15 cleanup');
     } finally {
@@ -6138,14 +6619,14 @@ async function runAllTests(): Promise<void> {
   }
 
   // ==========================================================================
-  // SUITE 16: 9.0A Per-Port Cap, 16.0A Total Strip Aggregation & OVERLOAD_16A Protection
+  // SUITE 16: 9.0A Per-Port Cap, 14.0A Total Strip Aggregation & OVERLOAD_16A Protection
   // ==========================================================================
   {
     // 16a. Per-port max current limit strictly clamped to [0.5A, 9.0A] everywhere
     assert(
       MAX_PORT_LIMIT_AMPS === 9.0 &&
         DEFAULT_PORT_LIMIT_AMPS === 9.0 &&
-        MAX_TOTAL_STRIP_AMPS === 16.0 &&
+        MAX_TOTAL_STRIP_AMPS === 14.0 &&
         clampPortLimitAmps(-3) === 0.5 &&
         clampPortLimitAmps(0.2) === 0.5 &&
         clampPortLimitAmps(6.44) === 6.4 &&
@@ -6168,7 +6649,7 @@ async function runAllTests(): Promise<void> {
       'Suite 16a: buildSmartnestSetLimitsDirective clamps out-of-range values strictly to [0.5, 9.0]'
     );
 
-    // 16b. Fallback total aggregation (sum of 4 ports) + dynamic 16A load zones (<12A green, 12-14.5A amber, >14.5A red)
+    // 16b. Fallback total aggregation (sum of 4 ports) + dynamic 14A load zones (<11A green, 11-13A amber, >13A red)
     const fallbackTotals = computeStripTotals(
       [
         { i: 0, a: 3.2, w: 704, kwh: 0.21 },
@@ -6182,17 +6663,17 @@ async function runAllTests(): Promise<void> {
       fallbackTotals.totalA === 11.5 &&
         fallbackTotals.totalW === 2530 &&
         fallbackTotals.totalKwh === 0.8 &&
-        fallbackTotals.maxTotalA === 16.0 &&
-        fallbackTotals.headroomA === 4.5 &&
+        fallbackTotals.maxTotalA === 14.0 &&
+        fallbackTotals.headroomA === 2.5 &&
         fallbackTotals.totalOverload === false,
       'Suite 16b: computeStripTotals accurately sums all 4 ports (A, W, kWh, headroom) when v3.2.0 fields are absent'
     );
 
-    const safeZone = resolveTotalStripLoadStatus(11.9, 16.0, false);
-    const warnZoneLow = resolveTotalStripLoadStatus(12.0, 16.0, false);
-    const warnZoneHigh = resolveTotalStripLoadStatus(14.5, 16.0, false);
-    const dangerZone = resolveTotalStripLoadStatus(14.6, 16.0, false);
-    const trippedZone = resolveTotalStripLoadStatus(0, 16.0, true);
+    const safeZone = resolveTotalStripLoadStatus(10.9, 14.0, false);
+    const warnZoneLow = resolveTotalStripLoadStatus(11.0, 14.0, false);
+    const warnZoneHigh = resolveTotalStripLoadStatus(13.0, 14.0, false);
+    const dangerZone = resolveTotalStripLoadStatus(13.1, 14.0, false);
+    const trippedZone = resolveTotalStripLoadStatus(0, 14.0, true);
     assert(
       safeZone.tone === 'green' &&
         warnZoneLow.tone === 'amber' &&
@@ -6200,7 +6681,7 @@ async function runAllTests(): Promise<void> {
         dangerZone.tone === 'red' &&
         trippedZone.tone === 'red' &&
         trippedZone.percentage === 100,
-      'Suite 16b: 16A hero gauge thresholds classify Safe (<12A), Warning (12A-14.5A), and Danger (>14.5A or tripped)'
+      'Suite 16b: 14A hero gauge thresholds classify Safe (<11A), Warning (11A-13A), and Danger (>13A or tripped)'
     );
 
     // 16c. Live Hardware v3.2.0-esp32 report/status + OVERLOAD_16A lockout + UNLOCK directive recovery
@@ -6276,7 +6757,7 @@ async function runAllTests(): Promise<void> {
             totalA: 12.8,
             totalW: 2816,
             totalKwh: 1.24,
-            maxTotalA: 16.0,
+            maxTotalA: 14.0,
             totalOverload: false,
             lastTrip: 'NONE',
             ports: [
@@ -6296,13 +6777,13 @@ async function runAllTests(): Promise<void> {
           healthyS16.totalAmps === 12.8 &&
           healthyS16.totalWatts === 2816 &&
           healthyS16.totalKwh === 1.24 &&
-          healthyS16.maxTotalAmps === 16.0 &&
+          healthyS16.maxTotalAmps === 14.0 &&
           healthyS16.totalOverload === false &&
           healthyS16.outlets.every((o) => o.isOn === true),
         'Suite 16c: v3.2.0-esp32 report/status populates totalAmps/W/kWh, clamps incoming maxA 10.0->9.0, and keeps all 4 sockets ON'
       );
 
-      // Deliver 16A Master Overload trip (`totalOverload: true`, `lastTrip: "OVERLOAD_16A"`)
+      // Deliver 14A Master Overload trip (legacy OVERLOAD_16A label stays supported) (`totalOverload: true`, `lastTrip: "OVERLOAD_16A"`)
       for (const listener of s16Listeners) {
         listener({
           type: 'message',
@@ -6313,16 +6794,16 @@ async function runAllTests(): Promise<void> {
             sensorsReady: true,
             temp: 43.0,
             voltage: 220,
-            totalA: 16.8,
-            totalW: 3696,
+            totalA: 14.8,
+            totalW: 3256,
             totalKwh: 1.3,
-            maxTotalA: 16.0,
+            maxTotalA: 14.0,
             totalOverload: true,
             lastTrip: 'OVERLOAD_16A',
             ports: [
-              { i: 0, on: true, a: 5.2, w: 1144, maxA: 9.0, tripped: false, sensorOk: true },
-              { i: 1, on: true, a: 5.4, w: 1188, maxA: 9.0, tripped: false, sensorOk: true },
-              { i: 2, on: true, a: 3.2, w: 704, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 0, on: true, a: 4.4, w: 968, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 1, on: true, a: 4.4, w: 968, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 2, on: true, a: 3.0, w: 660, maxA: 9.0, tripped: false, sensorOk: true },
               { i: 3, on: true, a: 3.0, w: 660, maxA: 9.0, tripped: false, sensorOk: true },
             ],
           }),
@@ -6351,10 +6832,10 @@ async function runAllTests(): Promise<void> {
           !blockedMaster.ok &&
           blockedMaster.errorCode === 'HARDWARE_REJECTED' &&
           !s16Publishes.some((p) => p.payload.startsWith('RELAY:')),
-        'Suite 16c: Both single-socket and Master Power turn-on commands are blocked while 16A totalOverload is active'
+        'Suite 16c: Both single-socket and Master Power turn-on commands are blocked while 14A totalOverload is active'
       );
 
-      // Unlocking 16A overload publishes `UNLOCK` to <primaryDeviceId>/directive/status and re-enables switching
+      // Unlocking 14A overload publishes `UNLOCK` to <primaryDeviceId>/directive/status and re-enables switching
       for (const listener of s16Listeners) {
         listener({
           type: 'message',
@@ -6367,7 +6848,7 @@ async function runAllTests(): Promise<void> {
             voltage: 220,
             totalA: 0,
             totalW: 0,
-            maxTotalA: 16.0,
+            maxTotalA: 14.0,
             totalOverload: true,
             lastTrip: 'OVERLOAD_16A',
             ports: [
@@ -6409,7 +6890,7 @@ async function runAllTests(): Promise<void> {
             voltage: 220,
             totalA: 1.5,
             totalW: 330,
-            maxTotalA: 16.0,
+            maxTotalA: 14.0,
             totalOverload: false,
             lastTrip: 'NONE',
             ports: [
@@ -6427,7 +6908,7 @@ async function runAllTests(): Promise<void> {
       assert(
         postUnlockRes.ok &&
           useDeviceStore.getState().outlets[0].isOn === true,
-        'Suite 16c: Sockets can be switched ON cleanly again after UNLOCK clears 16A overload'
+        'Suite 16c: Sockets can be switched ON cleanly again after UNLOCK clears 14A overload'
       );
 
       deviceConnectionService.disconnect('Suite 16 hardware cleanup');
@@ -6435,23 +6916,23 @@ async function runAllTests(): Promise<void> {
       setNativeMqttTcpModuleOverride(undefined);
     }
 
-    // 16d. Demo Mode 16A overload cut-off & unlock verification (`sum(ports) > 16.0A`)
+    // 16d. Demo Mode 14A overload cut-off & unlock verification (`sum(ports) > 14.0A`)
     await useDeviceStore.getState().setTransportEnvironment('mock');
     await useDeviceStore.getState().toggleOutlet('outlet-1', true);
-    useDeviceStore.getState().setDemoPortCurrents([5.0, 5.0, 4.0, 3.0]); // 17.0A > 16.0A (each <= 9.0A)
+    useDeviceStore.getState().setDemoPortCurrents([4.0, 4.0, 4.0, 3.0]); // 15.0A > 14.0A (each <= 9.0A)
     const demoOverloadState = useDeviceStore.getState();
     assert(
-      demoOverloadState.totalAmps === 17.0 &&
+      demoOverloadState.totalAmps === 15.0 &&
         demoOverloadState.totalOverload === true &&
         demoOverloadState.outlets.every((o) => o.isOn === false),
-      'Suite 16d: Demo Mode cuts off all 4 sockets when sum of port currents (17.0A) exceeds 16.0A even when each port <= 9.0A'
+      'Suite 16d: Demo Mode cuts off all 4 sockets when sum of port currents (15.0A) exceeds 14.0A even when each port <= 9.0A'
     );
     const demoBlocked = await useDeviceStore
       .getState()
       .toggleOutlet('outlet-1', true);
     assert(
       !demoBlocked.ok && demoBlocked.errorCode === 'HARDWARE_REJECTED',
-      'Suite 16d: Demo Mode blocks turning sockets ON while 16A overload is active'
+      'Suite 16d: Demo Mode blocks turning sockets ON while 14A overload is active'
     );
     await useDeviceStore.getState().unlockTotalOverload();
     const demoAfterUnlock = await useDeviceStore
@@ -6462,7 +6943,7 @@ async function runAllTests(): Promise<void> {
       'Suite 16d: Demo Mode unlockTotalOverload() resets overload and restores socket switching'
     );
 
-    pass('16. 9.0A Per-Port Cap, 16.0A Total Strip Current Aggregation & OVERLOAD_16A Protection');
+    pass('16. 9.0A Per-Port Cap, 14.0A Total Strip Current Aggregation & OVERLOAD_16A Protection');
   }
 
   // ==========================================================================
@@ -6578,7 +7059,7 @@ async function runAllTests(): Promise<void> {
             voltage: 220,
             totalA: 3.6,
             totalW: 792,
-            maxTotalA: 16.0,
+            maxTotalA: 14.0,
             totalOverload: false,
             ports: [
               { i: 0, on: true, a: 0.9, w: 198, maxA: 9.0, tripped: false, sensorOk: true },
@@ -6664,7 +7145,7 @@ async function runAllTests(): Promise<void> {
             voltage: 220,
             totalA: 2.7,
             totalW: 594,
-            maxTotalA: 16.0,
+            maxTotalA: 14.0,
             totalOverload: false,
             ports: [
               { i: 0, on: true, a: 0.9, w: 198, maxA: 9.0, tripped: false, sensorOk: true },
@@ -6762,7 +7243,6 @@ async function runAllTests(): Promise<void> {
       ['common.json', arCommon as Record<string, unknown>, enCommon as Record<string, unknown>],
       ['dashboard.json', arDashboard as Record<string, unknown>, enDashboard as Record<string, unknown>],
       ['settings.json', arSettings as Record<string, unknown>, enSettings as Record<string, unknown>],
-      ['voice.json', arVoice as Record<string, unknown>, enVoice as Record<string, unknown>],
     ];
 
     for (const [fileName, arBundle, enBundle] of localeBundles) {
@@ -6902,7 +7382,7 @@ async function runAllTests(): Promise<void> {
 
       // Protection warnings, error presenters, and Total Current screen translations in English mode
       const enPortTripMsg = formatOvercurrentTripWarning(9.0);
-      const enOverloadMsg = formatTotalOverloadWarning(16.0);
+      const enOverloadMsg = formatTotalOverloadWarning(14.0);
       const enThermalMsg = getThermalCutoutWarning();
       const enPresentedSrc = presentError({
         subsystem: 'MQTT',
@@ -6916,7 +7396,7 @@ async function runAllTests(): Promise<void> {
       });
       const totalCurrentStrings = [
         translate('dashboard:totalCurrent.screenTitle'),
-        translate('dashboard:totalCurrent.overloadBannerTitle', { maxAmps: '16' }),
+        translate('dashboard:totalCurrent.overloadBannerTitle', { maxAmps: '14' }),
         translate('dashboard:totalCurrent.unlockAllBtn'),
         translate('dashboard:totalCurrent.socketBreakdownTitle'),
         translate('dashboard:outletCard.portLimitShort', { limit: '9.0A' }),
@@ -7063,7 +7543,7 @@ async function runAllTests(): Promise<void> {
             totalA: 0,
             totalW: 0,
             totalKwh: 0.1,
-            maxTotalA: 16.0,
+            maxTotalA: 14.0,
             totalOverload: false,
             ports: [
               { i: 0, on: false, a: 0, w: 0, kwh: 0.05, maxA: 9.0, tripped: false, sensorOk: true },
@@ -7102,7 +7582,7 @@ async function runAllTests(): Promise<void> {
             totalA: 6.3,
             totalW: 1399,
             totalKwh: 0.72,
-            maxTotalA: 16.0,
+            maxTotalA: 14.0,
             totalOverload: false,
             ports: [
               { i: 0, on: false, a: 1.4, w: 311, kwh: 0.18, maxA: 9.0, tripped: false, sensorOk: true },
@@ -7150,7 +7630,7 @@ async function runAllTests(): Promise<void> {
             totalA: 6.55,
             totalW: 1441,
             totalKwh: 0.75,
-            maxTotalA: 16.0,
+            maxTotalA: 14.0,
             totalOverload: false,
             ports: [
               { i: 0, on: true, a: 1.65, w: 363, kwh: 0.2, maxA: 9.0, tripped: false, sensorOk: true },
@@ -7220,12 +7700,12 @@ async function runAllTests(): Promise<void> {
     );
     const arHeroCap = translate(
       'dashboard:totalCurrent.heroCapacityLabel',
-      { maxAmps: '16.0' },
+      { maxAmps: '14.0' },
       'ar'
     );
     const enHeroCap = translate(
       'dashboard:totalCurrent.heroCapacityLabel',
-      { maxAmps: '16.0' },
+      { maxAmps: '14.0' },
       'en'
     );
     const arSafeBadge = translate('dashboard:totalCurrent.badgeSafe', undefined, 'ar');
@@ -7236,9 +7716,9 @@ async function runAllTests(): Promise<void> {
         enLoadPct === 'Load: 16%' &&
         arLimitShort.includes('9.0 A') &&
         enLimitShort === 'Limit: 9.0 A' &&
-        arHeroCap.includes('16.0 A') &&
+        arHeroCap.includes('14.0 A') &&
         !arHeroCap.includes('/ ·') &&
-        enHeroCap === 'of 16.0 A Master Capacity' &&
+        enHeroCap === 'of 14.0 A Master Capacity' &&
         arSafeBadge === 'آمن' &&
         enSafeBadge === 'Safe',
       `Suite 19b: Outlet Detail & Total Current i18n keys interpolate numeric values cleanly in AR & EN ("${arLoadPct}", "${arLimitShort}", "${arHeroCap}", "${enHeroCap}")`
@@ -7368,49 +7848,1286 @@ async function runAllTests(): Promise<void> {
     pass('19. Zero-Delay Live Telemetry During Optimistic Guard, Interpolation & Preset Auto-Fill');
   }
 
-  // ==========================================================================
-  // SUITE 20: Voice Assistant (Gemini Live Tools, Session Protocol & StripAdapter)
-  // ==========================================================================
+  // ───────────────────────────────────────────────────────────────────────────
+  // 20. Offline & Uncalibrated Telemetry Masking + Disconnect Cache Reset
+  // ───────────────────────────────────────────────────────────────────────────
   {
-    await runVoiceAssistantTests();
+    // 20a. Disconnected (isConnected === false) masks stale 40.1°C & 0.0A to "--°C" and "-- A / 14A"
+    const offlineMasked = resolveDashboardTelemetryDisplay({
+      isConnected: false,
+      sensorsReady: true,
+      temperatureC: 40.1,
+      totalCurrentAmps: 0.0,
+      totalAmps: 0.0,
+      maxTotalAmps: 14.0,
+      voltage: 220,
+      isDemoMode: false,
+      activeOutletCount: 2,
+    });
+    assert(
+      offlineMasked.canShowLiveTelemetry === false &&
+        offlineMasked.displayTempC === null &&
+        offlineMasked.displayTotalAmps === null &&
+        offlineMasked.temperatureText === '--°C' &&
+        offlineMasked.temperatureBidiText === '\u2066--°C\u2069' &&
+        offlineMasked.totalCurrentText === '-- A / 14A' &&
+        offlineMasked.totalCurrentBidiText === '\u2066-- A / 14A\u2069',
+      `Suite 20a: Disconnected strip masks stale 40.1°C and 0.0A to "--°C" and "-- A / 14A" (got temp="${offlineMasked.temperatureText}", total="${offlineMasked.totalCurrentText}")`
+    );
 
-    // Verify real StripAdapter against useDeviceStore in Demo Mode
+    // 20b. Connected but sensorsReady === false ("الحساسات غير مفعّلة بعد") also masks to "--°C" and "-- A / 14A"
+    const uncalibratedMasked = resolveDashboardTelemetryDisplay({
+      isConnected: true,
+      sensorsReady: false,
+      temperatureC: 40.1,
+      totalCurrentAmps: 0.0,
+      totalAmps: 0.0,
+      maxTotalAmps: 14.0,
+      voltage: 220,
+      isDemoMode: false,
+      activeOutletCount: 1,
+    });
+    assert(
+      uncalibratedMasked.canShowLiveTelemetry === false &&
+        uncalibratedMasked.displayTempC === null &&
+        uncalibratedMasked.displayTotalAmps === null &&
+        uncalibratedMasked.temperatureText === '--°C' &&
+        uncalibratedMasked.totalCurrentText === '-- A / 14A',
+      'Suite 20b: Connected strip with sensorsReady=false masks stale temperature and total current to "--°C" and "-- A / 14A"'
+    );
+
+    // 20c. Connected AND sensorsReady === true renders live readings accurately
+    const liveDisplayed = resolveDashboardTelemetryDisplay({
+      isConnected: true,
+      sensorsReady: true,
+      temperatureC: 40.1,
+      totalCurrentAmps: 2.4,
+      totalAmps: 2.4,
+      maxTotalAmps: 14.0,
+      voltage: 220,
+      isDemoMode: false,
+      activeOutletCount: 2,
+    });
+    assert(
+      liveDisplayed.canShowLiveTelemetry === true &&
+        liveDisplayed.displayTempC === 40.1 &&
+        liveDisplayed.displayTotalAmps === 2.4 &&
+        liveDisplayed.temperatureText === '40.1°C' &&
+        liveDisplayed.totalCurrentText === '2.4A / 14A',
+      'Suite 20c: Online & calibrated strip displays live 40.1°C and 2.4A / 14A'
+    );
+
+    // 20d. Transitioning store to disconnected/offline resets cached live telemetry (temperatureC/totalCurrentAmps/voltage -> null)
+    useDeviceStore.setState((s) => ({
+      transportEnvironment: 'hardware',
+      isDemoMode: false,
+      connectivity: 'online',
+      connectionLifecycle: 'connected',
+      mqttConnected: true,
+      espOnline: true,
+      sensorsReady: true,
+      temperature: 40.1,
+      temperatureC: 40.1,
+      totalCurrentAmps: 2.4,
+      totalAmps: 2.4,
+      totalWatts: 528,
+      voltage: 220,
+      telemetry: {
+        ...s.telemetry,
+        online: true,
+        sensorsReady: true,
+        temp: 40.1,
+        tempExt: 40.1,
+        tempEsp: 42.3,
+        totalA: 2.4,
+        totalW: 528,
+        voltage: 220,
+        updatedAt: new Date().toISOString(),
+      },
+    }));
+
+    useDeviceStore.getState().disconnectHardware();
+    const afterDisconnect = useDeviceStore.getState();
+    const afterDisconnectDisplay = resolveDashboardTelemetryDisplay({
+      isConnected: afterDisconnect.connectivity === 'online',
+      sensorsReady: afterDisconnect.sensorsReady,
+      temperatureC:
+        afterDisconnect.temperatureC ??
+        afterDisconnect.telemetry.tempExt ??
+        afterDisconnect.telemetry.temp ??
+        afterDisconnect.telemetry.tempEsp,
+      totalCurrentAmps: afterDisconnect.totalCurrentAmps,
+      totalAmps: afterDisconnect.totalAmps,
+      maxTotalAmps: afterDisconnect.maxTotalAmps,
+      voltage: afterDisconnect.voltage ?? afterDisconnect.telemetry.voltage,
+    });
+    assert(
+      afterDisconnect.connectivity === 'offline' &&
+        afterDisconnect.temperatureC === null &&
+        afterDisconnect.totalCurrentAmps === null &&
+        afterDisconnect.voltage === null &&
+        afterDisconnect.telemetry.temp === null &&
+        afterDisconnect.telemetry.tempExt === null &&
+        afterDisconnect.telemetry.voltage === null &&
+        afterDisconnect.sensorsReady === false &&
+        afterDisconnectDisplay.temperatureText === '--°C' &&
+        afterDisconnectDisplay.totalCurrentText === '-- A / 14A',
+      `Suite 20d: disconnectHardware() clears cached live telemetry (temp=${afterDisconnect.temperatureC}, totalCurrentAmps=${afterDisconnect.totalCurrentAmps}, voltage=${afterDisconnect.voltage}) and renders "--°C" & "-- A / 14A"`
+    );
+
+    // 20e. Demo simulated offline mode also resets cached live telemetry values to null
+    useDeviceStore.setState((s) => ({
+      transportEnvironment: 'mock',
+      isDemoMode: true,
+      connectivity: 'online',
+      sensorsReady: true,
+      temperature: 40.1,
+      temperatureC: 40.1,
+      totalCurrentAmps: 1.5,
+      totalAmps: 1.5,
+      voltage: 220,
+      telemetry: {
+        ...s.telemetry,
+        online: true,
+        sensorsReady: true,
+        temp: 40.1,
+        voltage: 220,
+      },
+    }));
+    useDeviceStore.getState().setOfflineMode(true);
+    const afterSimOffline = useDeviceStore.getState();
+    assert(
+      afterSimOffline.connectivity === 'offline' &&
+        afterSimOffline.temperatureC === null &&
+        afterSimOffline.totalCurrentAmps === null &&
+        afterSimOffline.voltage === null &&
+        afterSimOffline.sensorsReady === false,
+      'Suite 20e: setOfflineMode(true) clears cached temperatureC, totalCurrentAmps, and voltage to null'
+    );
+
+    pass('20. Offline & Uncalibrated Telemetry Masking and Disconnect Cache Reset');
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // 21. 25-Second Hardware Heartbeat Watchdog, Anti-Flapping Reconnect & LWT Lock
+  // ───────────────────────────────────────────────────────────────────────────
+  {
+    assert(
+      HARDWARE_HEARTBEAT_TIMEOUT_MS === 25_000 &&
+        HARDWARE_HEARTBEAT_CHECK_INTERVAL_MS >= 2_000 &&
+        HARDWARE_HEARTBEAT_CHECK_INTERVAL_MS <= 3_000,
+      'Suite 21a: Heartbeat fail-safe constants enforce 25000ms timeout and 2-3s check interval'
+    );
+
+    const hbListeners = new Set<(event: NativeMqttTcpEvent) => void>();
+    const hbPublishes: { topic: string; payload: string }[] = [];
+    let hbConnected = false;
+
+    const hbMockNative: NativeMqttTcpModuleSpec = {
+      async connect(opts) {
+        hbConnected = true;
+        return {
+          ok: true,
+          returnCode: 0,
+          brokerUrl: opts.brokerUrl,
+          clientId: opts.clientId,
+        };
+      },
+      async subscribe() {
+        return true;
+      },
+      async publish(topic, payload) {
+        hbPublishes.push({ topic, payload });
+        return true;
+      },
+      async ping() {
+        return hbConnected;
+      },
+      async isConnected() {
+        return hbConnected;
+      },
+      async disconnect() {
+        hbConnected = false;
+        return true;
+      },
+    };
+
+    setNativeMqttTcpModuleOverride(hbMockNative, (listener) => {
+      hbListeners.add(listener);
+      return () => {
+        hbListeners.delete(listener);
+      };
+    });
+    try {
+      const hbCfg: HardwareConnectionConfig = {
+        protocol: 'smartnest',
+        endpointUrl: 'tcp://smartnest.cz:1883',
+        deviceId: '64f900000000000000000001',
+        topicPrefix: 'smartpower/64f900000000000000000001',
+        smartnestOutletDeviceIds: {
+          '1': '64f900000000000000000001',
+          '2': '64f900000000000000000002',
+          '3': '64f900000000000000000003',
+          '4': '64f900000000000000000004',
+        },
+        connectTimeoutMs: 2500,
+        commandTimeoutMs: 2000,
+        autoReconnect: false,
+      };
+      const hbCreds = {
+        username: 'nour',
+        passwordOrToken: 'c8f5129a7b04e3d69102f8a4b7c3e1d5',
+      };
+
+      useDeviceStore.setState({
+        isDemoMode: false,
+        transportEnvironment: 'hardware',
+        manualDemoOverride: false,
+        pendingOutletIds: [],
+        notice: null,
+        lastPresentedError: null,
+      });
+
+      const connRes = await useDeviceStore
+        .getState()
+        .connectHardware(hbCfg, hbCreds, false);
+      assert(connRes.ok, 'Suite 21b: Live hardware session connected');
+
+      // 21b. Inbound report/status updates lastSeenTimestamp and sets isHardwareOnline=true
+      const beforeStatusMs = Date.now();
+      for (const l of hbListeners) {
+        l({
+          type: 'message',
+          topic: '64f900000000000000000001/report/status',
+          payload: JSON.stringify({
+            online: true,
+            sensorsReady: true,
+            temp: 39.4,
+            voltage: 220,
+            totalA: 1.8,
+            ports: [
+              { i: 0, on: true, a: 1.8, w: 396, kwh: 0.1, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 1, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 2, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 3, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+      const afterStatus = useDeviceStore.getState();
+      assert(
+        afterStatus.isHardwareOnline === true &&
+          afterStatus.connectivity === 'online' &&
+          afterStatus.lastSeenTimestamp !== null &&
+          afterStatus.lastSeenTimestamp >= beforeStatusMs,
+        'Suite 21b: Inbound report/status updates lastSeenTimestamp and sets isHardwareOnline=true'
+      );
+
+      // 21c. Inbound report/powerState updates lastSeenTimestamp even while structured ports are active
+      await new Promise((r) => setTimeout(r, 15));
+      const tsBeforePowerState = useDeviceStore.getState().lastSeenTimestamp ?? 0;
+      for (const l of hbListeners) {
+        l({
+          type: 'message',
+          topic: '64f900000000000000000001/report/powerState',
+          payload: 'ON',
+          qos: 1,
+          retained: false,
+        });
+      }
+      const tsAfterPowerState = useDeviceStore.getState().lastSeenTimestamp ?? 0;
+      assert(
+        tsAfterPowerState > tsBeforePowerState &&
+          useDeviceStore.getState().isHardwareOnline === true,
+        'Suite 21c: Inbound report/powerState refreshes lastSeenTimestamp while keeping isHardwareOnline=true'
+      );
+
+      // 21d. Within 25s (at +24000ms) OR when backgrounded (at +30000ms), hardware stays online without flapping;
+      //      when > 25000ms elapses in foreground (+25001ms), isHardwareOnline flips to false and locks controls!
+      const stillAliveAt24s = useDeviceStore
+        .getState()
+        .evaluateHardwareHeartbeatTimeout({
+          nowMs: tsAfterPowerState + 24_000,
+          isForeground: true,
+        });
+      const stillAliveInBg = useDeviceStore
+        .getState()
+        .evaluateHardwareHeartbeatTimeout({
+          nowMs: tsAfterPowerState + 30_000,
+          isForeground: false,
+        });
+      assert(
+        stillAliveAt24s === true &&
+          stillAliveInBg === true &&
+          useDeviceStore.getState().isHardwareOnline === true &&
+          useDeviceStore.getState().temperatureC === 39.4 &&
+          useDeviceStore.getState().totalCurrentAmps === 1.8,
+        'Suite 21d: Heartbeat monitor does not prematurely flap offline before 25s (tolerating Wokwi slowness / jitter) or while app is in background'
+      );
+
+      const publishesBeforeTimeout = hbPublishes.length;
+      const aliveAfter25s = useDeviceStore
+        .getState()
+        .evaluateHardwareHeartbeatTimeout({
+          nowMs: tsAfterPowerState + 25_001,
+          isForeground: true,
+        });
+      // Allow the 500ms Smartnest publish spacing queue to drain after initial connect STATUS
+      await new Promise((r) => setTimeout(r, 560));
+      const timedOutState = useDeviceStore.getState();
+      const timedOutDisplay = resolveDashboardTelemetryDisplay({
+        isConnected:
+          timedOutState.connectivity === 'online' &&
+          timedOutState.isHardwareOnline,
+        sensorsReady: timedOutState.sensorsReady,
+        temperatureC: timedOutState.temperatureC,
+        totalCurrentAmps: timedOutState.totalCurrentAmps,
+        totalAmps: timedOutState.totalAmps,
+        maxTotalAmps: timedOutState.maxTotalAmps,
+        voltage: timedOutState.voltage,
+      });
+      const blockedToggle = await useDeviceStore
+        .getState()
+        .toggleOutlet('outlet-1', false);
+
+      assert(
+        aliveAfter25s === false &&
+          timedOutState.isHardwareOnline === false &&
+          timedOutState.espOnline === false &&
+          timedOutState.connectivity === 'offline' &&
+          timedOutState.temperatureC === null &&
+          timedOutState.totalCurrentAmps === null &&
+          timedOutState.voltage === null &&
+          timedOutDisplay.temperatureText === '--°C' &&
+          timedOutDisplay.totalCurrentText === '-- A / 14A' &&
+          !blockedToggle.ok &&
+          blockedToggle.errorCode === 'OFFLINE' &&
+          hbPublishes
+            .slice(publishesBeforeTimeout)
+            .some(
+              (p) =>
+                p.topic === '64f900000000000000000001/directive/status' &&
+                p.payload === 'STATUS'
+            ),
+        'Suite 21d: 25 seconds without ESP32 messages in foreground automatically sets isHardwareOnline=false, masks telemetry to --, locks toggles, and polls STATUS for self-recovery'
+      );
+
+      // 21e. First report/online="true" immediately restores isHardwareOnline=true & full interactive control
+      for (const l of hbListeners) {
+        l({
+          type: 'message',
+          topic: '64f900000000000000000001/report/online',
+          payload: 'true',
+          qos: 1,
+          retained: false,
+        });
+      }
+      const recoveredFromOnlineTrue = useDeviceStore.getState();
+      assert(
+        recoveredFromOnlineTrue.isHardwareOnline === true &&
+          recoveredFromOnlineTrue.connectivity === 'online' &&
+          recoveredFromOnlineTrue.hardwareOfflineReason === null,
+        'Suite 21e: Inbound report/online="true" immediately restores isHardwareOnline=true and online dashboard control'
+      );
+
+      // 21f. Inbound LWT report/online="false" IMMEDIATELY forces isHardwareOnline=false without waiting 8s
+      for (const l of hbListeners) {
+        l({
+          type: 'message',
+          topic: '64f900000000000000000001/report/online',
+          payload: 'false',
+          qos: 1,
+          retained: false,
+        });
+      }
+      const afterLwtOffline = useDeviceStore.getState();
+      const lwtBlockedToggle = await useDeviceStore
+        .getState()
+        .toggleOutlet('outlet-2', true);
+      assert(
+        afterLwtOffline.isHardwareOnline === false &&
+          afterLwtOffline.connectivity === 'offline' &&
+          !lwtBlockedToggle.ok &&
+          lwtBlockedToggle.errorCode === 'OFFLINE',
+        'Suite 21f: Inbound LWT report/online="false" immediately sets isHardwareOnline=false and locks dashboard without waiting 8s'
+      );
+
+      // 21g. Reconnecting with report/status immediately restores isHardwareOnline=true
+      for (const l of hbListeners) {
+        l({
+          type: 'message',
+          topic: '64f900000000000000000001/report/status',
+          payload: JSON.stringify({
+            online: true,
+            sensorsReady: true,
+            temp: 37.2,
+            voltage: 220,
+            totalA: 0.9,
+            ports: [
+              { i: 0, on: true, a: 0.9, w: 198, kwh: 0.1, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 1, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 2, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 3, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+      const recoveredFromStatus = useDeviceStore.getState();
+      assert(
+        recoveredFromStatus.isHardwareOnline === true &&
+          recoveredFromStatus.connectivity === 'online' &&
+          recoveredFromStatus.temperatureC === 37.2 &&
+          recoveredFromStatus.totalCurrentAmps === 0.9,
+        'Suite 21g: First report/status after LWT offline immediately restores isHardwareOnline=true and live telemetry'
+      );
+
+      // 21h. Transient MQTT socket reconnect (autoReconnect=true) within the 25-second heartbeat window
+      //      MUST keep existing outlet telemetry (37.2°C, 0.9A) and online state intact without flapping!
+      useDeviceStore.getState().disconnectHardware();
+      const autoReconnRes = await useDeviceStore
+        .getState()
+        .connectHardware({ ...hbCfg, autoReconnect: true, reconnectBaseDelayMs: 60 }, hbCreds, false);
+      assert(autoReconnRes.ok, 'Suite 21h pre-check: autoReconnect session established');
+      for (const l of hbListeners) {
+        l({
+          type: 'message',
+          topic: '64f900000000000000000001/report/status',
+          payload: JSON.stringify({
+            online: true,
+            sensorsReady: true,
+            temp: 37.2,
+            voltage: 220,
+            totalA: 0.9,
+            ports: [
+              { i: 0, on: true, a: 0.9, w: 198, kwh: 0.1, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 1, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 2, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+              { i: 3, on: false, a: 0, w: 0, kwh: 0, maxA: 9.0, tripped: false, sensorOk: true },
+            ],
+          }),
+          qos: 1,
+          retained: false,
+        });
+      }
+      for (const l of Array.from(hbListeners)) {
+        l({
+          type: 'disconnected',
+          reasonCode: 32109,
+          errorMessage: 'Transient socket jitter',
+        });
+      }
+      const duringTransientReconnect = useDeviceStore.getState();
+      assert(
+        duringTransientReconnect.connectionLifecycle === 'reconnecting' &&
+          duringTransientReconnect.isHardwareOnline === true &&
+          duringTransientReconnect.connectivity === 'online' &&
+          duringTransientReconnect.temperatureC === 37.2 &&
+          duringTransientReconnect.totalCurrentAmps === 0.9 &&
+          duringTransientReconnect.voltage === 220,
+        'Suite 21h: Transient MQTT socket reconnect preserves live outlet telemetry and online UI state until the 25s timeout expires'
+      );
+
+      useDeviceStore.getState().disconnectHardware();
+    } finally {
+      useDeviceStore.getState().stopHardwareHeartbeatMonitor();
+      setNativeMqttTcpModuleOverride(undefined);
+    }
+
+    pass('21. 25-Second Hardware Heartbeat Watchdog, Anti-Flapping Reconnect & Immediate LWT Lock');
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // 22. Clean Activity Log (No Routine STATUS Polls, Category Pills) & Layout Order
+  // ───────────────────────────────────────────────────────────────────────────
+  {
+    // 22a. Routine syncDevice() polls (manual & silent) must NOT append "تم التأكد من حالة جميع المقابس الأربعة"
     await useDeviceStore.getState().setTransportEnvironment('mock');
     useDeviceStore.getState().setOfflineMode(false);
-    useDeviceStore.getState().renameOutlet('outlet-2', 'Desk Fan');
-    useDeviceStore.setState({ temperatureC: 37.4, totalAmps: 1.8, totalWatts: 396 });
+    useActivityStore.getState().clearLogsBySource('all');
 
-    const realAdapter = createStripAdapter();
-    const snapBefore = realAdapter.snapshot();
+    const syncRes1 = await useDeviceStore.getState().syncDevice({ silent: false });
+    const syncRes2 = await useDeviceStore.getState().syncDevice({ silent: true });
+    const syncRes3 = await useDeviceStore.getState().syncDevice({ silent: false });
+    const eventsAfterSyncs = useActivityStore.getState().events;
     assert(
-      snapBefore.mode === 'demo' &&
-        snapBefore.online === true &&
-        snapBefore.temperatureC === 37.4 &&
-        snapBefore.totalAmps === 1.8 &&
-        snapBefore.totalWatts === 396,
-      'Suite 20a: createStripAdapter reads temperatureC, totalAmps, totalWatts, and online status from useDeviceStore'
-    );
-    const fanOutlet = snapBefore.outlets.find((o) => o.channel === 2);
-    assert(
-      Boolean(fanOutlet && fanOutlet.bound && fanOutlet.name === 'Desk Fan'),
-      'Suite 20a: createStripAdapter marks configured outlet-2 as bound with its real name'
+      syncRes1.ok &&
+        syncRes2.ok &&
+        syncRes3.ok &&
+        eventsAfterSyncs.length === 0 &&
+        !eventsAfterSyncs.some((e) =>
+          e.description.includes('تم التأكد من حالة جميع المقابس الأربعة')
+        ),
+      `Suite 22a: Repeated syncDevice() polls create 0 routine status-poll activity entries (got ${eventsAfterSyncs.length})`
     );
 
-    const applyRes = await realAdapter.setOutlet('outlet-2', true);
-    assert(
-      applyRes.ok === true &&
-        applyRes.status === 'applied' &&
-        useDeviceStore.getState().outlets.find((o) => o.id === 'outlet-2')?.isOn === true,
-      'Suite 20b: createStripAdapter.setOutlet sets explicit target state via useDeviceStore.toggleOutlet'
+    // 22b. Meaningful events (outlet toggle + protection unlock) ARE recorded, while legacy sync noise is filtered out
+    await useDeviceStore.getState().toggleOutlet('outlet-1', true);
+    await new Promise((r) => setTimeout(r, 15));
+    await useDeviceStore.getState().unlockTrippedPort(0);
+    await useDeviceStore.getState().unlockTotalOverload();
+
+    const meaningfulNow = useActivityStore.getState().events;
+    const withLegacySyncNoise = [
+      {
+        id: 'legacy-sync-1',
+        source: 'hardware' as const,
+        type: 'sync' as const,
+        outcome: 'success' as const,
+        title: 'آخر تحديث الآن',
+        description: 'تم التأكد من حالة جميع المقابس الأربعة.',
+        timestamp: new Date().toISOString(),
+      },
+      {
+        id: 'hw-conn-1',
+        source: 'hardware' as const,
+        type: 'connection_changed' as const,
+        outcome: 'failure' as const,
+        title: 'انقطع الاتصال بالمشترك',
+        description: 'غير متصل · المشترك متوقف',
+        timestamp: new Date().toISOString(),
+      },
+      ...meaningfulNow,
+    ];
+
+    const filteredAll = filterActivityEvents(withLegacySyncNoise, 'all');
+    const filteredControl = filterMeaningfulActivityEvents(withLegacySyncNoise, {
+      sourceFilter: 'all',
+      categoryFilter: 'control',
+    });
+    const filteredProtection = filterMeaningfulActivityEvents(
+      withLegacySyncNoise,
+      {
+        sourceFilter: 'all',
+        categoryFilter: 'protection',
+      }
     );
 
     assert(
-      translate('voice:tapToTalk', undefined, 'en') === 'Tap and talk' &&
-        translate('voice:needsInternet', undefined, 'ar').length > 0,
-      'Suite 20c: voice i18n namespace resolves keys in both English and Arabic'
+      isRoutineSyncNoiseEvent(withLegacySyncNoise[0]) === true &&
+        !filteredAll.some((e) => e.id === 'legacy-sync-1') &&
+        filteredControl.length >= 1 &&
+        filteredControl.every(
+          (e) => classifyActivityEventCategory(e) === 'control'
+        ) &&
+        filteredProtection.length >= 2 &&
+        filteredProtection.every(
+          (e) => classifyActivityEventCategory(e) === 'protection'
+        ),
+      'Suite 22b: Meaningful control/protection/connectivity events are retained and categorized while routine sync polls are excluded'
     );
 
-    pass('20. Voice Assistant Tools, Live Session Protocol & Real StripAdapter Integration');
+    // 22c. Activity cards render user-friendly category pills (التحكم / الحماية / النظام), NEVER "مشترك فعلي"
+    const controlBadgeAr = getActivityCategoryBadge(filteredControl[0], 'ar');
+    const controlBadgeEn = getActivityCategoryBadge(filteredControl[0], 'en');
+    const protectionBadgeAr = getActivityCategoryBadge(
+      filteredProtection[0],
+      'ar'
+    );
+    const protectionBadgeEn = getActivityCategoryBadge(
+      filteredProtection[0],
+      'en'
+    );
+    const systemBadgeAr = getActivityCategoryBadge(withLegacySyncNoise[1], 'ar');
+    const systemBadgeEn = getActivityCategoryBadge(withLegacySyncNoise[1], 'en');
+
+    const allBadgeLabels = [
+      controlBadgeAr.label,
+      controlBadgeEn.label,
+      protectionBadgeAr.label,
+      protectionBadgeEn.label,
+      systemBadgeAr.label,
+      systemBadgeEn.label,
+    ];
+    assert(
+      controlBadgeAr.label === 'التحكم' &&
+        controlBadgeEn.label === 'Control' &&
+        protectionBadgeAr.label === 'الحماية' &&
+        protectionBadgeEn.label === 'Protection' &&
+        systemBadgeAr.label === 'النظام' &&
+        systemBadgeEn.label === 'System' &&
+        allBadgeLabels.every(
+          (lbl) =>
+            !lbl.includes('مشترك فعلي') &&
+            !/Live Hardware|Live Strip/i.test(lbl)
+        ),
+      `Suite 22c: Activity cards use clean category pills (${JSON.stringify(allBadgeLabels)}) and never render "مشترك فعلي"`
+    );
+
+    // 22d. Source guardrails: activity.tsx does not render "مشترك فعلي" badge & index.tsx places MasterPowerControl below socketGrid2x2 and above thermalSafetyCard
+    const fsMod22 = (await import('node:' + 'fs')) as unknown as {
+      readFileSync(filePath: string, encoding: string): string;
+    };
+    const pathMod22 = (await import('node:' + 'path')) as unknown as {
+      resolve(...segments: string[]): string;
+    };
+    const activityScreenSrc = fsMod22.readFileSync(
+      pathMod22.resolve(process.cwd(), 'app/(tabs)/activity.tsx'),
+      'utf8'
+    );
+    const homeScreenSrc = fsMod22.readFileSync(
+      pathMod22.resolve(process.cwd(), 'app/(tabs)/index.tsx'),
+      'utf8'
+    );
+    const gridIdx = homeScreenSrc.indexOf('styles.socketGrid2x2');
+    const masterIdx = homeScreenSrc.indexOf('<MasterPowerControl');
+    const thermalIdx = homeScreenSrc.indexOf('styles.thermalSafetyCard');
+
+    assert(
+      !activityScreenSrc.includes("t('common:status.hardware')") &&
+        !activityScreenSrc.includes('مشترك فعلي') &&
+        activityScreenSrc.includes('getActivityCategoryBadge') &&
+        gridIdx > 0 &&
+        masterIdx > gridIdx &&
+        thermalIdx > masterIdx,
+      'Suite 22d: ActivityScreen removes "مشترك فعلي" badge in favor of category pills, and Home dashboard places MasterPowerControl below the 2x2 outlet grid and above Thermal Safety'
+    );
+
+    pass('22. Clean Activity Log (No Routine STATUS Polls, Category Pills) & Master Power Layout Order');
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // 23. Hidden 5-Tap Developer Mode Unlock, Dual-Section Gate & Clean RTL Subtitle
+  // ───────────────────────────────────────────────────────────────────────────
+  {
+    // 23a. Both "Advanced Options" AND "Developer & Simulation Hub" stay hidden by default (even in dev builds)
+    setAppEnvironmentOverride('development');
+    usePreferencesStore.getState().lockDeveloperMode();
+    assert(
+      useDeviceStore.getState().developerModeEnabled === false &&
+        usePreferencesStore.getState().developerMode === false &&
+        shouldShowAdvancedDeveloperSettings(
+          useDeviceStore.getState().developerModeEnabled
+        ) === false &&
+        shouldShowDeveloperHubInSettings(
+          useDeviceStore.getState().developerModeEnabled
+        ) === false,
+      'Suite 23a: Both Advanced Options and Developer & Simulation Hub stay strictly hidden when developerModeEnabled is false'
+    );
+
+    // 23b. 5-tap unlock gesture enforces a 2.5-second tap window: slow gaps reset, 5 rapid taps unlock both sections
+    assert(
+      DEVELOPER_MODE_UNLOCK_TAPS === 5 && DEVELOPER_MODE_TAP_WINDOW_MS === 2500,
+      'Suite 23b: Developer Mode unlock requires 5 taps within a 2.5-second window'
+    );
+    let tapState = { count: 0, lastTapAt: null as number | null };
+    let res = advanceDeveloperUnlockTaps(tapState, 1000);
+    tapState = { count: res.count, lastTapAt: res.lastTapAt };
+    res = advanceDeveloperUnlockTaps(tapState, 1500);
+    tapState = { count: res.count, lastTapAt: res.lastTapAt };
+    // Gap > 2500ms resets back to count=1
+    res = advanceDeveloperUnlockTaps(tapState, 4500);
+    assert(
+      res.unlocked === false && res.count === 1 && res.remaining === 4,
+      'Suite 23b: Taps separated by >2.5s reset the 5-tap counter cleanly'
+    );
+    tapState = { count: res.count, lastTapAt: res.lastTapAt };
+    // 4 more rapid taps within 2.5s reach tap #5 and unlock
+    for (let i = 1; i <= 3; i += 1) {
+      res = advanceDeveloperUnlockTaps(tapState, 4500 + i * 300);
+      assert(
+        res.unlocked === false && res.count === i + 1,
+        `Suite 23b: Tap #${i + 1} stays locked until tap #5`
+      );
+      tapState = { count: res.count, lastTapAt: res.lastTapAt };
+    }
+    const fifthTap = advanceDeveloperUnlockTaps(tapState, 5700);
+    assert(
+      fifthTap.unlocked === true && fifthTap.count === 0 && fifthTap.remaining === 0,
+      'Suite 23b: 5th tap within 2.5s unlocks Developer Mode and resets tap state'
+    );
+
+    // Unlocking reveals BOTH top Advanced Options AND bottom Developer & Simulation Hub
+    usePreferencesStore.getState().unlockDeveloperMode();
+    assert(
+      useDeviceStore.getState().developerModeEnabled === true &&
+        usePreferencesStore.getState().developerMode === true &&
+        shouldShowAdvancedDeveloperSettings(
+          useDeviceStore.getState().developerModeEnabled
+        ) === true &&
+        shouldShowDeveloperHubInSettings(
+          useDeviceStore.getState().developerModeEnabled
+        ) === true,
+      'Suite 23b: Unlocking Developer Mode immediately reveals BOTH Advanced Options and Developer & Simulation Hub'
+    );
+
+    // 23c. Turning off the toggle inside "Developer & Simulation Hub" (lockDeveloperMode) hides BOTH sections again
+    usePreferencesStore.getState().lockDeveloperMode();
+    assert(
+      useDeviceStore.getState().developerModeEnabled === false &&
+        usePreferencesStore.getState().developerMode === false &&
+        usePreferencesStore.getState().developerModeUnlocked === false &&
+        shouldShowAdvancedDeveloperSettings(
+          useDeviceStore.getState().developerModeEnabled
+        ) === false &&
+        shouldShowDeveloperHubInSettings(
+          useDeviceStore.getState().developerModeEnabled
+        ) === false,
+      'Suite 23c: Disabling Developer Mode via the hub toggle hides BOTH Advanced Options and Developer & Simulation Hub again'
+    );
+    setAppEnvironmentOverride(null);
+
+    // 23d. Source guardrails: zero Developer Mode switch inside Support card, version row wired to 5-tap unlock,
+    //      both sections gated on developerModeEnabled, clean AR/EN toast & subtitle copy
+    const arAdvSub = arSettings.settings.advancedOptionsSub;
+    const enAdvSub = enSettings.settings.advancedOptionsSub;
+    const fsMod23 = (await import('node:' + 'fs')) as unknown as {
+      readFileSync(filePath: string, encoding: string): string;
+    };
+    const pathMod23 = (await import('node:' + 'path')) as unknown as {
+      resolve(...segments: string[]): string;
+    };
+    const settingsScreenSrc = fsMod23.readFileSync(
+      pathMod23.resolve(process.cwd(), 'app/(tabs)/settings.tsx'),
+      'utf8'
+    );
+    const gateIdx = settingsScreenSrc.indexOf('{showAdvancedDeveloperCard ? (');
+    const advTitleIdx = settingsScreenSrc.indexOf(
+      "t('settings:settings.advancedOptionsTitle')"
+    );
+    const supportStartIdx = settingsScreenSrc.indexOf(
+      "t('settings:settings.supportSectionTitle')"
+    );
+    const quickActionsStartIdx = settingsScreenSrc.indexOf(
+      "t('settings:settings.specsSectionTitle')"
+    );
+    const supportCardSlice =
+      supportStartIdx > 0 && quickActionsStartIdx > supportStartIdx
+        ? settingsScreenSrc.slice(supportStartIdx, quickActionsStartIdx)
+        : '';
+
+    assert(
+      arAdvSub === 'إعدادات المطورين والاتصال اليدوي عبر MQTT' &&
+        enAdvSub === 'Developer & manual MQTT connection settings' &&
+        arSettings.settings.developerMode.unlockedToastTitle ===
+          'تم تفعيل وضع المطور' &&
+        enSettings.settings.developerMode.unlockedToastTitle ===
+          'Developer mode enabled' &&
+        !arAdvSub.includes('(') &&
+        !arAdvSub.includes(')') &&
+        gateIdx > 0 &&
+        advTitleIdx > gateIdx &&
+        settingsScreenSrc.includes('setShowAdvancedIot(false)') &&
+        settingsScreenSrc.includes(
+          'shouldShowDeveloperHubInSettings(developerModeEnabled)'
+        ) &&
+        supportCardSlice.length > 0 &&
+        supportCardSlice.includes('onPress={handleVersionRowPress}') &&
+        !supportCardSlice.includes('developerMode.toggleTitle') &&
+        !supportCardSlice.includes('<Switch'),
+      'Suite 23d: Support card has zero Developer Mode switch, version row triggers 5-tap unlock, and both developer cards stay gated behind developerModeEnabled'
+    );
+
+    pass('23. Hidden 5-Tap Developer Mode Unlock, Dual-Section Gate & Clean RTL Subtitle');
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // 24. Single-Flight MQTT Connect Mutex & 10s Broker Rate-Limit Cooldown
+  // ───────────────────────────────────────────────────────────────────────────
+  {
+    const s24Listeners = new Set<(evt: NativeMqttTcpEvent) => void>();
+    const s24ConnectCalls: { clientId: string; brokerUrl: string }[] = [];
+    let s24Connected = false;
+    let s24ReturnCode = 0;
+
+    const s24NativeMod: NativeMqttTcpModuleSpec = {
+      async connect(opts) {
+        s24ConnectCalls.push({
+          clientId: opts.clientId,
+          brokerUrl: opts.brokerUrl,
+        });
+        // Hold handshake open briefly so concurrent connect() callers genuinely overlap
+        await new Promise((r) => setTimeout(r, 45));
+        if (s24ReturnCode !== 0) {
+          return {
+            ok: false,
+            returnCode: s24ReturnCode,
+            errorMessage: `CONNACK rc=${s24ReturnCode}`,
+          };
+        }
+        s24Connected = true;
+        return {
+          ok: true,
+          returnCode: 0,
+          brokerUrl: opts.brokerUrl,
+          clientId: opts.clientId,
+        };
+      },
+      async subscribe() {
+        return true;
+      },
+      async publish() {
+        return s24Connected;
+      },
+      async ping() {
+        return s24Connected;
+      },
+      async isConnected() {
+        return s24Connected;
+      },
+      async disconnect() {
+        s24Connected = false;
+        return true;
+      },
+    };
+
+    const s24Conn = new DeviceConnectionService(() => new MockBrokerSocket());
+    const s24Config = {
+      ...buildSmartnestConnectionConfig({
+        deviceId: SMARTNEST_ESP32_DEFAULT_OUTLET_IDS['1'],
+        smartnestOutletDeviceIds: { ...SMARTNEST_ESP32_DEFAULT_OUTLET_IDS },
+      }),
+      connectTimeoutMs: 1500,
+      commandTimeoutMs: 600,
+      autoReconnect: true,
+      // Explicitly omit reconnectBaseDelayMs to test authentic 10s production cooldown
+    };
+    const s24Creds = {
+      username: 'nour',
+      passwordOrToken: '0123456789abcdef0123456789abcdef',
+    };
+
+    try {
+      setNativeMqttTcpModuleOverride(s24NativeMod, (listener) => {
+        s24Listeners.add(listener);
+        return () => {
+          s24Listeners.delete(listener);
+        };
+      });
+
+      // 24a. 5 concurrent connect() calls (including mixed omitted/explicit slot-4 clientId and forceReconnect)
+      //      plus an in-flight publishRawDirective() MUST result in ONLY ONE underlying MQTT socket attempt!
+      const [r1, r2, r3, r4, r5, rawPubDuringHandshake] = await Promise.all([
+        s24Conn.connect(s24Config, s24Creds),
+        s24Conn.connect(s24Config, {
+          ...s24Creds,
+          clientId: SMARTNEST_APP_DEFAULT_CLIENT_ID,
+        }),
+        s24Conn.connect(s24Config, s24Creds),
+        s24Conn.connect(s24Config, s24Creds, { forceReconnect: true }),
+        s24Conn.connect(s24Config, {
+          ...s24Creds,
+          clientId: SMARTNEST_APP_DEFAULT_CLIENT_ID,
+        }),
+        s24Conn.publishRawDirective(
+          `${SMARTNEST_ESP32_DEFAULT_OUTLET_IDS['1']}/directive/status`,
+          'STATUS'
+        ),
+      ]);
+
+      assert(
+        r1.ok &&
+          r2.ok &&
+          r3.ok &&
+          r4.ok &&
+          r5.ok &&
+          !rawPubDuringHandshake.ok &&
+          s24ConnectCalls.length === 1 &&
+          s24ConnectCalls[0].clientId === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
+          s24Conn.getActiveClientId() === SMARTNEST_APP_DEFAULT_CLIENT_ID,
+        `Suite 24a: 5 concurrent connect() calls + in-flight publishRawDirective() deduplicated to exactly 1 MQTT socket connect (got ${s24ConnectCalls.length}) using dedicated 5th app clientId=${SMARTNEST_APP_DEFAULT_CLIENT_ID}`
+      );
+
+      // 24b. Subsequent connect() calls while already connected reuse the active session with 0 new sockets
+      const [reuse1, reuse2] = await Promise.all([
+        s24Conn.connect(s24Config, s24Creds),
+        s24Conn.connect(s24Config, {
+          ...s24Creds,
+          clientId: SMARTNEST_APP_DEFAULT_CLIENT_ID,
+        }),
+      ]);
+      assert(
+        reuse1.ok && reuse2.ok && s24ConnectCalls.length === 1,
+        'Suite 24b: Calling connect() while already connected reuses the active persistent session with 0 new socket attempts'
+      );
+
+      // 24c. Broker session drop with rc=32109 arms >= 10s rate-limit cooldown and blocks immediate burst retries
+      assert(
+        SMARTNEST_RATE_LIMIT_COOLDOWN_MS === 10_000,
+        'Suite 24c: SMARTNEST_RATE_LIMIT_COOLDOWN_MS is 10,000ms (10 seconds)'
+      );
+      for (const listener of Array.from(s24Listeners)) {
+        listener({
+          type: 'disconnected',
+          reasonCode: 32109,
+          errorMessage: 'Connection lost',
+        });
+      }
+      const cooldownAfter32109 = s24Conn.getBrokerRateLimitCooldownRemainingMs();
+      const burstRetryRes = await s24Conn.connect(s24Config, s24Creds);
+      assert(
+        cooldownAfter32109 >= 9_000 &&
+          !burstRetryRes.ok &&
+          s24ConnectCalls.length === 1,
+        `Suite 24c: rc=32109 arms >=10s broker rate-limit cooldown (${cooldownAfter32109}ms remaining) and blocks immediate burst connect() retries (attempts=${s24ConnectCalls.length})`
+      );
+
+      // 24d. CONNACK code=5 also arms >= 10s broker rate-limit cooldown and keeps clientId bound to slot-4 Device ID
+      s24Conn.disconnect('Reset before code=5 cooldown check');
+      s24ReturnCode = 5;
+      const rc5CooldownRes = await s24Conn.connect(s24Config, s24Creds);
+      const cooldownAfterRc5 = s24Conn.getBrokerRateLimitCooldownRemainingMs();
+      const burstAfterRc5 = await s24Conn.connect(s24Config, s24Creds);
+      assert(
+        !rc5CooldownRes.ok &&
+          rc5CooldownRes.errorCode === 'AUTH_FAILED' &&
+          cooldownAfterRc5 >= 9_000 &&
+          !burstAfterRc5.ok &&
+          s24ConnectCalls.length === 2 &&
+          s24ConnectCalls[1].clientId === SMARTNEST_APP_DEFAULT_CLIENT_ID,
+        `Suite 24d: CONNACK code=5 arms >=10s cooldown (${cooldownAfterRc5}ms remaining), blocks burst retries (attempts=${s24ConnectCalls.length}), and keeps clientId bound to ${SMARTNEST_APP_DEFAULT_CLIENT_ID}`
+      );
+    } finally {
+      s24Conn.disconnect('Suite 24 cleanup');
+      setNativeMqttTcpModuleOverride(null);
+    }
+
+    pass('24. Single-Flight MQTT Connect Mutex & 10s Broker Rate-Limit Cooldown (rc=32109 / code=5)');
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // 25. Smartnest Re-link Unconditional 4-Slot Overwrite & Immediate Reconnect
+  // ───────────────────────────────────────────────────────────────────────────
+  {
+    const s25ConnectCalls: {
+      clientId: string;
+      username?: string;
+      password?: string;
+    }[] = [];
+    const s25SubscribeCalls: string[][] = [];
+    const s25PublishCalls: { topic: string; payload: string }[] = [];
+    let s25Disconnects = 0;
+    let s25Connected = false;
+
+    const s25NativeMod: NativeMqttTcpModuleSpec = {
+      async connect(opts) {
+        s25ConnectCalls.push({
+          clientId: opts.clientId,
+          username: opts.username,
+          password: opts.password,
+        });
+        s25Connected = true;
+        return {
+          ok: true,
+          returnCode: 0,
+          brokerUrl: opts.brokerUrl,
+          clientId: opts.clientId,
+        };
+      },
+      async subscribe(topics) {
+        s25SubscribeCalls.push([...topics]);
+        return true;
+      },
+      async publish(topic, payload) {
+        s25PublishCalls.push({ topic, payload });
+        return s25Connected;
+      },
+      async ping() {
+        return s25Connected;
+      },
+      async isConnected() {
+        return s25Connected;
+      },
+      async disconnect() {
+        s25Connected = false;
+        s25Disconnects += 1;
+        return true;
+      },
+    };
+
+    try {
+      setNativeMqttTcpModuleOverride(s25NativeMod, () => () => {});
+      useDeviceStore.getState().disconnectHardware();
+
+      // Seed stale default 4 outlet Device IDs (including 6b0b3634e52f7e8a70f6988a) in SecureStore + Zustand + active MQTT
+      const staleConfig = buildSmartnestConnectionConfig({
+        deviceId: SMARTNEST_ESP32_DEFAULT_OUTLET_IDS['1'],
+        smartnestOutletDeviceIds: { ...SMARTNEST_ESP32_DEFAULT_OUTLET_IDS },
+      });
+      await credentialStorage.saveConnectionConfig(staleConfig);
+      await credentialStorage.saveCredentials(
+        {
+          username: 'nour',
+          passwordOrToken: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          clientId: SMARTNEST_APP_DEFAULT_CLIENT_ID,
+        },
+        { rememberOnDevice: true }
+      );
+      const initialConnect = await useDeviceStore.getState().connectHardware(
+        staleConfig,
+        {
+          username: 'nour',
+          passwordOrToken: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          clientId: SMARTNEST_APP_DEFAULT_CLIENT_ID,
+        },
+        true
+      );
+      assert(
+        initialConnect.ok &&
+          s25ConnectCalls.length === 1 &&
+          s25ConnectCalls[0].clientId === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
+          SMARTNEST_APP_DEFAULT_CLIENT_ID === '6b149bd9e52f7e8a70f698aa' &&
+          SMARTNEST_APP_CLIENT_ID === '6b149bd9e52f7e8a70f698aa',
+        'Suite 25 pre-check: Initial session connected using dedicated 5th app clientId ("6b149bd9e52f7e8a70f698aa")'
+      );
+
+      // 25a. Complete Smartnest Re-link with 4 brand-new Device IDs from a different account
+      const freshDevices = [
+        { id: '6c9900000000000000000001', name: 'Outlet 1' },
+        { id: '6c9900000000000000000002', name: 'Outlet 2' },
+        { id: '6c9900000000000000000003', name: 'Outlet 3' },
+        { id: '6c9900000000000000000004', name: 'Outlet 4' },
+      ];
+      const persistedRelink = await persistCapturedSmartnestCredentials({
+        type: 'SMARTNEST_CAPTURED',
+        username: 'new_account_user',
+        apiKey: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        devices: freshDevices,
+      });
+
+      const relinkConnRes = await useDeviceStore
+        .getState()
+        .relinkSmartnestAccount(persistedRelink);
+
+      const savedCfgAfterRelink = await credentialStorage.getConnectionConfig();
+      const savedCredsAfterRelink = await credentialStorage.getCredentials();
+      const storeAfterRelink = useDeviceStore.getState();
+
+      assert(
+        relinkConnRes.ok &&
+          s25Disconnects >= 1 &&
+          s25ConnectCalls.length === 2 &&
+          s25ConnectCalls[1].clientId === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
+          !freshDevices.some((d) => d.id === s25ConnectCalls[1].clientId) &&
+          s25ConnectCalls[1].username === 'new_account_user' &&
+          s25ConnectCalls[1].password === 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' &&
+          savedCfgAfterRelink.smartnestOutletDeviceIds?.['1'] ===
+            '6c9900000000000000000001' &&
+          savedCfgAfterRelink.smartnestOutletDeviceIds?.['2'] ===
+            '6c9900000000000000000002' &&
+          savedCfgAfterRelink.smartnestOutletDeviceIds?.['3'] ===
+            '6c9900000000000000000003' &&
+          savedCfgAfterRelink.smartnestOutletDeviceIds?.['4'] ===
+            '6c9900000000000000000004' &&
+          savedCredsAfterRelink.clientId === SMARTNEST_APP_DEFAULT_CLIENT_ID &&
+          storeAfterRelink.smartnestOutletDeviceIds['1'] ===
+            '6c9900000000000000000001' &&
+          storeAfterRelink.smartnestOutletDeviceIds['4'] ===
+            '6c9900000000000000000004' &&
+          storeAfterRelink.pairedDeviceId === '6c9900000000000000000001' &&
+          !Object.values(storeAfterRelink.smartnestOutletDeviceIds).includes(
+            '6b0b3634e52f7e8a70f6988a'
+          ) &&
+          s25SubscribeCalls[1]?.includes('6c9900000000000000000004/report/+') &&
+          s25PublishCalls.some(
+            (p) =>
+              p.topic === '6c9900000000000000000001/directive/status' &&
+              p.payload === 'STATUS'
+          ),
+        'Suite 25a: Smartnest Re-link unconditionally overwrites all 4 outlet Device IDs in SecureStore + Zustand while preserving the dedicated 5th app clientId ("6b149bd9e52f7e8a70f698aa") on MQTT reconnect'
+      );
+
+      // 25b. Re-linking an account with only 2 devices wipes stale slots 3 & 4 instead of keeping prior cached IDs
+      const twoDevRelink = await persistCapturedSmartnestCredentials({
+        type: 'SMARTNEST_CAPTURED',
+        username: 'two_slot_user',
+        apiKey: 'cccccccccccccccccccccccccccccccc',
+        devices: [
+          { id: '6d1100000000000000000001', name: 'Outlet 1' },
+          { id: '6d1100000000000000000002', name: 'Outlet 2' },
+        ],
+      });
+      await useDeviceStore.getState().relinkSmartnestAccount(twoDevRelink);
+      const savedTwoSlotCfg = await credentialStorage.getConnectionConfig();
+      const storeTwoSlot = useDeviceStore.getState();
+      assert(
+        savedTwoSlotCfg.smartnestOutletDeviceIds?.['1'] ===
+          '6d1100000000000000000001' &&
+          savedTwoSlotCfg.smartnestOutletDeviceIds?.['2'] ===
+            '6d1100000000000000000002' &&
+          savedTwoSlotCfg.smartnestOutletDeviceIds?.['3'] === '' &&
+          savedTwoSlotCfg.smartnestOutletDeviceIds?.['4'] === '' &&
+          storeTwoSlot.smartnestOutletDeviceIds['3'] === '' &&
+          storeTwoSlot.smartnestOutletDeviceIds['4'] === '',
+        'Suite 25b: Re-linking with fewer than 4 devices clears stale slots 3 & 4 cleanly in both storage and Zustand'
+      );
+    } finally {
+      useDeviceStore.getState().disconnectHardware();
+      setNativeMqttTcpModuleOverride(null);
+    }
+
+    pass('25. Smartnest Re-link Unconditional 4-Slot Overwrite & Immediate Reconnect');
+  }
+
+  // =========================================================================
+  // 26. Android Release SoftAP Channel-Switch Recovery, Cleartext HTTP & Google Card Typography
+  // =========================================================================
+  {
+    usePreferencesStore.getState().setLanguage('ar');
+    assert(
+      ESP32_CHANNEL_SWITCH_RECOVERY_DELAY_MS === 2500,
+      'Suite 26a pre-check: ESP32 WIFI_AP_STA channel-switch recovery wait defaults to 2500ms'
+    );
+
+    // 26a. Initial POST /provision drops due to WIFI_AP_STA channel switch -> waits 2500ms -> GET /info shows isClaimed=true -> succeeds cleanly without retry error
+    let s26aProvisionAttempts = 0;
+    let s26aInfoProbes = 0;
+    const s26aStartedAt = Date.now();
+    const s26aClaimedOutcome = await provisionEsp32Wifi({
+      ssid: 'HomeRouter_2.4G',
+      password: 'correct_password',
+      smartnest: null,
+      fetchImpl: (async (url: unknown) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith('/provision')) {
+          s26aProvisionAttempts += 1;
+          throw new TypeError('Network request failed: WIFI_AP_STA channel switch');
+        }
+        if (urlStr.endsWith('/info')) {
+          s26aInfoProbes += 1;
+          return new Response(
+            JSON.stringify({
+              deviceId: 'EN-ESP32-S4-4MQTT',
+              firmwareVersion: 'v3.3.3-esp32-4mqtt',
+              isClaimed: true,
+            }),
+            { status: 200 }
+          );
+        }
+        throw new Error(`Unexpected URL: ${urlStr}`);
+      }) as unknown as typeof fetch,
+    });
+    const s26aElapsedMs = Date.now() - s26aStartedAt;
+
+    assert(
+      s26aClaimedOutcome.ok === true &&
+        s26aProvisionAttempts === 1 &&
+        s26aInfoProbes === 1 &&
+        s26aElapsedMs >= 2400,
+      `Suite 26a: Network drop during /provision waits ~2500ms (${s26aElapsedMs}ms), probes /info (isClaimed=true), and succeeds cleanly`
+    );
+
+    // 26b. Initial POST /provision drops -> waits 2500ms -> GET /info shows isClaimed=false -> retries POST /provision ONCE -> succeeds on retry
+    let s26bProvisionAttempts = 0;
+    let s26bInfoProbes = 0;
+    const s26bRetryOkOutcome = await provisionEsp32Wifi({
+      ssid: 'HomeRouter_2.4G',
+      password: 'correct_password',
+      smartnest: null,
+      fetchImpl: (async (url: unknown) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith('/info')) {
+          s26bInfoProbes += 1;
+          return new Response(
+            JSON.stringify({
+              deviceId: 'EN-ESP32-S4-4MQTT',
+              isClaimed: false,
+            }),
+            { status: 200 }
+          );
+        }
+        if (urlStr.endsWith('/provision')) {
+          s26bProvisionAttempts += 1;
+          if (s26bProvisionAttempts === 1) {
+            throw new TypeError('Network request failed: AP channel change');
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        throw new Error(`Unexpected URL: ${urlStr}`);
+      }) as unknown as typeof fetch,
+    });
+    assert(
+      s26bRetryOkOutcome.ok === true &&
+        s26bInfoProbes === 1 &&
+        s26bProvisionAttempts === 2,
+      'Suite 26b: Channel-switch drop with isClaimed=false probes /info and retries POST /provision once to succeed'
+    );
+
+    // 26c. Distinguish HTTP 400 wifi_auth_failed vs unreachable SoftAP error messages
+    const s26cUnreachableOutcome = await provisionEsp32Wifi({
+      ssid: 'HomeRouter_2.4G',
+      password: 'secret_password',
+      smartnest: null,
+      channelSwitchRecoveryDelayMs: 10,
+      verifyTransitionOnDrop: false,
+      fetchImpl: (async () => {
+        throw new TypeError('Network request failed: mobile data routing');
+      }) as unknown as typeof fetch,
+    });
+    assert(
+      s26cUnreachableOutcome.ok === false &&
+        s26cUnreachableOutcome.errorCode === 'SOFTAP_UNREACHABLE' &&
+        s26cUnreachableOutcome.errorMessage ===
+          'تعذر الوصول للمشترك — أغلق بيانات الهاتف (4G/5G) مؤقتاً وتأكد من اتصالك بشبكة ElectroNova',
+      'Suite 26c: Unreachable SoftAP surfaces dedicated Arabic Mobile Data + ElectroNova guidance instead of router auth error'
+    );
+
+    // 26d. Verify Android Release cleartext HTTP config (AndroidManifest + network_security_config.xml + Expo plugin)
+    const fsMod26 = (await import('node:' + 'fs')) as unknown as {
+      existsSync(p: string): boolean;
+      readFileSync(p: string, enc: 'utf8'): string;
+    };
+    const pathMod26 = (await import('node:' + 'path')) as unknown as {
+      resolve(...s: string[]): string;
+      join(...s: string[]): string;
+    };
+    const root26 = pathMod26.resolve(
+      (globalThis as unknown as { process: { cwd(): string } }).process.cwd()
+    );
+    const manifestSrc = fsMod26.readFileSync(
+      pathMod26.join(root26, 'android/app/src/main/AndroidManifest.xml'),
+      'utf8'
+    );
+    const netSecPath = pathMod26.join(
+      root26,
+      'android/app/src/main/res/xml/network_security_config.xml'
+    );
+    const netSecXml = fsMod26.existsSync(netSecPath)
+      ? fsMod26.readFileSync(netSecPath, 'utf8')
+      : '';
+    const pluginSrc = fsMod26.readFileSync(
+      pathMod26.join(root26, 'plugins/withNativeMqttTcp.js'),
+      'utf8'
+    );
+    const googleCardSrc = fsMod26.readFileSync(
+      pathMod26.join(root26, 'components/settings/GoogleAccountSyncCard.tsx'),
+      'utf8'
+    );
+    const pairingModalSrc = fsMod26.readFileSync(
+      pathMod26.join(root26, 'components/device/Esp32PairingModal.tsx'),
+      'utf8'
+    );
+
+    assert(
+      manifestSrc.includes('android:usesCleartextTraffic="true"') &&
+        manifestSrc.includes(
+          'android:networkSecurityConfig="@xml/network_security_config"'
+        ) &&
+        netSecXml.includes('cleartextTrafficPermitted="true"') &&
+        netSecXml.includes('192.168.4.1') &&
+        pluginSrc.includes('network_security_config.xml') &&
+        pluginSrc.includes("'@xml/network_security_config'"),
+      'Suite 26d: Android Release manifest, network_security_config.xml, and Expo plugin explicitly permit cleartext HTTP to 192.168.4.1'
+    );
+
+    // 26e. Verify GoogleAccountSyncCard typography & button anti-shrink layout and Step 3 Mobile Data inline helper
+    assert(
+      googleCardSrc.includes('adjustsFontSizeToFit={false}') &&
+        googleCardSrc.includes('ellipsizeMode="tail"') &&
+        googleCardSrc.includes('fontSize: 14') &&
+        googleCardSrc.includes('minHeight: 44') &&
+        googleCardSrc.includes('paddingHorizontal: 12') &&
+        googleCardSrc.includes('fontSize: 13') &&
+        googleCardSrc.includes("fontWeight: '700'") &&
+        googleCardSrc.includes('secondaryActionsRow') &&
+        pairingModalSrc.includes('settings:pairing.step3.mobileDataNote'),
+      'Suite 26e: GoogleAccountSyncCard enforces non-shrinking readable name + 2-row buttons and SoftAP Step 3 renders inline Mobile Data helper'
+    );
+
+    pass('26. Android Release SoftAP Channel-Switch Recovery, Cleartext HTTP & Google Card Typography');
   }
 
   console.log(`\nALL ${results.length} QA VERIFICATION SUITES PASSED.`);

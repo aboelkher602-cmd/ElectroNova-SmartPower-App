@@ -132,6 +132,8 @@ export interface DeveloperDiagnosticInfo {
 export interface PortTelemetry {
   /** 0-based port index (0..3) corresponding to channelNumber 1..4 */
   i: 0 | 1 | 2 | 3;
+  /** Live relay ON/OFF state reported in `report/status` (`ports[0..3].on`) */
+  on?: boolean;
   /** Live current in Amps from dedicated ACS712 sensor (null when sensor not ready/faulty) */
   a: number | null;
   /** Live power in Watts (a * voltage, or reported w) */
@@ -177,11 +179,11 @@ export interface HardwareTelemetrySnapshot {
   totalW: number;
   /** Total daily strip energy in kWh (`v3.2.0-esp32` or fallback sum) */
   totalKwh: number;
-  /** Master strip current capacity in Amps (default 16.0 A) */
+  /** Master strip current capacity in Amps (default 14.0 A) */
   maxTotalA: number;
-  /** True when total strip current exceeded `maxTotalA` (16A) and cut off all 4 sockets */
+  /** True when total strip current exceeded `maxTotalA` (14A) and cut off all 4 sockets */
   totalOverload: boolean;
-  voltage: number;
+  voltage: number | null;
   overcurrentCut: boolean;
   alert: HardwareSafetyAlert;
   updatedAt: string | null;
@@ -303,6 +305,8 @@ export type ActivityEventType =
   | 'outlet_off'
   | 'master_on'
   | 'master_off'
+  | 'protection_trip'
+  | 'protection_unlock'
   | 'sync'
   | 'command_failed'
   | 'connection_changed'

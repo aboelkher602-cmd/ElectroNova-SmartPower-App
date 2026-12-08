@@ -23,7 +23,16 @@ import {
   X,
 } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, StyleSheet, TextInput, View } from 'react-native';
+import {
+  Dimensions,
+  Keyboard,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  TextInput,
+  View,
+} from 'react-native';
 import { Esp32PairingModal } from '../../components/device/Esp32PairingModal';
 import { SimulationSheet } from '../../components/device/SimulationSheet';
 import {
@@ -51,10 +60,14 @@ import { Switch } from '../../components/ui/Switch';
 import { Typography } from '../../components/ui/Typography';
 import { APP_VERSION } from '../../constants/defaults';
 import {
+  advanceDeveloperUnlockTaps,
   canExposePairingSimulation,
-  DEVELOPER_MODE_UNLOCK_TAPS,
+  DEVELOPER_MODE_TAP_WINDOW_MS,
+  type DeveloperUnlockTapState,
+  isDeveloperModeEnabled,
   isProductionEnvironment,
-  shouldShowDeveloperSettingsSection,
+  shouldShowAdvancedDeveloperSettings,
+  shouldShowDeveloperHubInSettings,
 } from '../../constants/developerMode';
 import { localizeActivityDescription } from '../../features/activity/helpers';
 import { useHaptics } from '../../hooks/useHaptics';
@@ -63,6 +76,9 @@ import { useTranslation } from '../../i18n';
 import {
   credentialStorage,
   getDefaultHardwareConnectionConfig,
+  inspectSmartnestOutletMap,
+  resolveDynamicSmartnestOutletMap,
+  resolveSmartnestCredentialsWithDefaults,
 } from '../../services/credentialStorage';
 import {
   getUserDevices,
@@ -148,6 +164,9 @@ export default function SettingsScreen() {
   const pairSmartnestDevice = useDeviceStore((s) => s.pairSmartnestDevice);
   const updateSmartnestSlotIds = useDeviceStore(
     (s) => s.updateSmartnestSlotIds
+  );
+  const relinkSmartnestAccount = useDeviceStore(
+    (s) => s.relinkSmartnestAccount
   );
   const pairElectronovaCloudDevice = useDeviceStore(
     (s) => s.pairElectronovaCloudDevice
@@ -261,6 +280,73 @@ export default function SettingsScreen() {
   const [rememberCreds, setRememberCreds] = useState(false);
   const [isConnectingHw, setIsConnectingHw] = useState(false);
 
+  const settingsScrollRef =
+    useRef<React.ComponentRef<typeof ScrollView> | null>(null);
+  const settingsScrollOffsetRef = useRef(0);
+  const credentialsRowWrapRef =
+    useRef<React.ComponentRef<typeof View> | null>(null);
+  const activeSettingsFieldRef = useRef<
+    React.RefObject<React.ComponentRef<typeof View> | null> | null
+  >(null);
+
+  const scrollSettingsFieldAboveKeyboard = useCallback(
+    (
+      fieldRef: React.RefObject<React.ComponentRef<typeof View> | null>,
+      kbHeightHint = 310
+    ) => {
+      const node = fieldRef.current;
+      if (!node || typeof node.measureInWindow !== 'function') {
+        return;
+      }
+      node.measureInWindow(
+        (_x: number, fieldY: number, _w: number, fieldHeight: number) => {
+          if (!Number.isFinite(fieldY) || fieldHeight <= 0) return;
+          const winHeight = Dimensions.get('window').height;
+          const safeBottomY = winHeight - Math.max(kbHeightHint, 260) - 56;
+          const fieldBottomY = fieldY + fieldHeight;
+          if (fieldBottomY > safeBottomY) {
+            const delta = fieldBottomY - safeBottomY + 32;
+            settingsScrollRef.current?.scrollTo({
+              y: Math.max(0, settingsScrollOffsetRef.current + delta),
+              animated: true,
+            });
+          }
+        }
+      );
+    },
+    []
+  );
+
+  const handleSettingsCredentialsFocus = useCallback(
+    (fieldRef: React.RefObject<React.ComponentRef<typeof View> | null>) => {
+      activeSettingsFieldRef.current = fieldRef;
+      setTimeout(() => {
+        scrollSettingsFieldAboveKeyboard(fieldRef, 300);
+      }, 120);
+      setTimeout(() => {
+        scrollSettingsFieldAboveKeyboard(fieldRef, 320);
+      }, 300);
+    },
+    [scrollSettingsFieldAboveKeyboard]
+  );
+
+  useEffect(() => {
+    const showEvent =
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const sub = Keyboard.addListener(showEvent, (evt) => {
+      const kbHeight = evt?.endCoordinates?.height ?? 300;
+      const focusedRef = activeSettingsFieldRef.current;
+      if (focusedRef) {
+        setTimeout(() => {
+          scrollSettingsFieldAboveKeyboard(focusedRef, kbHeight);
+        }, 60);
+      }
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [scrollSettingsFieldAboveKeyboard]);
+
   const refreshClaimedDevices = useCallback(async () => {
     if (!authUser?.id) {
       setClaimedDevices([]);
@@ -278,12 +364,39 @@ export default function SettingsScreen() {
       credentialStorage.getCredentials(),
       credentialStorage.hasPersistedCredentials(),
     ]);
+    const useSmartnestFallback =
+      !credentialStorage.wasCredentialsExplicitlyCleared() &&
+      storedConfig.protocol === 'smartnest';
+    const effectiveCreds = useSmartnestFallback
+      ? resolveSmartnestCredentialsWithDefaults(storedCreds, {
+          allowFallbackDefaults: true,
+        })
+      : storedCreds;
+    const effectiveOutletMap =
+      storedConfig.protocol === 'smartnest'
+        ? resolveDynamicSmartnestOutletMap({
+            persistedStorage: storedConfig.smartnestOutletDeviceIds,
+            runtimeState: useDeviceStore.getState().smartnestOutletDeviceIds,
+            allowInitialDefaultFallback: useSmartnestFallback,
+          })
+        : storedConfig.smartnestOutletDeviceIds;
+    const effectivePrimary =
+      getPrimarySmartnestDeviceId(effectiveOutletMap) || storedConfig.deviceId;
+    const effectiveConfig: HardwareConnectionConfig =
+      storedConfig.protocol === 'smartnest'
+        ? {
+            ...storedConfig,
+            deviceId: effectivePrimary,
+            topicPrefix: `smartpower/${effectivePrimary || 'sp-strip-s4-01'}`,
+            smartnestOutletDeviceIds: effectiveOutletMap,
+          }
+        : storedConfig;
     const hasValidSavedCreds = Boolean(
-      storedCreds.username?.trim() && storedCreds.passwordOrToken?.trim()
+      effectiveCreds.username?.trim() && effectiveCreds.passwordOrToken?.trim()
     );
-    setHwConfig(storedConfig);
-    setUsername(storedCreds.username ?? '');
-    setPasswordOrToken(storedCreds.passwordOrToken ?? '');
+    setHwConfig(effectiveConfig);
+    setUsername(effectiveCreds.username ?? '');
+    setPasswordOrToken(effectiveCreds.passwordOrToken ?? '');
     if (persistedInVault || hasValidSavedCreds) {
       setRememberCreds(true);
     }
@@ -292,27 +405,15 @@ export default function SettingsScreen() {
   useEffect(() => {
     let mounted = true;
     void (async () => {
-      const [storedConfig, storedCreds, persistedInVault] = await Promise.all([
-        credentialStorage.getConnectionConfig(),
-        credentialStorage.getCredentials(),
-        credentialStorage.hasPersistedCredentials(),
-      ]);
       if (!mounted) return;
-      const hasValidSavedCreds = Boolean(
-        storedCreds.username?.trim() && storedCreds.passwordOrToken?.trim()
-      );
-      setHwConfig(storedConfig);
-      setUsername(storedCreds.username ?? '');
-      setPasswordOrToken(storedCreds.passwordOrToken ?? '');
-      if (persistedInVault || hasValidSavedCreds) {
-        setRememberCreds(true);
-      }
+      await syncHardwareFormFromVault();
+      if (!mounted) return;
       await refreshClaimedDevices();
     })();
     return () => {
       mounted = false;
     };
-  }, [authUser?.id, cloudRevision, refreshClaimedDevices]);
+  }, [authUser?.id, cloudRevision, refreshClaimedDevices, syncHardwareFormFromVault]);
 
   const handleLanguageChange = (nextLang: AppLanguage) => {
     haptics.triggerSelection();
@@ -336,17 +437,37 @@ export default function SettingsScreen() {
     void setTransportEnvironment(env);
   };
 
-  const devUnlockTapCountRef = useRef(0);
+  const devUnlockTapStateRef = useRef<DeveloperUnlockTapState>({
+    count: 0,
+    lastTapAt: null,
+  });
   const devUnlockResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
   );
+  const releaseNotesNavTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+
+  useEffect(() => {
+    return () => {
+      if (devUnlockResetTimerRef.current) {
+        clearTimeout(devUnlockResetTimerRef.current);
+      }
+      if (releaseNotesNavTimerRef.current) {
+        clearTimeout(releaseNotesNavTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleToggleDeveloperMode = (enabled: boolean) => {
     haptics.triggerSelection();
     if (!enabled) {
       setSimulationOpen(false);
+      setShowAdvancedIot(false);
+      lockDeveloperMode();
+    } else {
+      setDeveloperMode(true);
     }
-    setDeveloperMode(enabled);
     showNotice(
       enabled ? 'success' : 'info',
       enabled
@@ -358,15 +479,28 @@ export default function SettingsScreen() {
     );
   };
 
-  const handleVersionUnlockTap = () => {
+  const processVersionUnlockTap = (options?: {
+    navigateToReleaseNotesOnSingleTap?: boolean;
+  }) => {
     if (devUnlockResetTimerRef.current) {
       clearTimeout(devUnlockResetTimerRef.current);
+      devUnlockResetTimerRef.current = null;
     }
-    devUnlockTapCountRef.current += 1;
-    const count = devUnlockTapCountRef.current;
+    if (releaseNotesNavTimerRef.current) {
+      clearTimeout(releaseNotesNavTimerRef.current);
+      releaseNotesNavTimerRef.current = null;
+    }
 
-    if (count >= DEVELOPER_MODE_UNLOCK_TAPS) {
-      devUnlockTapCountRef.current = 0;
+    const result = advanceDeveloperUnlockTaps(
+      devUnlockTapStateRef.current,
+      Date.now()
+    );
+    devUnlockTapStateRef.current = {
+      count: result.count,
+      lastTapAt: result.lastTapAt,
+    };
+
+    if (result.unlocked) {
       const nextEnabled = !developerMode;
       if (nextEnabled) {
         haptics.triggerSuccess();
@@ -379,7 +513,8 @@ export default function SettingsScreen() {
       } else {
         haptics.triggerSelection();
         setSimulationOpen(false);
-        setDeveloperMode(false);
+        setShowAdvancedIot(false);
+        lockDeveloperMode();
         showNotice(
           'info',
           t('settings:settings.developerMode.disabledToastTitle'),
@@ -390,24 +525,33 @@ export default function SettingsScreen() {
     }
 
     haptics.triggerSelection();
-    const remaining = DEVELOPER_MODE_UNLOCK_TAPS - count;
-    if (remaining <= 2 && !developerMode) {
-      showNotice(
-        'info',
-        t('settings:settings.developerMode.sectionTitle'),
-        t('settings:settings.developerMode.unlockStepsHint', { remaining })
-      );
+
+    if (options?.navigateToReleaseNotesOnSingleTap && result.count === 1) {
+      releaseNotesNavTimerRef.current = setTimeout(() => {
+        releaseNotesNavTimerRef.current = null;
+        safeNavigate(router, '/release-notes');
+      }, 320);
     }
 
     devUnlockResetTimerRef.current = setTimeout(() => {
-      devUnlockTapCountRef.current = 0;
-    }, 2200);
+      devUnlockTapStateRef.current = { count: 0, lastTapAt: null };
+      devUnlockResetTimerRef.current = null;
+    }, DEVELOPER_MODE_TAP_WINDOW_MS);
   };
 
-  const showDeveloperHub = shouldShowDeveloperSettingsSection({
-    developerMode,
-    developerModeUnlocked,
-  });
+  const handleVersionRowPress = () => {
+    processVersionUnlockTap({ navigateToReleaseNotesOnSingleTap: true });
+  };
+
+  const handleVersionUnlockTap = () => {
+    processVersionUnlockTap({ navigateToReleaseNotesOnSingleTap: false });
+  };
+
+  const developerModeEnabled = isDeveloperModeEnabled(developerMode);
+  const showAdvancedDeveloperCard =
+    shouldShowAdvancedDeveloperSettings(developerModeEnabled);
+  const showDeveloperHub =
+    shouldShowDeveloperHubInSettings(developerModeEnabled);
   const isActiveDemoSession = canExposePairingSimulation({
     developerMode,
     isDemoMode,
@@ -550,7 +694,8 @@ export default function SettingsScreen() {
 
   const handleSaveSmartnestSlots = async () => {
     haptics.triggerSelection();
-    const cleanedSlots = normalizeSmartnestOutletMap(draftSmartnestSlots);
+    const inspection = inspectSmartnestOutletMap(draftSmartnestSlots);
+    const cleanedSlots = inspection.normalized;
     const derivedPrimary = getPrimarySmartnestDeviceId(cleanedSlots);
     if (!derivedPrimary) {
       haptics.triggerError();
@@ -560,6 +705,22 @@ export default function SettingsScreen() {
         t('common:errors.smartnestOutletRequired')
       );
       return;
+    }
+    if (inspection.hasIssues) {
+      const flaggedSlots = Array.from(
+        new Set([
+          ...inspection.staleSlots,
+          ...inspection.malformedSlots,
+          ...inspection.duplicateSlots,
+        ])
+      ).join(', ');
+      showNotice(
+        'warning',
+        t('settings:settings.smartnestWebView.slotsModalTitle'),
+        t('common:errors.smartnestSlotsSanitizedWarning', {
+          slots: flaggedSlots,
+        })
+      );
     }
     setHwConfig((prev) => ({
       ...prev,
@@ -632,19 +793,10 @@ export default function SettingsScreen() {
     setUsername(result.username);
     setPasswordOrToken(result.apiKey);
     setRememberCreds(true);
-    if (result.linkedDeviceCount > 0) {
-      setIsConnectingHw(true);
-      void connectHardware(
-        result.config,
-        {
-          username: result.username,
-          passwordOrToken: result.apiKey,
-        },
-        true
-      ).finally(() => {
-        setIsConnectingHw(false);
-      });
-    }
+    setIsConnectingHw(true);
+    void relinkSmartnestAccount(result).finally(() => {
+      setIsConnectingHw(false);
+    });
   };
 
   const smartnestOutletMap = normalizeSmartnestOutletMap(
@@ -711,7 +863,12 @@ export default function SettingsScreen() {
   const initials = formatInitials(localizedDisplayName);
 
   return (
-    <ScreenContainer>
+    <ScreenContainer
+      scrollViewRef={settingsScrollRef}
+      onScrollOffsetChange={(y) => {
+        settingsScrollOffsetRef.current = y;
+      }}
+    >
       <PageHeader
         kicker={t('settings:settings.kicker')}
         title={t('settings:settings.title')}
@@ -1509,23 +1666,25 @@ export default function SettingsScreen() {
           )}
         </View>
 
-        <View
-          style={[
-            styles.divider,
-            { backgroundColor: theme.colors.borderSubtle },
-          ]}
-        />
+        {showAdvancedDeveloperCard ? (
+          <>
+            <View
+              style={[
+                styles.divider,
+                { backgroundColor: theme.colors.borderSubtle },
+              ]}
+            />
 
-        {/* Secondary / Collapsed Header for Advanced Manual IoT Options */}
-        <Pressable
-          onPress={() => {
-            haptics.triggerSelection();
-            setShowAdvancedIot((v) => !v);
-          }}
-          accessibilityRole="button"
-          accessibilityState={{ expanded: showAdvancedIot }}
-          style={[styles.disclosureHeader, { flexDirection: rowDirection }]}
-        >
+            {/* Secondary / Collapsed Header for Advanced Manual IoT Options (Developer Mode Only) */}
+            <Pressable
+              onPress={() => {
+                haptics.triggerSelection();
+                setShowAdvancedIot((v) => !v);
+              }}
+              accessibilityRole="button"
+              accessibilityState={{ expanded: showAdvancedIot }}
+              style={[styles.disclosureHeader, { flexDirection: rowDirection }]}
+            >
           <View
             style={[styles.iconRow, { flexDirection: rowDirection, flex: 1 }]}
           >
@@ -2156,7 +2315,11 @@ export default function SettingsScreen() {
                   <ElectronovaLogo variant="emblem" size="sm" />
                 </View>
 
-                <View style={[styles.twoCol, { flexDirection: rowDirection }]}>
+                <View
+                  ref={credentialsRowWrapRef}
+                  collapsable={false}
+                  style={[styles.twoCol, { flexDirection: rowDirection }]}
+                >
                   <View style={[styles.field, styles.flex1]}>
                     <Typography variant="overline" tone="secondary">
                       {hwConfig.protocol === 'smartnest'
@@ -2165,6 +2328,17 @@ export default function SettingsScreen() {
                     </Typography>
                     <TextInput
                       value={username}
+                      onFocus={() =>
+                        handleSettingsCredentialsFocus(credentialsRowWrapRef)
+                      }
+                      onBlur={() => {
+                        if (
+                          activeSettingsFieldRef.current ===
+                          credentialsRowWrapRef
+                        ) {
+                          activeSettingsFieldRef.current = null;
+                        }
+                      }}
                       onChangeText={setUsername}
                       placeholder={
                         hwConfig.protocol === 'smartnest'
@@ -2195,6 +2369,17 @@ export default function SettingsScreen() {
                     </Typography>
                     <TextInput
                       value={passwordOrToken}
+                      onFocus={() =>
+                        handleSettingsCredentialsFocus(credentialsRowWrapRef)
+                      }
+                      onBlur={() => {
+                        if (
+                          activeSettingsFieldRef.current ===
+                          credentialsRowWrapRef
+                        ) {
+                          activeSettingsFieldRef.current = null;
+                        }
+                      }}
                       onChangeText={setPasswordOrToken}
                       placeholder="••••••••"
                       placeholderTextColor={theme.colors.textTertiary}
@@ -2318,6 +2503,8 @@ export default function SettingsScreen() {
             />
           </View>
         ) : null}
+          </>
+        ) : null}
       </Surface>
 
       {/* 4. Safety Confirmations */}
@@ -2390,10 +2577,7 @@ export default function SettingsScreen() {
 
       <Surface variant="default" padding="md" radius="lg" style={styles.card}>
         <Pressable
-          onPress={() => {
-            void haptics.triggerSelection();
-            safeNavigate(router, '/release-notes');
-          }}
+          onPress={handleVersionRowPress}
           unstable_pressDelay={0}
           accessibilityRole="button"
           style={[styles.navRow, { flexDirection: rowDirection }]}
@@ -2687,6 +2871,7 @@ export default function SettingsScreen() {
                       onPress={() => {
                         haptics.triggerSelection();
                         setSimulationOpen(false);
+                        setShowAdvancedIot(false);
                         lockDeveloperMode();
                         showNotice(
                           'info',
@@ -2713,13 +2898,9 @@ export default function SettingsScreen() {
         style={styles.versionUnlockFooter}
       >
         <Typography variant="caption" tone="tertiary" align="center">
-          {isProductionEnvironment() && !developerMode
-            ? t('settings:settings.developerMode.buildFooterProdLabel', {
-                version: APP_VERSION,
-              })
-            : t('settings:settings.developerMode.buildFooterLabel', {
-                version: APP_VERSION,
-              })}
+          {t('settings:settings.developerMode.buildFooterProdLabel', {
+            version: APP_VERSION,
+          })}
         </Typography>
       </Pressable>
 

@@ -1,6 +1,52 @@
 export type AppRuntimeEnvironment = 'development' | 'preview' | 'production';
 
 export const DEVELOPER_MODE_UNLOCK_TAPS = 5;
+export const DEVELOPER_MODE_TAP_WINDOW_MS = 2500;
+
+export interface DeveloperUnlockTapState {
+  count: number;
+  lastTapAt: number | null;
+}
+
+export interface DeveloperUnlockTapResult {
+  count: number;
+  lastTapAt: number | null;
+  unlocked: boolean;
+  remaining: number;
+}
+
+/**
+ * Pure 5-tap hidden Developer Mode unlock state machine with a 2.5-second tap window.
+ * Resets automatically when the interval between consecutive taps exceeds `windowMs`.
+ */
+export function advanceDeveloperUnlockTaps(
+  state: DeveloperUnlockTapState,
+  nowMs: number,
+  options?: { requiredTaps?: number; windowMs?: number }
+): DeveloperUnlockTapResult {
+  const requiredTaps = options?.requiredTaps ?? DEVELOPER_MODE_UNLOCK_TAPS;
+  const windowMs = options?.windowMs ?? DEVELOPER_MODE_TAP_WINDOW_MS;
+
+  const isWithinWindow =
+    state.lastTapAt !== null && nowMs - state.lastTapAt <= windowMs;
+  const nextCount = (isWithinWindow ? state.count : 0) + 1;
+
+  if (nextCount >= requiredTaps) {
+    return {
+      count: 0,
+      lastTapAt: null,
+      unlocked: true,
+      remaining: 0,
+    };
+  }
+
+  return {
+    count: nextCount,
+    lastTapAt: nowMs,
+    unlocked: false,
+    remaining: requiredTaps - nextCount,
+  };
+}
 
 let appEnvOverride: AppRuntimeEnvironment | null = null;
 
@@ -57,6 +103,29 @@ export function isProductionEnvironment(): boolean {
  */
 export function isDeveloperModeEnabled(developerMode: boolean): boolean {
   return Boolean(developerMode);
+}
+
+/**
+ * Returns true ONLY when Developer Mode (`developerModeEnabled`) is explicitly enabled.
+ * Strictly hides the "Advanced Options" (Manual MQTT / Bridge / Legacy) card and
+ * collapsible drawer for regular users until Developer Mode is turned on.
+ */
+export function shouldShowAdvancedDeveloperSettings(
+  developerModeEnabled: boolean
+): boolean {
+  return Boolean(developerModeEnabled);
+}
+
+/**
+ * Returns true ONLY when Developer Mode (`developerModeEnabled`) is explicitly enabled.
+ * Strictly hides the bottom "Developer Mode & Simulation Hub" card by default until
+ * unlocked via the hidden 5-tap version gesture, and hides it again as soon as the
+ * switch inside that card is turned off.
+ */
+export function shouldShowDeveloperHubInSettings(
+  developerModeEnabled: boolean
+): boolean {
+  return Boolean(developerModeEnabled);
 }
 
 /**

@@ -85,6 +85,7 @@ export default function TotalCurrentScreen() {
   useLiveTelemetryRefresh();
 
   const {
+    connectivity,
     ports,
     telemetry,
     sensorsReady,
@@ -100,19 +101,21 @@ export default function TotalCurrentScreen() {
     executeUnlockPort,
   } = controller;
 
+  const isConnected = connectivity === 'online';
+  const canShowLiveTelemetry = isConnected && sensorsReady;
   const displayVoltage = voltage ?? telemetry.voltage ?? 220;
 
   const totals = computeStripTotals(ports, {
     reportedTotalA:
-      sensorsReady && totalAmps > 0
+      canShowLiveTelemetry && totalAmps > 0
         ? totalAmps
-        : telemetry.totalA > 0
+        : canShowLiveTelemetry && telemetry.totalA > 0
           ? telemetry.totalA
           : undefined,
     reportedTotalW:
-      sensorsReady && totalWatts > 0
+      canShowLiveTelemetry && totalWatts > 0
         ? totalWatts
-        : telemetry.totalW > 0
+        : canShowLiveTelemetry && telemetry.totalW > 0
           ? telemetry.totalW
           : undefined,
     reportedTotalKwh:
@@ -129,7 +132,7 @@ export default function TotalCurrentScreen() {
 
   const isOverloadTripped = storeTotalOverload || totals.totalOverload;
   const loadStatus = resolveTotalStripLoadStatus(
-    totals.totalA,
+    canShowLiveTelemetry ? totals.totalA : null,
     totals.maxTotalA,
     isOverloadTripped
   );
@@ -193,9 +196,9 @@ export default function TotalCurrentScreen() {
   const gaugeR = 98;
   const activeSweepDeg = (loadStatus.percentage / 100) * 180;
   const fullArcD = describeSemiArc(gaugeCx, gaugeCy, gaugeR, 0, 180);
-  const safeTrackD = describeSemiArc(gaugeCx, gaugeCy, gaugeR, 0, 135); // 0..12A (75%)
-  const warnTrackD = describeSemiArc(gaugeCx, gaugeCy, gaugeR, 135, 163.1); // 12..14.5A (90.6%)
-  const dangerTrackD = describeSemiArc(gaugeCx, gaugeCy, gaugeR, 163.1, 180); // 14.5..16A
+  const safeTrackD = describeSemiArc(gaugeCx, gaugeCy, gaugeR, 0, 141.4); // 0..11A (78.6%)
+  const warnTrackD = describeSemiArc(gaugeCx, gaugeCy, gaugeR, 141.4, 167.1); // 11..13A (92.9%)
+  const dangerTrackD = describeSemiArc(gaugeCx, gaugeCy, gaugeR, 167.1, 180); // 13..14A
   const activeArcD = describeSemiArc(gaugeCx, gaugeCy, gaugeR, 0, activeSweepDeg);
   const tipPoint =
     activeSweepDeg > 0.5
@@ -374,7 +377,9 @@ export default function TotalCurrentScreen() {
               allowFontScaling={false}
               style={styles.heroAmpsValue}
             >
-              {`\u2066${totals.totalA.toFixed(2)} A\u2069`}
+              {canShowLiveTelemetry
+                ? `\u2066${totals.totalA.toFixed(2)} A\u2069`
+                : '\u2066-- A\u2069'}
             </Typography>
             <Typography
               variant="caption"
@@ -389,24 +394,24 @@ export default function TotalCurrentScreen() {
           </View>
         </View>
 
-        {/* Accessible Labeled Threshold Legend (<12A · 12-14.5A · >14.5A) */}
+        {/* Accessible Labeled Threshold Legend (<11A · 11-13A · >13A) */}
         <View style={[styles.zoneLegendRow, { flexDirection: rowDirection }]}>
           <View style={[styles.zoneLegendItem, { flexDirection: rowDirection }]}>
             <View style={[styles.zoneDot, { backgroundColor: '#10B981' }]} />
             <Typography variant="caption" tone="secondary" allowFontScaling={false}>
-              {'\u2066< 12A\u2069'}
+              {'\u2066< 11A\u2069'}
             </Typography>
           </View>
           <View style={[styles.zoneLegendItem, { flexDirection: rowDirection }]}>
             <View style={[styles.zoneDot, { backgroundColor: '#F59E0B' }]} />
             <Typography variant="caption" tone="secondary" allowFontScaling={false}>
-              {'\u206612–14.5A\u2069'}
+              {'\u206611–13A\u2069'}
             </Typography>
           </View>
           <View style={[styles.zoneLegendItem, { flexDirection: rowDirection }]}>
             <View style={[styles.zoneDot, { backgroundColor: '#EF4444' }]} />
             <Typography variant="caption" tone="secondary" allowFontScaling={false}>
-              {'\u2066> 14.5A / 16A\u2069'}
+              {'\u2066> 13A / 14A\u2069'}
             </Typography>
           </View>
         </View>
@@ -422,7 +427,7 @@ export default function TotalCurrentScreen() {
             </Typography>
           </View>
           <Typography variant="monoLarge" color={theme.colors.textPrimary} style={styles.tabularMetricVal}>
-            {`\u2066${totals.totalW} W\u2069`}
+            {canShowLiveTelemetry ? `\u2066${totals.totalW} W\u2069` : '\u2066-- W\u2069'}
           </Typography>
         </Surface>
 
@@ -458,12 +463,14 @@ export default function TotalCurrentScreen() {
             </Typography>
           </View>
           <Typography variant="monoLarge" color={headroomColor} style={styles.tabularMetricVal}>
-            {`\u2066${totals.headroomA.toFixed(2)} A\u2069`}
+            {canShowLiveTelemetry
+              ? `\u2066${totals.headroomA.toFixed(2)} A\u2069`
+              : '\u2066-- A\u2069'}
           </Typography>
         </Surface>
       </View>
 
-      {/* 3. 16A Master Protection Status Card + UNLOCK Action */}
+      {/* 3. 14A Master Protection Status Card + UNLOCK Action */}
       <Surface
         variant="default"
         padding="md"
